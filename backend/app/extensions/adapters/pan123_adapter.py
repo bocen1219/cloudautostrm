@@ -1700,14 +1700,75 @@ class Pan123Adapter(BaseCloudDriveAdapter):
 
         raise RuntimeError("123 CDN 直链解包跳数超限")
 
+    def _request_web_download_info(
+        self,
+        fid_int: int,
+        *,
+        etag: str = "",
+        file_name: str = "",
+        s3_key_flag: str = "",
+        size: int = 0,
+        raw_type: int = 0,
+    ) -> str:
+        """调用 123 Web `/b/api/file/download_info` 获取原始 DownloadUrl（供原文件签链与临时副本复用）。"""
+        if not self._ensure_login():
+            raise RuntimeError("123 云盘未登录或 Authorization 已失效")
+
+        def _is_non_fallback_err(err_text: str, code_val: Any = None) -> bool:
+            low = str(err_text or "").lower()
+            if str(code_val or "") in ("401", "403", "429"):
+                return True
+            return any(
+                kw in low
+                for kw in (
+                    "429", "今日流量", "流量已达上限", "流量不足", "日流量", "今日下载",
+                    "配额", "超出每日", "quota", "traffic", "限流", "频控", "频繁", "风控",
+                    "rate limit", "too many requests",
+                )
+            )
+
+        body = {
+            "driveId": 0,
+            "etag": str(etag or ""),
+            "fileId": int(fid_int),
+            "fileName": str(file_name or ""),
+            "s3keyFlag": str(s3_key_flag or ""),
+            "size": int(size or 0),
+            "type": int(raw_type or 0),
+        }
+        signed_url = self._sign_path_123("https://yun.123pan.com/b/api/file/download_info")
+        res = self._request("POST", signed_url, json_data=body, timeout=25)
+        if not isinstance(res, dict) or res.get("code") not in (0, 200):
+            first_msg = str((res or {}).get("message") or "")
+            first_code = (res or {}).get("code") if isinstance(res, dict) else None
+            if _is_non_fallback_err(first_msg, first_code):
+                raise RuntimeError(f"123 获取下载信息触发限流/流量上限（code={first_code}）: {first_msg}")
+            alt_url = self._sign_path_123(f"{self._api_base}/b/api/file/download_info")
+            res = self._request("POST", alt_url, json_data=body, timeout=25)
+        if not isinstance(res, dict) or res.get("code") not in (0, 200):
+            raise RuntimeError(str((res or {}).get("message") or f"123 获取下载信息失败（code={(res or {}).get('code')}）"))
+        download_url = str(((res.get("data") or {}).get("DownloadUrl")) or "").strip()
+        if not download_url:
+            raise RuntimeError("123 云盘未返回 DownloadUrl")
+        return download_url
+
     def get_download_url_by_fid(
         self,
         file_id: str,
         user_agent: str = "",
         *,
         file_meta: Optional[Dict[str, Any]] = None,
+        prefer_ephemeral_replica: bool = False,
+        ephemeral_play_mode: str = "auto_on_50006",
+        account_id: int = 0,
     ) -> str:
-        """v2.30.0 / v2.47.0 / v2.61.2: 获取 123 云盘直链（优先 OpenAPI，回退 Web download_info + 严格 Fail-Closed 探测）。"""
+        """v2.30.0 / v2.47.0 / v2.61.2 / v3.2.1: 获取 123 云盘直链（支持 403/50006 零流量秒传临时副本绕过）。"""
+        from app.extensions.adapters.pan123_ephemeral import (
+            is_non_fallback_123_err,
+            maybe_resolve_ephemeral_before_direct,
+            try_ephemeral_on_50006_error,
+        )
+
         fid_str = str(file_id or "").strip()
         if not fid_str:
             raise RuntimeError("file_id 不能为空")
@@ -1716,31 +1777,18 @@ class Pan123Adapter(BaseCloudDriveAdapter):
         except ValueError as exc:
             raise RuntimeError(f"非法的 123 文件 ID：{fid_str}") from exc
 
-        def _is_non_fallback_123_err(err_text: str, code_val: Any = None) -> bool:
-            low = str(err_text or "").lower()
-            if str(code_val or "") in ("401", "403", "429"):
-                return True
-            return any(
-                kw in low
-                for kw in (
-                    "429",
-                    "今日流量",
-                    "流量已达上限",
-                    "流量不足",
-                    "日流量",
-                    "今日下载",
-                    "配额",
-                    "超出每日",
-                    "quota",
-                    "traffic",
-                    "限流",
-                    "频控",
-                    "频繁",
-                    "风控",
-                    "rate limit",
-                    "too many requests",
-                )
-            )
+        meta = dict(file_meta or {})
+        pre_eph = maybe_resolve_ephemeral_before_direct(
+            self,
+            account_id=account_id,
+            fid_str=fid_str,
+            file_meta=meta,
+            user_agent=user_agent,
+            prefer_ephemeral_replica=prefer_ephemeral_replica,
+            ephemeral_play_mode=ephemeral_play_mode,
+        )
+        if pre_eph:
+            return pre_eph
 
         if self._has_openapi_credentials():
             try:
@@ -1748,57 +1796,42 @@ class Pan123Adapter(BaseCloudDriveAdapter):
                 if open_url:
                     unpacked_open = self._decode_123_download_params(open_url)
                     if self._is_123_dispatcher_url(unpacked_open):
-                        rewritten = self._rewrite_123_dispatcher_auto_redirect(unpacked_open)
-                        return self._assert_safe_public_123_url(rewritten, "调度直链")
+                        return self._assert_safe_public_123_url(self._rewrite_123_dispatcher_auto_redirect(unpacked_open), "调度直链")
                     if self._is_123_wrapper_url(unpacked_open):
                         return self._probe_123_download_url(unpacked_open, user_agent=user_agent)
                     return unpacked_open
             except Exception as exc:
                 if "地址安全校验失败" in str(exc):
                     raise
-                if _is_non_fallback_123_err(str(exc)):
+                eph_open = try_ephemeral_on_50006_error(self, exc, account_id=account_id, fid_str=fid_str, file_meta=meta, user_agent=user_agent, ephemeral_play_mode=ephemeral_play_mode)
+                if eph_open:
+                    return eph_open
+                if is_non_fallback_123_err(str(exc)):
                     raise RuntimeError(f"123 OpenAPI 触发限流或流量配额上限: {exc}") from exc
                 if not self._has_web_credentials():
                     raise RuntimeError(f"123 OpenAPI 获取直链失败: {exc}") from exc
                 logger.warning("[123pan] OpenAPI download_info failed fid=%s, falling back to Web API: %s", fid_int, exc)
 
-        if not self._ensure_login():
-            raise RuntimeError("123 云盘未登录或 Authorization 已失效")
-
-        meta = dict(file_meta or {})
-        body = {
-            "driveId": 0,
-            "etag": str(meta.get("etag") or ""),
-            "fileId": fid_int,
-            "fileName": str(meta.get("file_name") or ""),
-            "s3keyFlag": str(meta.get("s3_key_flag") or ""),
-            "size": int(meta.get("size") or 0),
-            "type": int(meta.get("raw_type") or 0),
-        }
-        signed_url = self._sign_path_123("https://yun.123pan.com/b/api/file/download_info")
-        res = self._request("POST", signed_url, json_data=body, timeout=25)
-        if not isinstance(res, dict) or res.get("code") not in (0, 200):
-            first_msg = str((res or {}).get("message") or "")
-            first_code = (res or {}).get("code") if isinstance(res, dict) else None
-            if _is_non_fallback_123_err(first_msg, first_code):
-                raise RuntimeError(f"123 获取下载信息触发限流/流量上限（code={first_code}）: {first_msg}")
-            # 非限流/配额错误才回退当前 _api_base
-            alt_url = self._sign_path_123(f"{self._api_base}/b/api/file/download_info")
-            res = self._request("POST", alt_url, json_data=body, timeout=25)
-        if not isinstance(res, dict) or res.get("code") not in (0, 200):
-            raise RuntimeError(str((res or {}).get("message") or f"123 获取下载信息失败（code={(res or {}).get('code')}）"))
-
-        download_url = str(((res.get("data") or {}).get("DownloadUrl")) or "").strip()
-        if not download_url:
-            raise RuntimeError("123 云盘未返回 DownloadUrl")
-
+        download_url = self._request_web_download_info(
+            fid_int,
+            etag=str(meta.get("etag") or ""),
+            file_name=str(meta.get("file_name") or ""),
+            s3_key_flag=str(meta.get("s3_key_flag") or ""),
+            size=int(meta.get("size") or 0),
+            raw_type=int(meta.get("raw_type") or 0),
+        )
         candidate_url = self._decode_123_download_params(download_url)
         if self._is_123_dispatcher_url(candidate_url):
-            rewritten = self._rewrite_123_dispatcher_auto_redirect(candidate_url)
-            return self._assert_safe_public_123_url(rewritten, "调度直链")
+            return self._assert_safe_public_123_url(self._rewrite_123_dispatcher_auto_redirect(candidate_url), "调度直链")
         if self._is_123_final_edge_url(candidate_url):
             return self._assert_safe_public_123_url(candidate_url, "边缘直链")
-        return self._probe_123_download_url(candidate_url, user_agent=user_agent)
+        try:
+            return self._probe_123_download_url(candidate_url, user_agent=user_agent)
+        except Exception as exc:
+            eph_web = try_ephemeral_on_50006_error(self, exc, account_id=account_id, fid_str=fid_str, file_meta=meta, user_agent=user_agent, ephemeral_play_mode=ephemeral_play_mode)
+            if eph_web:
+                return eph_web
+            raise
 
     def _ensure_resolve_dir_cache_state(
         self,
@@ -1862,77 +1895,22 @@ class Pan123Adapter(BaseCloudDriveAdapter):
         user_agent: str = "",
         *,
         known_parent_fid: str = "",
+        prefer_ephemeral_replica: bool = False,
+        ephemeral_play_mode: str = "auto_on_50006",
+        account_id: int = 0,
     ) -> Dict[str, Any]:
-        """v2.30.0 / v2.61.3: 优先用 known_parent_fid 单层定位，未命中再逐级缓存定位 123 文件并取直链。"""
-        if not self._has_openapi_credentials() and not self._ensure_login():
-            raise RuntimeError("123 云盘未登录或 Authorization 已失效")
-        normalized = re.sub(r"/{2,}", "/", f"/{str(file_path or '').strip()}").rstrip("/")
-        if normalized in ("", "/"):
-            raise RuntimeError("目标路径为根目录，非可播放文件")
-        segments = [seg for seg in normalized.split("/") if seg]
-        target_name = segments[-1]
-        target_item: Optional[Dict[str, Any]] = None
+        """v2.30.0 / v2.61.3 / v3.2.1: 委托 pan123_ephemeral.resolve_123_download_by_path 执行路径定位与直链/50006 副本解析。"""
+        from app.extensions.adapters.pan123_ephemeral import resolve_123_download_by_path
 
-        known_pid = str(known_parent_fid or "").strip()
-        if known_pid:
-            try:
-                items, from_cache = self._ls_dir_cached_with_meta(known_pid)
-                matched = next(
-                    (it for it in items if str(it.get("file_name") or "") == target_name and not it.get("dir")),
-                    None,
-                )
-                if matched is None and from_cache:
-                    items, _ = self._ls_dir_cached_with_meta(known_pid, force_refresh=True)
-                    matched = next(
-                        (it for it in items if str(it.get("file_name") or "") == target_name and not it.get("dir")),
-                        None,
-                    )
-                if matched is not None:
-                    target_item = matched
-            except Exception as exc:
-                low_err = str(exc or "").lower()
-                if any(tok in low_err for tok in ("401", "403", "429", "频繁", "限流", "风控", "token", "登录")):
-                    raise
-                logger.debug(
-                    "[123pan] known_parent_fid=%s fast resolve miss for %s, falling back to path walk: %s",
-                    known_pid,
-                    normalized,
-                    exc,
-                )
-
-        if target_item is None:
-            parent_id = "0"
-            for idx, seg in enumerate(segments):
-                is_last = idx == len(segments) - 1
-                items, from_cache = self._ls_dir_cached_with_meta(parent_id)
-                matched = next((it for it in items if str(it.get("file_name") or "") == seg), None)
-                if matched is None and from_cache:
-                    items, _ = self._ls_dir_cached_with_meta(parent_id, force_refresh=True)
-                    matched = next((it for it in items if str(it.get("file_name") or "") == seg), None)
-                if matched is None:
-                    raise RuntimeError(f"路径不存在：{normalized}")
-                if not is_last:
-                    if not matched.get("dir"):
-                        raise RuntimeError(f"路径段是文件非目录：{seg}")
-                    parent_id = str(matched.get("fid") or "0")
-                else:
-                    if matched.get("dir"):
-                        raise RuntimeError(f"目标路径为目录：{normalized}")
-                    target_item = matched
-        if not target_item:
-            raise RuntimeError(f"路径不存在：{normalized}")
-        fid = str(target_item.get("fid") or "")
-        url = self.get_download_url_by_fid(fid, user_agent=user_agent, file_meta=target_item)
-        return {
-            "fid": fid,
-            "url": url,
-            "file_name": str(target_item.get("file_name") or ""),
-            "size": int(target_item.get("size") or 0),
-            "headers": {
-                "Referer": f"{self._api_base}/",
-                "User-Agent": str(user_agent or self.WEB_USER_AGENT),
-            },
-        }
+        return resolve_123_download_by_path(
+            self,
+            file_path,
+            user_agent=user_agent,
+            known_parent_fid=known_parent_fid,
+            prefer_ephemeral_replica=prefer_ephemeral_replica,
+            ephemeral_play_mode=ephemeral_play_mode,
+            account_id=account_id,
+        )
 
     def _mkdir_under(self, parent_fid: int, name: str) -> Dict:
         if self._has_openapi_credentials():

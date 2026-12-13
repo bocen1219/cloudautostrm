@@ -4,12 +4,14 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 import hashlib
+import json
 import logging
 from typing import Any
 
 from sqlalchemy import delete, func, select
 from sqlalchemy.orm import Session
 
+from app.core.net_safety import scrub_sensitive_text
 from app.models.playback_record import PlaybackRecord
 
 logger = logging.getLogger(__name__)
@@ -19,6 +21,39 @@ def _now() -> datetime:
     return datetime.now(timezone.utc)
 
 
+def _clip_opt(val: Any, max_len: int) -> str | None:
+    if val is None:
+        return None
+    s = str(val).strip()
+    if not s:
+        return None
+    return s[:max_len]
+
+
+def _summarize_playback_error(raw: Any, *, max_len: int = 255) -> str | None:
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    extracted = text
+    brace_idx = text.find("{")
+    if brace_idx >= 0:
+        try:
+            obj = json.loads(text[brace_idx:])
+            if isinstance(obj, dict):
+                code = str(obj.get("code") or "").strip()
+                msg = str(obj.get("message") or obj.get("detail") or "").strip()
+                if code and msg:
+                    extracted = f"{code}: {msg}"
+                elif msg:
+                    extracted = msg
+                elif code:
+                    extracted = code
+        except (ValueError, TypeError):
+            extracted = text
+    cleaned = scrub_sensitive_text(extracted)
+    return cleaned[:max_len] or None
+
+
 def build_playback_record(payload: dict[str, Any]) -> PlaybackRecord:
     stage_sum = sum(
         int(payload.get(k) or 0)
@@ -26,8 +61,8 @@ def build_playback_record(payload: dict[str, Any]) -> PlaybackRecord:
     )
     total_ms = int(payload.get("total_ms") or 0) or stage_sum
     status_code = int(payload.get("status_code") or 302)
-    client_ip = str(payload.get("client_ip") or "")[:64] or None
-    file_path = payload.get("file_path")
+    client_ip = _clip_opt(payload.get("client_ip"), 64)
+    file_path = _clip_opt(payload.get("file_path"), 4096)
     route = str(payload.get("route") or "")[:128]
     raw_sid = str(payload.get("session_id") or "").strip()[:64]
     if not raw_sid:
@@ -41,16 +76,16 @@ def build_playback_record(payload: dict[str, Any]) -> PlaybackRecord:
         method=str(payload.get("method") or "GET").strip().upper()[:16] or "GET",
         bytes_sent=max(0, int(payload.get("bytes_sent") or 0)),
         resolve_ok=bool(resolve_ok_val),
-        resolve_reason=str(payload.get("resolve_reason") or "")[:256] or None,
+        resolve_reason=_clip_opt(payload.get("resolve_reason"), 255),
         route=route,
         proxy_mode=str(payload.get("proxy_mode") or "302")[:32],
         file_path=file_path,
-        media_title=str(payload.get("media_title") or "")[:512] or None,
+        media_title=_clip_opt(payload.get("media_title"), 512),
         client_ip=client_ip,
-        user_agent=str(payload.get("user_agent") or "")[:512] or None,
+        user_agent=_clip_opt(payload.get("user_agent"), 512),
         cache_hit=bool(payload.get("cache_hit", False)),
-        seed_source_drive=str(payload.get("seed_source_drive") or "")[:64] or None,
-        seed_source_account=str(payload.get("seed_source_account") or "")[:128] or None,
+        seed_source_drive=_clip_opt(payload.get("seed_source_drive"), 64),
+        seed_source_account=_clip_opt(payload.get("seed_source_account"), 128),
         status_code=status_code,
         auth_ms=int(payload.get("auth_ms") or 0),
         rate_limit_ms=int(payload.get("rate_limit_ms") or 0),
@@ -62,8 +97,8 @@ def build_playback_record(payload: dict[str, Any]) -> PlaybackRecord:
         restore_ms=int(payload.get("restore_ms") or 0),
         link_ms=int(payload.get("link_ms") or 0),
         total_ms=total_ms,
-        error_stage=str(payload.get("error_stage") or "")[:64] or None,
-        error_reason=payload.get("error_reason"),
+        error_stage=_clip_opt(payload.get("error_stage"), 64),
+        error_reason=_clip_opt(payload.get("error_reason"), 2000),
     )
 
 
@@ -138,7 +173,8 @@ def persist_dataplane_outcomes(items: list[Any], *, session_bind: Any = None) ->
                     total_ms_val = latency_ms_val
                 err_detail = str(getattr(it, "error_detail", "") or "").strip()
                 err_stage = None if resolve_ok else ("proxy" if (proxy_mode in ("proxy", "hls_proxy") and aid > 0) else "resolve")
-                err_reason = None if resolve_ok else (err_detail or f"HTTP {status_code}")[:1000]
+                err_summary = None if resolve_ok else _summarize_playback_error(err_detail or f"HTTP {status_code}", max_len=255)
+                err_reason = None if resolve_ok else _summarize_playback_error(err_detail or f"HTTP {status_code}", max_len=1000)
                 rows.append(
                     build_playback_record(
                         {
@@ -155,7 +191,7 @@ def persist_dataplane_outcomes(items: list[Any], *, session_bind: Any = None) ->
                             "status_code": status_code,
                             "bytes_sent": max(0, int(getattr(it, "bytes_sent", 0) or 0)),
                             "resolve_ok": resolve_ok,
-                            "resolve_reason": err_reason,
+                            "resolve_reason": err_summary,
                             "link_ms": link_ms_val,
                             "resolve_ms": stored_resolve_ms,
                             "stream_ms": stream_ms_val,

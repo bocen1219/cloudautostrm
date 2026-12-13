@@ -11528,6 +11528,12 @@ export interface components {
              */
             pan123_transport: "redirect" | "proxy" | "wan_proxy";
             /**
+             * Pan123 Ephemeral Play Mode
+             * @default auto_on_50006
+             * @enum {string}
+             */
+            pan123_ephemeral_play_mode: "auto_on_50006" | "always" | "off";
+            /**
              * Guangya Transport
              * @default auto
              * @enum {string}
@@ -11650,6 +11656,8 @@ export interface components {
             quark_intranet_transport?: ("auto" | "redirect" | "proxy") | null;
             /** Pan123 Transport */
             pan123_transport?: ("redirect" | "proxy" | "wan_proxy") | null;
+            /** Pan123 Ephemeral Play Mode */
+            pan123_ephemeral_play_mode?: ("auto_on_50006" | "always" | "off") | null;
             /** Guangya Transport */
             guangya_transport?: ("auto" | "redirect" | "proxy") | null;
             /** Quark Play Mode */

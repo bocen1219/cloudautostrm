@@ -157,6 +157,7 @@ export type DL302Config = {
   quark_download_api?: 'auto' | 'tv' | 'web'
   quark_intranet_transport?: 'auto' | 'redirect' | 'proxy'
   pan123_transport?: 'redirect' | 'proxy' | 'wan_proxy'
+  pan123_ephemeral_play_mode?: 'auto_on_50006' | 'always' | 'off'
   guangya_transport?: 'auto' | 'redirect' | 'proxy'
   quark_play_mode?: 'all_streaming' | 'wan_streaming' | 'download'
   quark_wan_streaming_enabled?: boolean

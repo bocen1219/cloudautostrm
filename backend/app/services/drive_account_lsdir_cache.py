@@ -367,6 +367,8 @@ def normalize_lsdir_items(parent_path: str, items: list[dict[str, Any]] | None) 
         if not fid or not name:
             continue
         is_dir = _bool_is_dir(raw)
+        if is_dir and name in ("_cloudautostrm_play_tmp", ".cloudautostrm_play_tmp"):
+            continue
         result.append(
             {
                 "fid": fid,

@@ -33,6 +33,7 @@ import uuid
 import zipfile
 
 from fastapi import Request
+from app.core.path_utils import ensure_world_readable_dir
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -415,7 +416,7 @@ def _execute_import_metadata_job(
             paused = True
             break
         try:
-            dst_fp.parent.mkdir(parents=True, exist_ok=True)
+            ensure_world_readable_dir(dst_fp.parent)
             linked = False
             if transfer_mode == "auto" and same_fs:
                 if overwrite and dst_fp.exists():

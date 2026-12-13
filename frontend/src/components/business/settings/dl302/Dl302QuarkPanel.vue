@@ -75,13 +75,44 @@ const {
   saveDl302,
 } = useDl302Context()
 
+const PAN123_EPHEMERAL_MODE_OPTIONS: ReadonlyArray<{
+  value: 'auto_on_50006' | 'always' | 'off'
+  label: string
+  badge: string
+  desc: string
+}> = [
+  {
+    value: 'auto_on_50006',
+    label: '遇 50006 自动兜底（推荐）',
+    badge: '默认智能',
+    desc: '正常播放零额外请求；一旦 123 节点返回 403（50006 风控），自动秒传临时副本至独立隐藏目录并解出边缘直链',
+  },
+  {
+    value: 'always',
+    label: '始终使用临时副本',
+    badge: '兼容纯 302',
+    desc: '每次签链均走同号零流量秒传副本（15 分钟内复用、2 小时后自动回收），适合纯 302 直连频繁遇 50006 的 VPS',
+  },
+  {
+    value: 'off',
+    label: '关闭',
+    badge: '直签原文件',
+    desc: '仅直接签发原文件直链，不创建任何临时播放副本',
+  },
+]
+
 const topology = useDriveTopologyMode()
 const pan123ExpandedManual = ref(false)
 const guangyaExpandedManual = ref(false)
 const quarkExpandedManual = ref(false)
 
 const pan123Expanded = computed(
-  () => !topology.isReady.value || topology.has123Account.value || form.pan123_transport !== 'wan_proxy' || pan123ExpandedManual.value,
+  () =>
+    !topology.isReady.value ||
+    topology.has123Account.value ||
+    form.pan123_transport !== 'wan_proxy' ||
+    (form.pan123_ephemeral_play_mode || 'auto_on_50006') !== 'auto_on_50006' ||
+    pan123ExpandedManual.value,
 )
 
 const guangyaExpanded = computed(
@@ -144,6 +175,42 @@ const quarkExpanded = computed(
           </div>
           <p class="text-[11px] leading-relaxed text-[hsl(var(--muted-foreground))]">{{ opt.desc }}</p>
         </button>
+      </div>
+      <div class="mt-4 space-y-2 border-t border-[hsl(var(--border)/0.7)] pt-3.5">
+        <div class="flex flex-wrap items-center justify-between gap-1">
+          <span class="text-xs font-semibold text-[hsl(var(--foreground))]">123 播放防 50006 临时副本策略</span>
+          <span class="text-[11px] text-[hsl(var(--muted-foreground))]">独立隐藏目录自动排除扫盘，延迟自动回收</span>
+        </div>
+        <div class="grid gap-2.5 sm:grid-cols-3">
+          <button
+            v-for="opt in PAN123_EPHEMERAL_MODE_OPTIONS"
+            :key="opt.value"
+            type="button"
+            :disabled="!canWrite"
+            class="flex flex-col items-start gap-1.5 rounded-xl border p-3 text-left transition-colors cursor-pointer disabled:cursor-not-allowed"
+            :class="
+              form.pan123_ephemeral_play_mode === opt.value
+                ? 'border-[hsl(var(--primary))] bg-[hsl(var(--primary))]/10 ring-1 ring-[hsl(var(--primary)/0.3)]'
+                : 'border-[hsl(var(--border))] bg-[hsl(var(--card))]/70 hover:bg-[hsl(var(--muted))]/50'
+            "
+            @click="form.pan123_ephemeral_play_mode = opt.value"
+          >
+            <div class="flex w-full flex-wrap items-center justify-between gap-1">
+              <span class="text-xs font-semibold text-[hsl(var(--foreground))]">{{ opt.label }}</span>
+              <span
+                class="rounded px-1.5 py-0.5 text-[10px] font-medium"
+                :class="
+                  form.pan123_ephemeral_play_mode === opt.value
+                    ? 'bg-[hsl(var(--primary))]/20 text-[hsl(var(--primary))]'
+                    : 'bg-[hsl(var(--muted))] text-[hsl(var(--muted-foreground))]'
+                "
+              >
+                {{ opt.badge }}
+              </span>
+            </div>
+            <p class="text-[11px] leading-relaxed text-[hsl(var(--muted-foreground))]">{{ opt.desc }}</p>
+          </button>
+        </div>
       </div>
       <template #footer>
         <Button size="sm" :disabled="!canWrite || !configLoaded || savingDl302" @click="saveDl302">

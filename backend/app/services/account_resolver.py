@@ -37,7 +37,9 @@ def resolve_write_adapter(
     name = str(account_name or "").strip()
     factory = None
     try:
-        mgr = DatabaseAccountManager(db, no_login=True)
+        # 仅构建实例不触发网络 I/O（AccountManager.load_accounts 不调 init()）；
+        # 严禁传 no_login=True，否则光鸭/阿里等适配器会将实例锁死为匿名模式并在后续 init()/ls_dir() 报未登录。
+        mgr = DatabaseAccountManager(db, no_login=False)
         factory = getattr(mgr, "manager", None)
     except Exception as exc:  # 账号表读不出来基本都是配置问题
         logger.warning("加载网盘账号失败: %s", exc)
@@ -76,12 +78,18 @@ def resolve_write_adapter(
 
     if not bool(getattr(adapter, "is_active", True)):
         try:
-            adapter.init()
+            init_res = adapter.init()
         except Exception as exc:
             raise bad_request(
                 "DRIVE_ACCOUNT_INIT_FAILED",
                 f"网盘账号登录失败：{resolved}（{exc}）",
             ) from exc
+        if init_res is False and not bool(getattr(adapter, "is_active", False)):
+            detail_err = str(getattr(adapter, "last_init_error", "") or "").strip() or "凭据无效或未登录"
+            raise bad_request(
+                "DRIVE_ACCOUNT_INIT_FAILED",
+                f"网盘账号登录失败：{resolved}（{detail_err}）",
+            )
     return adapter, resolved or str(getattr(adapter, "account_name", "") or "")
 
 

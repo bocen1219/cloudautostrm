@@ -86,6 +86,7 @@ _DECLARATIVE_DL302_KEYS: tuple[str, ...] = (
     "quark_download_api",
     "quark_intranet_transport",
     "pan123_transport",
+    "pan123_ephemeral_play_mode",
     "guangya_transport",
     "quark_play_mode",
     "quark_wan_streaming_enabled",

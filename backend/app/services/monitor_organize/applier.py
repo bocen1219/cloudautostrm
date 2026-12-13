@@ -1408,13 +1408,16 @@ def move_companion_sidecars_local(
             outcomes.append(ApplyOutcome(status="skipped", dest_path=str(dst_path), message="目标字幕已存在，跳过"))
             continue
         try:
-            dst_root.mkdir(parents=True, exist_ok=True)
+            from app.core.path_utils import ensure_world_readable_dir, ensure_world_readable_file
+
+            ensure_world_readable_dir(dst_root)
             if eff_action == "hardlink":
                 os.link(entry, dst_path)
             elif eff_action == "symlink":
                 os.symlink(entry, dst_path)
             elif eff_action == "copy":
                 shutil.copy2(entry, dst_path)
+                ensure_world_readable_file(dst_path)
             else:
                 shutil.move(str(entry), str(dst_path))
             outcomes.append(ApplyOutcome(status="applied", dest_path=str(dst_path), message="伴随字幕已联动"))

@@ -953,6 +953,8 @@ def patch_account(request: Request, account_id: int, payload: DriveAccountUpdate
     from app.services.drive_account_roles import extract_account_role_fields as _extract_role_fields
     old_master_id = _extract_role_fields(resolve_drive_account_config(before_account)).get("master_account_id")
     before_signature = _drive_account_cache_signature(before_account)
+    from app.services.drive_account_post_probe import dispatch_post_update_dirs_and_cache, extract_default_business_dirs
+    before_default_dirs = set(extract_default_business_dirs(before_account))
     old_base_path = before_signature.get("base_path") if before_signature else None
     old_base_paths = before_signature.get("base_paths") if before_signature else None
     old_static_base_path = before_signature.get("static_base_path") if before_signature else None
@@ -1009,16 +1011,13 @@ def patch_account(request: Request, account_id: int, payload: DriveAccountUpdate
     after_signature = _drive_account_cache_signature(account)
     rebuild_dynamic = _should_rebuild_lsdir_cache(before_signature, after_signature)
     rebuild_static = _should_rebuild_static_lsdir_cache(before_signature, after_signature)
-    if str(account.runtime_status or "").strip().lower() == "active" and (rebuild_dynamic or rebuild_static or (old_static_base_path and old_static_base_path != after_signature.get("static_base_path"))):
-        _request_lsdir_cache_rebuild(
-            account_id,
-            source="api.drive_accounts.update",
-            old_base_path=str(old_base_path or "") or None,
-            old_base_paths=list(old_base_paths) if isinstance(old_base_paths, list) else None,
-            old_static_base_path=str(old_static_base_path or "") or None,
-            rebuild_dynamic=rebuild_dynamic,
-            rebuild_static=rebuild_static,
-        )
+    dispatch_post_update_dirs_and_cache(
+        account,
+        before_default_dirs=before_default_dirs,
+        need_cache_rebuild=bool(rebuild_dynamic or rebuild_static or (old_static_base_path and old_static_base_path != after_signature.get("static_base_path"))),
+        rebuild_kwargs={"old_base_path": str(old_base_path or "") or None, "old_base_paths": list(old_base_paths) if isinstance(old_base_paths, list) else None, "old_static_base_path": str(old_static_base_path or "") or None, "rebuild_dynamic": rebuild_dynamic, "rebuild_static": rebuild_static},
+        fallback_rebuild=_request_lsdir_cache_rebuild,
+    )
     return _out(account, db=db)
 
 
@@ -1451,7 +1450,7 @@ def post_account_auth_qrcode_poll(
         if account is None:
             raise not_found("DRIVE_ACCOUNT_NOT_FOUND", "驱动账号不存在")
         was_active = str(getattr(account, "runtime_status", "") or "").strip().lower() == "active"
-        was_first_probe = getattr(account, "last_probe_at", None) is None
+        was_first_probe = getattr(account, "last_checked_at", None) is None
         config = AdapterRegistry.parse_config_json(account.drive_type, account.config_json, account.cookie)
         config.update(config_patch)
         update_drive_account(db, account.id, config=config)
@@ -1792,7 +1791,7 @@ def post_account_auth_sms_submit(request: Request, session_id: str, payload: Dri
     if account is None:
         raise not_found("DRIVE_ACCOUNT_NOT_FOUND", "驱动账号不存在")
     was_active = str(getattr(account, "runtime_status", "") or "").strip().lower() == "active"
-    was_first_probe = getattr(account, "last_probe_at", None) is None
+    was_first_probe = getattr(account, "last_checked_at", None) is None
     config_snapshot = merge_runtime_account_config(account, adapter.export_runtime_config())
     update_drive_account(db, session.account_id, config=config_snapshot)
     db.commit()

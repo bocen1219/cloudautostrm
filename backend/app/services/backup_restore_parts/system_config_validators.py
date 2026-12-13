@@ -166,6 +166,7 @@ def import_declarative_dl302_settings(
     from app.core.errors import ApiError
     from app.services.dl302_settings import (
         GUANGYA_TRANSPORTS,
+        PAN123_EPHEMERAL_PLAY_MODES,
         PAN123_TRANSPORTS,
         get_or_create_dl302_setting,
         load_dl302_config,
@@ -188,6 +189,10 @@ def import_declarative_dl302_settings(
         if dk == "pan123_transport" and val is not None:
             if not isinstance(val, str) or val.strip().lower() not in PAN123_TRANSPORTS:
                 raise ValueError("dl302_settings.pan123_transport 仅支持 'redirect'、'proxy' 或 'wan_proxy'")
+            val = val.strip().lower()
+        if dk == "pan123_ephemeral_play_mode" and val is not None:
+            if not isinstance(val, str) or val.strip().lower() not in PAN123_EPHEMERAL_PLAY_MODES:
+                raise ValueError("dl302_settings.pan123_ephemeral_play_mode 仅支持 'auto_on_50006'、'always' 或 'off'")
             val = val.strip().lower()
         if dk == "guangya_transport" and val is not None:
             if not isinstance(val, str) or val.strip().lower() not in GUANGYA_TRANSPORTS:

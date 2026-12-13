@@ -5,6 +5,34 @@
 
 ---
 
+## [v3.2.1] - 2026-12-13（生产热修专版：123 网盘 403 `50006` 零流量秒传临时副本绕过 + Go 120s 长流断流 & SingleFlight 取消株连根治 + MySQL `playback_records` 1406 截断对齐 + 多 123 账号无效 `self_heal` / 404 掩盖 502 修复 + Compose `UMASK` 兼容与非 root 媒体卷权限收口）
+
+> **数据库迁移**：**零新迁移**（保持单一 Alembic head **`20261211_v3000_merge_dl302_cas_tables`**，`SQLite` / `MySQL 8.0` 双库与 `Base.metadata` 零差异；OpenAPI 升级至 **`v3.2.1`** / **`533`** 条路径且与 `src/types/openapi.gen.ts` 100% 零漂移；全套 6 道后端静态/吞错/架构/错误码/跨模块/结构棘轮门禁 + `sync_public_oss --dry-run` `8/8` + Go 12/12 包 `-race` 与双架构交叉编译 + 前端 `vue-tsc`/Vitest/`vite build` 全绿；PWA `sw.js` 升级至 `cloudautostrm-shell-v3.2.1-r1`）。
+>
+> 1. **`P0-6` · 123 网盘边缘节点 `403 download err: 50006` 零流量秒传临时副本绕过**：
+>    - 新增 `pan123_ephemeral.py` 并在 `Pan123Adapter`、`dl2_redirect`、`uds_control_service`、`core-go/internal/stream/proxy.go` 与前端「123 云盘播放策略」卡片打通全链路策略 `pan123_ephemeral_play_mode`（`auto_on_50006` 默认 / `always` 兼容纯 302 / `off`）；
+>    - Go `openUpstreamChecked` 在 403 时 peek 512B 识别 `50006`/`1010` 触发 `PreferEphemeralReplica`（不拉黑/不排除原主号）；Python 在独立隐藏目录 `/_cloudautostrm_play_tmp`（已在 `normalize_lsdir_items` 默认排除出扫盘与 STRM）凭 `(etag, size)` 零流量秒传出 `play-<24hex>-<原文件名>` 并沿 `auto_redirect=0` HTTP `210` 解出 `cjjd19.com` 边缘直链；同文件 15 分钟内复用防拖拽刷屏，后台延迟 2 小时按双白名单（仅隐藏目录 + 严格正则前缀）安全回收；同步接入 `backup_restore` 声明式配置校验。
+> 2. **`P0-1` / `P0-2` / `P0-4` / `P1-A` · Go 原生数据面稳定性四连修复**：
+>    - **`P0-1` 解除 120s 写超时掐断**：`stream/proxy.go::ServeStream` 与 `gateway.go` 大备份/诊断/导出下载路径显式清除 `SetWriteDeadline(time.Time{})`，彻底消灭 2 分钟长流代理播放与大文件跨盘同步断流；
+>    - **`P0-2` SingleFlight 取消解耦**：`gateway.go`（`resolveSF`）与 `stream/proxy.go`（`rangeSF`）改用 `context.WithoutCancel(r.Context())` + 独立超时（20s / 45s），单客户端拖拽/断连不再株连并发观众集体 502；
+>    - **`P0-4` 修复无头 `206`**：`HeadCache` Case 1 强制校验 `FileSize > 0`，杜绝返回缺少 `Content-Range` 的非法 `206 Partial Content`；
+>    - **`P1-A` WebSocket 帧上限与错误脱敏**：`:8097` 双向 WebSocket 提升至 `SetReadLimit(4 MiB)` 防大库断链；`/dl2/` 解析失败脱敏屏蔽内部 UDS 路径并提炼精炼错误摘要。
+> 3. **`P0-3` · Compose `UMASK` 兼容与本地整理 / 平台迁移剩余 4 处目录权限收口**：
+>    - `docker-entrypoint.sh` 完成 `/run/cloudautostrm` 与 `/app/backend/data` `700/600` 锁定后，校验并应用用户 Compose 显式传入的合法八进制 `UMASK`（未配置保持默认 `077`）；
+>    - `local_adapter.py`、`applier.py`、`jobs_exec.py`、`metadata_plan.py` 全部切换至 `ensure_world_readable_dir` / `ensure_world_readable_file`，确保非 root Emby/Jellyfin 100% 可读。
+> 4. **`P0-5` · MySQL 8.0 严格模式 `playback_records` 写库 `DataError 1406` 根治**：
+>    - 修复 `playback_records.py::build_playback_record` 中 `resolve_reason[:256]` 超出表定义 `VARCHAR(255)` 导致整批遥测回滚丢弃的 Off-by-One 缺陷，统一切净全部字符串列严格 `<=` ORM 列宽，并在 `persist_dataplane_outcomes` 提取脱敏精炼错误摘要。
+> 5. **`P1-B` · 多 123 账号单归属锚定防无效 `self_heal`（3.5s–12.5s）+ 容灾保留 `502` 语义**：
+>    - 单归属有效锚点跨全选路策略（不限 `priority`）优先置顶；未命中 `lsdir_cache` 且非锚定归属号的备号探测/容灾一律传入 `allow_lsdir_self_heal=False` 清零无效扫盘；
+>    - `uds_control_service.py::_resolve_link_with_self_refresh` 同步捕获 `Dl2PathNotFoundError` 支持单归属原号自刷新，多号聚合严格以 `Dl2UpstreamError`(502) 优先于非命中备号 `404` 且绝不向 `dl2_negative_cache` 投毒。
+> 6. **`P0-7` · 光鸭/阿里文件管理误锁匿名态 + 光鸭建目录/空目录协议 + 新建/编辑自动建默认业务目录 + 文件管理切号清旧态**：
+>    - 修复 `account_resolver.py::resolve_write_adapter` 与 `monitor_organize/renumber.py` 误传 `DatabaseAccountManager(db, no_login=True)` 导致光鸭云盘与阿里云盘在文件管理浏览/新建/重命名/删除与编辑选目录时报 `code=1 未登录或 Token 无效` 的根因；`AdapterFactory` 缓存按 `(drive_type, account_name, mode)` 隔离，杜绝匿名分享预览逐出已登录实号会话；
+>    - `guangya_adapter.py` 兼容 Protobuf `omitempty` 空目录 `data={}`（保持对 `data=null` 严格 `ProtocolDriftError`）、兼容 `msg=OK`、在 `mkdir` 优先提取 OpenList `createDirResp` 的 `data.fileId`、幂等兼容 `code=159` 目录已存在并支持 HTTP 404 回退 `/userres/v1/file/create_dir`；
+>    - `drive_provider_service.py::provider_ensure_dir` 复用 `mkdir` 返回的非根 `fid`（防云端最终一致性误报 404）并透传真实失败原因；修复 `drive_accounts.py` 两处 `last_probe_at` 拼写错为 `last_checked_at`，在首探/转在线与 `PATCH` 新增默认业务目录（如 `/转存目录`、`/媒体库`）时自动建目录并写入 `init_dirs` 账号日志；
+>    - `FileManagerPage.vue::handleSwitchSource` 切换存储源时立即清空上一账号的列表、面包屑、缓存徽章与写锁轮询定时器，杜绝切号加载失败时跨账号串显旧文件。
+
+---
+
 ## [v3.2.0] - 2026-12-12（OpenList 边缘网盘驱动插件 & 五道安全铁闸 + `strmedge` 一分钟开箱向导 + `openapi-typescript` 真类型同源 + `:beta / :latest` 双通道发版与 10/10 全盘 VCR + Playwright 双视口黄金路径巡检 + 追剧 `title_match` 脏标题盲测强化）
 
 > **数据库迁移**：**零新迁移**（保持单一 Alembic head **`20261211_v3000_merge_dl302_cas_tables`**，`SQLite` / `MySQL 8.0` 双库与 `Base.metadata` 零差异；OpenAPI 升级至 **`v3.2.0`** / **`533`** 条路径且与 `src/types/openapi.gen.ts` 100% 零漂移；Open-Core 边界严格保持 `NO_SHELL_IMPORT_CORE=0`、37 Cython 模块 + Go 单二进制原生数据面、`scripts/sync_public_oss.py --dry-run` `8/8` 全绿且不导出 `frontend/e2e/`；全套 7 道静态/吞错/错误码/跨模块/结构棘轮/换行门禁全 **`0`**〔`fat_route_db_calls=0/0`、`oversized_functions=111/117`、`oversized_files=37/38`〕；Go 12/12 包 `-race` 全绿；前端 `vue-tsc` + 全量 Vitest + `vite build` 全绿；登记不变量 **`TYPE-INV-1`**、**`REL-INV-1`**、**`VCR-INV-1`**、**`OL-INV-1..4`**、**`EDGE-INV-1`** 与 **`E2E-INV-1..4`**；PWA `sw.js` 升级至 `cloudautostrm-shell-v3.2.0-r17`）。

@@ -243,19 +243,25 @@ class AdapterFactory:
                             sess_obj.trust_env = False
                             sess_obj.proxies = {"http": norm_proxy, "https": norm_proxy}
                 setattr(adapter, "account_name", account_name or "")
-                # v2.54.0: 同一 (drive_type, account_name) 新配置覆盖旧缓存键，防止 50 号 2h 令牌轮换泄漏 Session
+                # v2.54.0 / v3.2.1: 同一 (drive_type, account_name, mode) 新配置覆盖旧缓存键，
+                # 既防 50 号 2h 令牌轮换泄漏 Session，又防匿名分享预览(no_login)误逐出已登录实号缓存。
                 if account_name:
                     prefix_dt = str(drive_type or "").strip()
                     prefix_an = str(account_name or "").strip()
+                    cache_mode = str(cache_key[2] or "")
                     for old_k in list(cls._instance_cache.keys()):
                         if old_k == cache_key:
                             continue
-                        if isinstance(old_k, tuple) and len(old_k) >= 2:
-                            if str(old_k[0] or "") == prefix_dt and str(old_k[1] or "") == prefix_an:
+                        if isinstance(old_k, tuple) and len(old_k) >= 3:
+                            if (
+                                str(old_k[0] or "") == prefix_dt
+                                and str(old_k[1] or "") == prefix_an
+                                and str(old_k[2] or "") == cache_mode
+                            ):
                                 cls._instance_cache.pop(old_k, None)
                         else:
                             parts = str(old_k).split(":", 3)
-                            if len(parts) >= 2 and parts[0] == prefix_dt and parts[1] == prefix_an:
+                            if len(parts) >= 3 and parts[0] == prefix_dt and parts[1] == prefix_an and parts[2] == cache_mode:
                                 cls._instance_cache.pop(old_k, None)
                 cls._instance_cache[cache_key] = adapter
                 return adapter

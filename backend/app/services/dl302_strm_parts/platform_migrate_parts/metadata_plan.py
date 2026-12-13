@@ -355,7 +355,9 @@ def _prune_orphan_strms_with_backup(
             dst_item = (trash_base / Path(rel_item)).resolve()
             if not is_path_within(dst_item, trash_base, strict_child=True):
                 return False
-            dst_item.parent.mkdir(parents=True, exist_ok=True)
+            from app.core.path_utils import ensure_world_readable_dir
+
+            ensure_world_readable_dir(dst_item.parent)
             shutil.move(str(src_res), str(dst_item))
             return True
         except OSError as mv_exc:

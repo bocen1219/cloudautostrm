@@ -50,6 +50,20 @@ else
   echo "[entrypoint] 纯开源壳模式（Dockerfile.oss），启动单 Python 控制面 + Nginx (:5115)"
 fi
 
+# v3.2.1 (P0-3): /run/cloudautostrm 与 /app/backend/data 已完成 700/600 锁定；
+# 若用户在 Compose 中显式配置了合法 3-4 位八进制 UMASK（如 UMASK=022），则生效以兼容非 root 媒体服务器读写共享卷（未配置时默认保持 077）
+if [ -n "${UMASK:-}" ]; then
+  case "$UMASK" in
+    [0-7][0-7][0-7]|[0-7][0-7][0-7][0-7])
+      umask "$UMASK"
+      echo "[entrypoint] 已应用自定义 UMASK=$UMASK（/app/backend/data 与 UDS 目录已锁定 700/600）"
+      ;;
+    *)
+      echo "[entrypoint][WARN] 忽略非法 UMASK=$UMASK（仅接受 3-4 位八进制，保持默认 077）" >&2
+      ;;
+  esac
+fi
+
 # v3.2.0 (WP-4 · INV-43): 向下 100% 兼容的可选非 root 降权
 # - 默认 PUID=0 / PGID=0：保持 root 运行，存量 chmod 700/600 老数据卷零破坏无感平滑升级
 # - 非零 PUID/PGID：仅对容器自身运行目录与 /app/backend/data 调整属主，严禁对大体积 /strm 挂载卷做递归 chown

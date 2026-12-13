@@ -169,6 +169,7 @@ class DL302ConfigOut(BaseModel):
     quark_download_api: Literal["auto", "tv", "web"] = "auto"
     quark_intranet_transport: Literal["auto", "redirect", "proxy"] = "auto"
     pan123_transport: Literal["redirect", "proxy", "wan_proxy"] = "wan_proxy"
+    pan123_ephemeral_play_mode: Literal["auto_on_50006", "always", "off"] = "auto_on_50006"
     guangya_transport: Literal["auto", "redirect", "proxy"] = "auto"
     quark_play_mode: Literal["all_streaming", "wan_streaming", "download"] = "download"
     quark_wan_streaming_enabled: bool = False
@@ -212,6 +213,7 @@ class DL302ConfigUpdateIn(BaseModel):
     quark_download_api: Literal["auto", "tv", "web"] | None = Field(default=None)
     quark_intranet_transport: Literal["auto", "redirect", "proxy"] | None = Field(default=None)
     pan123_transport: Literal["redirect", "proxy", "wan_proxy"] | None = Field(default=None)
+    pan123_ephemeral_play_mode: Literal["auto_on_50006", "always", "off"] | None = Field(default=None)
     guangya_transport: Literal["auto", "redirect", "proxy"] | None = Field(default=None)
     quark_play_mode: Literal["all_streaming", "wan_streaming", "download"] | None = Field(default=None)
     quark_wan_streaming_enabled: bool | None = Field(default=None)

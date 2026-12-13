@@ -71,6 +71,7 @@ DL302_DL2_PREFER_CACHED_ACCOUNT_KEY = "Dl2PreferCachedAccount"
 DL302_QUARK_DOWNLOAD_API_KEY = "QuarkDownloadAPI"
 DL302_QUARK_INTRANET_TRANSPORT_KEY = "QuarkIntranetTransport"
 DL302_PAN123_TRANSPORT_KEY = "Pan123Transport"
+DL302_PAN123_EPHEMERAL_PLAY_MODE_KEY = "Pan123EphemeralPlayMode"
 DL302_GUANGYA_TRANSPORT_KEY = "GuangyaTransport"
 DL302_QUARK_PLAY_MODE_KEY = "QuarkPlayMode"
 DL302_QUARK_WAN_STREAMING_KEY = "QuarkWanStreamingEnabled"
@@ -88,6 +89,7 @@ DL2_STICKY_SCOPES = ("auto", "client_ip", "client_ip_path", "device_id")
 QUARK_DOWNLOAD_APIS = ("auto", "tv", "web")
 QUARK_INTRANET_TRANSPORTS = ("auto", "redirect", "proxy")
 PAN123_TRANSPORTS = ("redirect", "proxy", "wan_proxy")
+PAN123_EPHEMERAL_PLAY_MODES = ("auto_on_50006", "always", "off")
 GUANGYA_TRANSPORTS = ("auto", "redirect", "proxy")
 QUARK_PLAY_MODES = ("all_streaming", "wan_streaming", "download")
 QUARK_STREAMING_FALLBACKS = ("fallback_raw", "strict")
@@ -188,6 +190,7 @@ def serialize_dl302_config_kv(payload: dict[str, object]) -> str:
         DL302_QUARK_DOWNLOAD_API_KEY,
         DL302_QUARK_INTRANET_TRANSPORT_KEY,
         DL302_PAN123_TRANSPORT_KEY,
+        DL302_PAN123_EPHEMERAL_PLAY_MODE_KEY,
         DL302_GUANGYA_TRANSPORT_KEY,
         DL302_QUARK_PLAY_MODE_KEY,
         DL302_QUARK_WAN_STREAMING_KEY,
@@ -264,22 +267,18 @@ def load_dl302_config(item: DL302Setting | None) -> dict[str, object]:
         cas_workers = 4
     dl2_strm_drives = parse_dl2_strm_drives(payload.get(DL302_DL2_STRM_DRIVES_KEY))
     dl2_route_strategy = str(payload.get(DL302_DL2_ROUTE_STRATEGY_KEY, "") or "").strip().lower() or "priority"
-    if dl2_route_strategy not in DL2_ROUTE_STRATEGIES:
-        dl2_route_strategy = "priority"
+    def _enum(key: str, allowed: tuple[str, ...], default: str) -> str:
+        val = str(payload.get(key, "") or "").strip().lower() or default
+        return val if val in allowed else default
+
+    dl2_route_strategy = _enum(DL302_DL2_ROUTE_STRATEGY_KEY, DL2_ROUTE_STRATEGIES, "priority")
     prefer_cached_raw = str(payload.get(DL302_DL2_PREFER_CACHED_ACCOUNT_KEY, "") or "").strip().lower()
     dl2_prefer_cached_account = False if prefer_cached_raw in {"0", "false", "no", "off"} else True
-    quark_download_api = str(payload.get(DL302_QUARK_DOWNLOAD_API_KEY, "") or "").strip().lower() or "auto"
-    if quark_download_api not in QUARK_DOWNLOAD_APIS:
-        quark_download_api = "auto"
-    quark_intranet_transport = str(payload.get(DL302_QUARK_INTRANET_TRANSPORT_KEY, "") or "").strip().lower() or "auto"
-    if quark_intranet_transport not in QUARK_INTRANET_TRANSPORTS:
-        quark_intranet_transport = "auto"
-    pan123_transport = str(payload.get(DL302_PAN123_TRANSPORT_KEY, "") or "").strip().lower() or DEFAULT_PAN123_TRANSPORT
-    if pan123_transport not in PAN123_TRANSPORTS:
-        pan123_transport = DEFAULT_PAN123_TRANSPORT
-    guangya_transport = str(payload.get(DL302_GUANGYA_TRANSPORT_KEY, "") or "").strip().lower() or DEFAULT_GUANGYA_TRANSPORT
-    if guangya_transport not in GUANGYA_TRANSPORTS:
-        guangya_transport = DEFAULT_GUANGYA_TRANSPORT
+    quark_download_api = _enum(DL302_QUARK_DOWNLOAD_API_KEY, QUARK_DOWNLOAD_APIS, "auto")
+    quark_intranet_transport = _enum(DL302_QUARK_INTRANET_TRANSPORT_KEY, QUARK_INTRANET_TRANSPORTS, "auto")
+    pan123_transport = _enum(DL302_PAN123_TRANSPORT_KEY, PAN123_TRANSPORTS, DEFAULT_PAN123_TRANSPORT)
+    pan123_ephemeral_play_mode = _enum(DL302_PAN123_EPHEMERAL_PLAY_MODE_KEY, PAN123_EPHEMERAL_PLAY_MODES, "auto_on_50006")
+    guangya_transport = _enum(DL302_GUANGYA_TRANSPORT_KEY, GUANGYA_TRANSPORTS, DEFAULT_GUANGYA_TRANSPORT)
     quark_wan_raw = str(payload.get(DL302_QUARK_WAN_STREAMING_KEY, "") or "").strip().lower()
     quark_wan_streaming_enabled = quark_wan_raw in {"1", "true", "yes", "on"}
     quark_play_mode = str(payload.get(DL302_QUARK_PLAY_MODE_KEY, "") or "").strip().lower()
@@ -287,20 +286,10 @@ def load_dl302_config(item: DL302Setting | None) -> dict[str, object]:
         quark_play_mode = "wan_streaming" if quark_wan_streaming_enabled else "download"
     if quark_play_mode in {"all_streaming", "wan_streaming"}:
         quark_wan_streaming_enabled = True
-    quark_lan_default_quality = str(payload.get(DL302_QUARK_LAN_QUALITY_KEY, "") or "").strip().lower() or "4k"
-    if quark_lan_default_quality not in QUARK_STREAMING_QUALITIES:
-        quark_lan_default_quality = "4k"
-    quark_wan_default_quality = str(payload.get(DL302_QUARK_WAN_QUALITY_KEY, "") or "").strip().lower() or "super"
-    if quark_wan_default_quality not in QUARK_STREAMING_QUALITIES:
-        quark_wan_default_quality = "super"
-    quark_streaming_fallback = (
-        str(payload.get(DL302_QUARK_STREAMING_FALLBACK_KEY, "") or "").strip().lower() or "fallback_raw"
-    )
-    if quark_streaming_fallback not in QUARK_STREAMING_FALLBACKS:
-        quark_streaming_fallback = "fallback_raw"
-    quark_m3u8_policy = str(payload.get(DL302_QUARK_M3U8_POLICY_KEY, "") or "").strip().lower() or "auto"
-    if quark_m3u8_policy not in QUARK_M3U8_POLICIES:
-        quark_m3u8_policy = "auto"
+    quark_lan_default_quality = _enum(DL302_QUARK_LAN_QUALITY_KEY, QUARK_STREAMING_QUALITIES, "4k")
+    quark_wan_default_quality = _enum(DL302_QUARK_WAN_QUALITY_KEY, QUARK_STREAMING_QUALITIES, "super")
+    quark_streaming_fallback = _enum(DL302_QUARK_STREAMING_FALLBACK_KEY, QUARK_STREAMING_FALLBACKS, "fallback_raw")
+    quark_m3u8_policy = _enum(DL302_QUARK_M3U8_POLICY_KEY, QUARK_M3U8_POLICIES, "auto")
     dl2_url_token = str(payload.get(DL302_DL2_URL_TOKEN_KEY, "") or "").strip()
     dl2_default_master_policy = str(payload.get(DL302_DL2_DEFAULT_MASTER_POLICY_KEY, "") or "").strip().lower() or "master_fallback_only"
     if dl2_default_master_policy not in DL2_MASTER_PLAYBACK_POLICIES:
@@ -340,6 +329,7 @@ def load_dl302_config(item: DL302Setting | None) -> dict[str, object]:
         "quark_download_api": quark_download_api,
         "quark_intranet_transport": quark_intranet_transport,
         "pan123_transport": pan123_transport,
+        "pan123_ephemeral_play_mode": pan123_ephemeral_play_mode,
         "guangya_transport": guangya_transport,
         "quark_play_mode": quark_play_mode,
         "quark_wan_streaming_enabled": quark_wan_streaming_enabled,
@@ -1052,6 +1042,7 @@ _DL302_ENUM_UPDATE_SPECS: tuple[tuple[str, str, tuple[str, ...], str], ...] = (
     ("quark_download_api", DL302_QUARK_DOWNLOAD_API_KEY, QUARK_DOWNLOAD_APIS, "夸克播放取链模式"),
     ("quark_intranet_transport", DL302_QUARK_INTRANET_TRANSPORT_KEY, QUARK_INTRANET_TRANSPORTS, "夸克传输策略"),
     ("pan123_transport", DL302_PAN123_TRANSPORT_KEY, PAN123_TRANSPORTS, "123 云盘播放传输策略"),
+    ("pan123_ephemeral_play_mode", DL302_PAN123_EPHEMERAL_PLAY_MODE_KEY, PAN123_EPHEMERAL_PLAY_MODES, "123 防 50006 临时秒传副本策略"),
     ("guangya_transport", DL302_GUANGYA_TRANSPORT_KEY, GUANGYA_TRANSPORTS, "光鸭云盘播放传输策略"),
     ("quark_lan_default_quality", DL302_QUARK_LAN_QUALITY_KEY, QUARK_STREAMING_QUALITIES, "夸克内网默认画质"),
     ("quark_wan_default_quality", DL302_QUARK_WAN_QUALITY_KEY, QUARK_STREAMING_QUALITIES, "夸克外网默认画质"),

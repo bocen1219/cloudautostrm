@@ -651,6 +651,7 @@ async function loadDir(refresh = false, targetPath?: string, opts?: { silent?: b
 }
 
 function handleSwitchSource(key: string) {
+  stopWriteWatch()
   if (deepSearchAbort) {
     deepSearchAbort.abort()
     deepSearchAbort = null
@@ -658,7 +659,21 @@ function handleSwitchSource(key: string) {
   ++deepSearchSeq
   activeSourceKey.value = key
   const src = sources.value.find((s) => s.source_key === key)
-  currentPath.value = src?.root_path || '/'
+  const rootPath = src?.root_path || '/'
+  currentPath.value = rootPath
+  // 切换存储源时立即清空上一账号的目录列表、面包屑与缓存标签，防止加载失败时跨账号串显旧文件
+  entries.value = []
+  breadcrumbs.value = [{ name: src?.account_name || src?.label || '根目录', path: rootPath }]
+  fromCache.value = false
+  cachedAt.value = null
+  cacheZone.value = src?.storage_kind === 'local' ? 'local' : 'normal'
+  cacheAgeSeconds.value = null
+  cacheStale.value = false
+  browseProfile.value = null
+  browseTruncated.value = false
+  browseCooldownSec.value = 0
+  activeWrites.value = []
+  silentRefreshing.value = false
   instantFilter.value = ''
   liveBrowseMode.value = false
   deepSearchMode.value = false

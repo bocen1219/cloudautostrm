@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "cloudautostrm-api",
-    "version": "v3.2.0"
+    "version": "v3.2.1"
   },
   "paths": {
     "/api/auth/login-background": {
@@ -32845,6 +32845,16 @@
             "title": "Pan123 Transport",
             "default": "wan_proxy"
           },
+          "pan123_ephemeral_play_mode": {
+            "type": "string",
+            "enum": [
+              "auto_on_50006",
+              "always",
+              "off"
+            ],
+            "title": "Pan123 Ephemeral Play Mode",
+            "default": "auto_on_50006"
+          },
           "guangya_transport": {
             "type": "string",
             "enum": [
@@ -33307,6 +33317,22 @@
               }
             ],
             "title": "Pan123 Transport"
+          },
+          "pan123_ephemeral_play_mode": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "auto_on_50006",
+                  "always",
+                  "off"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pan123 Ephemeral Play Mode"
           },
           "guangya_transport": {
             "anyOf": [

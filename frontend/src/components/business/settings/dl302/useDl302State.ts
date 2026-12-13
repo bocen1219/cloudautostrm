@@ -673,6 +673,7 @@ export function useDl302State(props: Dl302SectionProps) {
     quark_download_api: 'auto' as 'auto' | 'tv' | 'web',
     quark_intranet_transport: 'auto' as 'auto' | 'redirect' | 'proxy',
     pan123_transport: 'wan_proxy' as 'redirect' | 'proxy' | 'wan_proxy',
+    pan123_ephemeral_play_mode: 'auto_on_50006' as 'auto_on_50006' | 'always' | 'off',
     guangya_transport: 'auto' as 'auto' | 'redirect' | 'proxy',
     quark_play_mode: 'download' as 'all_streaming' | 'wan_streaming' | 'download',
     quark_wan_streaming_enabled: false,
@@ -1126,6 +1127,7 @@ export function useDl302State(props: Dl302SectionProps) {
       dl2_sticky_scope: form.dl2_sticky_scope,
       dl2_jit_timeout_sec: Number(form.dl2_jit_timeout_sec || 10),
       pan123_transport: form.pan123_transport,
+      pan123_ephemeral_play_mode: form.pan123_ephemeral_play_mode,
       guangya_transport: form.guangya_transport,
       quark_download_api: form.quark_download_api,
       quark_intranet_transport: form.quark_intranet_transport,
@@ -1285,6 +1287,10 @@ export function useDl302State(props: Dl302SectionProps) {
       data.pan123_transport === 'redirect' || data.pan123_transport === 'proxy' || data.pan123_transport === 'wan_proxy'
         ? data.pan123_transport
         : 'wan_proxy'
+    form.pan123_ephemeral_play_mode =
+      data.pan123_ephemeral_play_mode === 'always' || data.pan123_ephemeral_play_mode === 'off'
+        ? data.pan123_ephemeral_play_mode
+        : 'auto_on_50006'
     form.guangya_transport =
       data.guangya_transport === 'redirect' || data.guangya_transport === 'proxy' || data.guangya_transport === 'auto'
         ? data.guangya_transport
@@ -1692,6 +1698,7 @@ export function useDl302State(props: Dl302SectionProps) {
         quark_download_api: form.quark_download_api,
         quark_intranet_transport: form.quark_intranet_transport,
         pan123_transport: form.pan123_transport,
+      pan123_ephemeral_play_mode: form.pan123_ephemeral_play_mode,
         guangya_transport: form.guangya_transport,
         quark_play_mode: form.quark_play_mode,
         quark_wan_streaming_enabled: form.quark_play_mode !== 'download',

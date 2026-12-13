@@ -614,7 +614,7 @@ def renumber_variety(
     _emit({"stage": "init", "done": 0, "total": 0, "current_file": "", "message": "正在初始化网盘账号连接..."})
 
     name = (account_name or "").strip()
-    mgr = DatabaseAccountManager(db, no_login=True)
+    mgr = DatabaseAccountManager(db, no_login=False)
     if name:
         adapter = mgr.manager.get_adapter(name) or mgr.get_adapter_for_task({"account_name": name}, allow_inactive=True)
         if adapter is None:

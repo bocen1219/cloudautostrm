@@ -527,22 +527,41 @@ def provider_ensure_dir(
     if norm_path == "/":
         return {"ok": True, "fid": root_fid, "dir_path": "/"}
 
+    root_fids = _root_fid_candidates(snap.drive_type, root_fid)
+    mkdir_fid = ""
+    mkdir_err = ""
     try:
         with drive_op_priority(PRIORITY_INTERACTIVE):
             adapter = _create_adapter(snap)
             if create_if_missing:
                 mkdir_fn = getattr(adapter, "mkdir", None)
                 if callable(mkdir_fn):
-                    mkdir_fn(norm_path)
+                    mkdir_res = mkdir_fn(norm_path)
+                    if isinstance(mkdir_res, dict):
+                        m_code = mkdir_res.get("code")
+                        if mkdir_res.get("ok") is False or (m_code is not None and str(m_code).strip() not in {"0", "200", ""}):
+                            mkdir_err = str(mkdir_res.get("message") or mkdir_res.get("msg") or f"code={m_code}").strip()
+                        else:
+                            m_data = mkdir_res.get("data")
+                            if isinstance(m_data, dict):
+                                cand = str(m_data.get("fid") or m_data.get("file_id") or m_data.get("fileId") or "").strip()
+                                if cand and cand not in root_fids:
+                                    mkdir_fid = cand
             get_fids_fn = getattr(adapter, "get_fids", None)
             if not callable(get_fids_fn):
-                raise ApiError(
-                    code="VALIDATION_ERROR",
-                    message=f"网盘驱动 {snap.drive_type} 不支持按路径查询目录 ID",
-                    http_status=400,
-                )
-            fids_res = get_fids_fn([norm_path])
-            fid = _extract_fid_from_get_fids(fids_res, norm_path)
+                if mkdir_fid:
+                    fid = mkdir_fid
+                else:
+                    raise ApiError(
+                        code="VALIDATION_ERROR",
+                        message=f"网盘驱动 {snap.drive_type} 不支持按路径查询目录 ID",
+                        http_status=400,
+                    )
+            else:
+                fids_res = get_fids_fn([norm_path])
+                fid = _extract_fid_from_get_fids(fids_res, norm_path)
+                if (not fid or fid in root_fids) and mkdir_fid:
+                    fid = mkdir_fid
     except ApiError:
         raise
     except Exception as exc:
@@ -552,8 +571,14 @@ def provider_ensure_dir(
             http_status=502,
         ) from exc
 
-    root_fids = _root_fid_candidates(snap.drive_type, root_fid)
     if not fid or fid in root_fids:
+        if mkdir_err:
+            safe_err = _sanitize_error_message(RuntimeError(mkdir_err), snap)
+            raise ApiError(
+                code="INTERNAL_ERROR",
+                message=f"创建云盘目录失败（{norm_path}）：{safe_err}",
+                http_status=502,
+            )
         raise ApiError(
             code="FILE_MANAGER_PATH_NOT_FOUND",
             message=f"非根云盘目录定位失败，拒绝回落根目录：{norm_path}",

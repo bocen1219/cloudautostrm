@@ -127,7 +127,9 @@ class LocalAdapter:
         if err:
             return {"code": -1, "message": err}
         try:
-            os.makedirs(target, exist_ok=True)
+            from app.core.path_utils import ensure_world_readable_dir
+
+            ensure_world_readable_dir(target)
         except OSError as exc:
             logger.warning("本地 mkdir 失败 path=%s: %s", target, exc)
             return {"code": -1, "message": str(exc)}
