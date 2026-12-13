@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import logging
 import os
 import posixpath
@@ -65,6 +66,78 @@ def resolve_tmdb_latest_aired_episode(details: dict[str, Any] | None) -> tuple[i
     if season <= 0 or episode <= 0:
         return None, None, "TMDB last/next episode 数据缺失"
     return season, episode, None
+
+
+def resolve_saved_task_progress(
+    db: Session, task: Any, *, global_words: Any = None,
+) -> tuple[int | None, int | None]:
+    """主链预览缺失时，只取本任务正片的实际落盘记录，绝不拿搜索标题或 TMDB 已播数推断。"""
+    from app.models.drama_episode_progress_index import DramaEpisodeProgressIndex as Index
+    from app.models.execution_logs_v2 import TaskExecutionFile
+    from app.services.drama_episode_slot import apply_global_ep_offset_to_slot
+    from app.services.drama_progress_index import extract_content_variant_from_name
+    from app.services.task_savepath_snapshot import _is_video_name
+
+    if str(getattr(task, "tmdb_media_type", "")).lower() == "movie":
+        return None, None
+    uid = str(getattr(task, "task_uid", "") or "")
+    task_id = int(getattr(task, "id", 0) or 0)
+    pairs: set[tuple[int, int]] = set()
+
+    def add(sn: Any, ep: Any) -> bool:
+        if not str(sn).isdigit() or not str(ep).isdigit() or len(str(sn)) > 3 or len(str(ep)) > 4 or int(ep) <= 0:
+            return False
+        pairs.add((int(sn), int(ep)))
+        return True
+
+    def add_file(name: str) -> None:
+        if not name or not _is_video_name(name) or extract_content_variant_from_name(name) != "main":
+            return
+        sig = library_episode_dedup.extract_episode_signature(name)
+        sn, ep = sig.get("season"), sig.get("episode")
+        if ep:
+            sn = 1 if sn is None else sn
+            if global_words:
+                sn, ep = apply_global_ep_offset_to_slot(name, "", sn, ep, global_words=global_words)
+            add(sn, ep)
+
+    def entries(raw: str | None) -> list:
+        try:
+            data = json.loads(raw or "[]")
+        except (TypeError, ValueError) as exc:
+            logger.debug("invalid saved episode history task_id=%s: %s", task_id, exc)
+            return []
+        return data if isinstance(data, list) else []
+
+    for item in entries(getattr(task, "transferred_history_json", None)):
+        if not isinstance(item, dict) or (item.get("content_variant") or "main") != "main":
+            continue
+        if not add(item.get("season"), item.get("episode")):
+            add_file(item.get("target_name") or item.get("origin_name") or "")
+    if uid:
+        snapshot = db.scalar(select(TaskSavepathSnapshot).where(TaskSavepathSnapshot.task_uid == uid))
+        if snapshot and snapshot.savepath.rstrip("/") == str(getattr(task, "savepath", "") or "").rstrip("/"):
+            if not add(snapshot.saved_latest_season, snapshot.saved_latest_episode):
+                add_file(snapshot.saved_latest_name or "")
+                for item in entries(snapshot.files_json):
+                    if isinstance(item, dict):
+                        add_file(item.get("file_name") or "")
+    if task_id > 0:
+        indexed = db.execute(
+            select(Index.season, Index.episode).where(Index.task_id == task_id, Index.content_variant == "main", Index.episode > 0)
+            .order_by(Index.season.desc(), Index.episode.desc()).limit(1)
+        ).first()
+        if indexed:
+            add(*indexed)
+        if not pairs:
+            rows = db.execute(
+                select(TaskExecutionFile.target_name, TaskExecutionFile.origin_name)
+                .where(TaskExecutionFile.task_id == task_id, TaskExecutionFile.status == "transferred")
+                .order_by(TaskExecutionFile.id.desc()).limit(200)
+            )
+            for target, origin in rows:
+                add_file(target or origin)
+    return max(pairs) if pairs else (None, None)
 
 
 def resolve_saved_latest_episode_from_snapshot(

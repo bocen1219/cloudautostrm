@@ -48,7 +48,7 @@ _RE_EPISODE_ONLY = re.compile(rf"(?:\bEP(?:ISODE)?\s*0*(\d{{1,4}})\b|第\s*0*({_
 _RE_EPISODE_BARE_CN = re.compile(rf"(?<![0-9第])0*({_CN_NUM_TOKEN})\s*[集期话話]")
 _RE_EPISODE_BARE_NUM = re.compile(r"(?:(?<=\s)|^)(0*\d{1,4})(?=\s|$)")
 _RE_NOISE_TOKEN = re.compile(
-    r"(?<![a-z0-9])(?:4k|8k|2160p|1080p|720p|bluray|blu-?ray|bdrip|bd|remux|web-?dl|webrip|web|hdtv|hdr10\+|hdr(?:10|vivid)?|sdr|hd|hq|dv|dolby|vision|x264|x265|h\.?264|h\.?265|hevc|avc|aac|dts|truehd|atmos|flac|ddp?(?:5\.1)?|uhd|60fps|10bit|mp4|mkv|nf|netflix|atvp|dsnp|amzn|hmax|baha)(?![a-z0-9])",
+    r"(?<![a-z0-9])(?:4k|8k|2160p|1080p|720p|bluray|blu-?ray|bdrip|bd|remux|web-?dl|webrip|web|hdtv|hdr10\+|hdr(?:10|vivid)?|sdr|hd|hq|dv|dolby|vision|x264|x265|h\.?264|h\.?265|hevc|avc|aac|dts|truehd|atmos|flac|ddp?(?:\s*[257](?:\s*\.\s*|\s+)[01])?|uhd|60fps|10bit|mp4|mkv|nf|netflix|atvp|dsnp|amzn|hmax|baha)(?![a-z0-9])",
     re.IGNORECASE,
 )
 _RE_SIZE_TOKEN = re.compile(r"(?<![0-9a-z])\d+(?:\.\d+)?\s*(?:[gmt]i?b|[gmt])(?![a-z0-9])", re.IGNORECASE)
@@ -447,6 +447,27 @@ def title_match_score(title: str, names: tuple[str, ...] | list[str]) -> float:
             if anchor_score > best:
                 best = anchor_score
     return best
+
+
+def share_identity_conflicts(title: str, names: list[str], detail: dict | None = None) -> bool:
+    """显式年份冲突和带季集号的异剧不可被反向锚点或向量召回重新放行。"""
+    text = _preclean_for_reverse_anchor(title)
+    parsed = parse_title(title)
+    if detail:
+        years = {str(detail.get(k) or "")[:4] for k in ("first_air_date", "release_date", "year")}
+        for item in detail.get("seasons") or ():
+            if isinstance(item, dict) and str(item.get("season_number")) == str(parsed.season):
+                years.add(str(item.get("air_date") or "")[:4])
+        years = {y for y in years if _RE_YEAR_BARE.fullmatch(y)}
+        if years:
+            for match in _RE_YEAR_BRACKETS.finditer(text):
+                if match.group()[1:-1].strip() not in years:
+                    return True
+    if not _RE_SEASON_EPISODE.search(text):
+        return False
+    # 结构化单集帖去掉规格后必须保留完整片名，不能用“包含片名”放行衍生剧。
+    subjects = {_normalize_compact(x) for x in parsed.subjects}
+    return not any(_normalize_compact(n) in subjects for n in names if n)
 
 
 def title_matches_names(title: str, names: tuple[str, ...] | list[str], *, threshold: float = DEFAULT_MATCH_THRESHOLD) -> bool:

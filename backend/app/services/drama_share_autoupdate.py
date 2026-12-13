@@ -39,7 +39,8 @@ from app.services.resource_share_identity import (
 from app.services.savepath_reanchor import reanchor_task_savepath_for_drive
 from app.services.share_preview_batch import preview_share_batch
 from app.services.task_share_links import replace_active_link
-from app.services.title_match import extract_progress, title_matches_names
+from app.services.title_match import extract_progress, share_identity_conflicts, title_matches_names
+from app.services.drama_update_progress import resolve_saved_task_progress
 from app.services.title_vector_match import is_vector_fallback_enabled, vector_recall
 from app.services.tmdb_cache import get_tmdb_detail_cached
 
@@ -312,7 +313,7 @@ def _resolve_current_progress(
     global_words: Any = None,
 ) -> tuple[int | None, int | None]:
     """T4 (R2-111): 优先复用 library_episode_dedup.extract_episode_signature（支持沉浸/加更/抢鲜/上下/第N期）与全局偏移词。"""
-    if current_preview is None:
+    if current_preview is None or getattr(current_preview, "ok", True) is False:
         return None, None
     best_key: tuple[int, int] | None = None
     latest = getattr(current_preview, "latest_video", None)
@@ -331,7 +332,7 @@ def _resolve_current_progress(
             sig = extract_episode_signature(nm)
             ep = sig.get("episode")
             if ep is not None and int(ep) > 0:
-                sn = int(sig.get("season") or 1)
+                sn = int(sig["season"]) if sig.get("season") is not None else 1
                 if global_words:
                     adj_sn, adj_ep = apply_global_ep_offset_to_slot(nm, "", sn, int(ep), global_words=global_words)
                     sn, ep = int(adj_sn or sn), int(adj_ep or ep)
@@ -344,8 +345,6 @@ def _resolve_current_progress(
     if best_key is not None:
         return best_key
 
-    if latest is None:
-        return None, None
     season = _pick_int(getattr(latest, "season", None))
     episode = _pick_int(getattr(latest, "episode", None))
     return season, episode
@@ -548,6 +547,7 @@ def build_pending_episode_share_queue(
     baseline_se: tuple[int, int] | None = None,
     max_items: int = 12,
     now_utc: datetime | None = None,
+    latest_primary: bool = False,
 ) -> tuple[dict[str, Any] | None, list[dict[str, Any]], bool]:
     """v2.61.3 (WP-2.2 / INV-17): 多集单文件候选取并集并升序排队列；同轮存在覆盖最新集的全包候选时全包严格优先。
 
@@ -633,6 +633,8 @@ def build_pending_episode_share_queue(
 
     cap = max(1, min(12, int(max_items or 12)))
     ordered = [grouped[k] for k in sorted(grouped.keys())][:cap]
+    if latest_primary:
+        ordered.insert(0, ordered.pop())  # 115 主链保留最新集，其余缺集仍按升序补存
     primary = ordered[0]
     if len(ordered) == 1:
         return primary, [], False
@@ -839,7 +841,7 @@ def _search_candidates(
     fetch_timeout_s: float = 12.0,
     tmdb_id: int | None = None,
     media_type: str | None = None,
-    target_season: int | None = None,
+    target_season: int | None = None, tmdb_detail: dict[str, Any] | None = None,
 ) -> tuple[list[dict[str, Any]], bool, dict[str, Any]]:
     drives = {d.strip().lower() for d in (allowed_drives or {"115"}) if str(d or "").strip()} or {"115"}
     query_drive = next(iter(drives)) if len(drives) == 1 else ""
@@ -877,12 +879,7 @@ def _search_candidates(
             now_mono = time.monotonic()
             if deadline_mono is not None and now_mono >= deadline_mono:
                 budget_exhausted = True
-                _emit(
-                    "search_budget_exhausted",
-                    f"检索超预算，已采集 {len(all_items)} 条",
-                    done=idx - 1,
-                    total=total_kw,
-                )
+                _emit("search_budget_exhausted", f"检索超预算，已采集 {len(all_items)} 条", done=idx - 1, total=total_kw)
                 break
             _emit(
                 f"{pass_label}:{keyword[:24]}",
@@ -1000,8 +997,7 @@ def _search_candidates(
                 {
                     "shareurl": shareurl,
                     "taskname": str(item.get("taskname") or item.get("content") or "").strip(),
-                    "source": str(item.get("source") or ""),
-                    "channel": str(item.get("channel") or ""),
+                    "source": str(item.get("source") or ""), "channel": str(item.get("channel") or ""),
                     "datetime": str(item.get("datetime") or "").strip(),
                 }
             )
@@ -1011,9 +1007,11 @@ def _search_candidates(
             stats["skip_drive_mismatch"] = int(stats.get("skip_drive_mismatch") or 0) + 1
             continue
         title = str(item.get("taskname") or item.get("content") or "").strip()
-        if not _title_matches_tmdb_names(title, names):
-            stats["skip_tmdb_mismatch"] = int(stats.get("skip_tmdb_mismatch") or 0) + 1
-            mismatch_pool.append(item)
+        conflict = share_identity_conflicts(title, names, tmdb_detail)
+        if conflict or not _title_matches_tmdb_names(title, names):
+            stats["skip_tmdb_mismatch"] += 1
+            if not conflict:
+                mismatch_pool.append(item)
             continue
         seen_urls.add(shareurl)
         filtered.append(item)
@@ -1184,6 +1182,9 @@ def resolve_drama_shareurl_update(
     from app.services.monitor_organize.identify_words import get_global_identify_words
     task_global_words = get_global_identify_words(db)
     current_season, current_episode = _resolve_current_progress(current_preview, global_words=task_global_words)
+    if current_season is None or not current_episode:
+        current_season, current_episode = resolve_saved_task_progress(db, task, global_words=task_global_words)
+    current_label = f"S{current_season:02d}E{current_episode:02d}" if current_episode and current_season is not None else "unknown"
     current_metrics = extract_share_quality_metrics(
         current_preview,
         shareurl=old_shareurl,
@@ -1202,7 +1203,7 @@ def resolve_drama_shareurl_update(
     suggestions, suggestions_changed, search_stats = _search_candidates(
         db, names=tmdb_context.names, search_queries=season_queries, allowed_drives=search_drives, on_progress=on_progress,
         deep=search_deep, deadline_mono=search_deadline_mono, fetch_timeout_s=fetch_timeout_s,
-        tmdb_id=getattr(task, "tmdb_id", None), media_type=task_media_type, target_season=target_season,
+        tmdb_id=getattr(task, "tmdb_id", None), media_type=task_media_type, target_season=target_season, tmdb_detail=tmdb_context.detail,
     )
     magnet_suggestions = [s for s in suggestions if str(s.get("drive_type") or "").lower() == "magnet" or str(s.get("shareurl") or "").strip().lower().startswith("magnet:?")]
     if magnet_suggestions:
@@ -1283,11 +1284,10 @@ def resolve_drama_shareurl_update(
         if mf_resp is not None:
             return mf_resp
         logger.info(
-            "[shareurl_autoupdate] no_better_candidate_before_preview task_id=%s task_uid=%s current=S%sE%s stats=%s",
+            "[shareurl_autoupdate] no_better_candidate_before_preview task_id=%s task_uid=%s current=%s stats=%s",
             int(getattr(task, "id", 0) or 0),
             str(getattr(task, "task_uid", "") or ""),
-            str(current_season or ""),
-            str(current_episode or ""),
+            current_label,
             json.dumps(
                 {
                     "search": search_stats,
@@ -1501,7 +1501,7 @@ def resolve_drama_shareurl_update(
             passing_queue_candidates,
             library_existing_episodes=lib_existing_for_q,
             baseline_se=baseline_se,
-            max_items=12,
+            max_items=12, latest_primary=bool(old_shareurl and allowed_drives == {"115"}),
         )
         if full_pack_won:
             pending_ep_queue_to_save = []
@@ -1587,11 +1587,10 @@ def resolve_drama_shareurl_update(
             }
 
         logger.info(
-            "[shareurl_autoupdate] no_better_candidate_after_preview task_id=%s task_uid=%s current=S%sE%s stats=%s",
+            "[shareurl_autoupdate] no_better_candidate_after_preview task_id=%s task_uid=%s current=%s stats=%s",
             int(getattr(task, "id", 0) or 0),
             str(getattr(task, "task_uid", "") or ""),
-            str(current_season or ""),
-            str(current_episode or ""),
+            current_label,
             json.dumps({"search": search_stats, "preview": preview_stats}, ensure_ascii=False),
         )
         if bool(search_stats.get("budget_exhausted")):
@@ -1711,14 +1710,12 @@ def resolve_drama_shareurl_update(
     except Exception as exc:
         logger.debug("写入 update_shareurl 运行日志失败 task_id=%s err=%s", getattr(task, "id", None), exc)
     logger.info(
-        "[shareurl_autoupdate] task_id=%s old=%s new=%s current=S%sE%s next=S%sE%s",
+        "[shareurl_autoupdate] task_id=%s old=%s new=%s current=%s next=S%sE%s",
         int(getattr(task, "id", 0) or 0),
         old_shareurl,
         new_shareurl,
-        str(current_season or ""),
-        str(current_episode or ""),
-        str(best.season),
-        str(best.episode),
+        current_label,
+        str(best.season), str(best.episode),
     )
     return {
         "checked": True,

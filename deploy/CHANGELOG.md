@@ -5,6 +5,25 @@
 
 ---
 
+## [v3.2.6] - 2026-12-14（商业化前最终无锁全功能稳定归档版：修复 GitHub Issue #19/#20 + Codex L7 4 项现网潜伏 P0）
+
+> **数据库迁移**：**零新迁移**（保持单一 Alembic head **`20261211_v3000_merge_dl302_cas_tables`**，`SQLite` / `MySQL 8.0` 双库与 `Base.metadata` 零差异；OpenAPI 升级至 **`v3.2.6`** / **`533`** 条路径且与 `src/types/openapi.gen.ts` 100% 零漂移；全套 7 道后端静态/吞错/架构/错误码/跨模块/结构棘轮门禁 + `sync_public_oss --dry-run` `8/8` + 前端 `vue-tsc`/`vite build`/Vitest 全绿；PWA `sw.js` 升级至 `cloudautostrm-shell-v3.2.6-r1`）。
+>
+> 1. **`Issue #20` · 修复 115 自动换链 `skip_tmdb_mismatch` 误杀带 emoji/拆分音轨后缀单集分享与 `current=SE` 空进度**：
+>    - `title_match.py` + `drama_share_autoupdate.py` + `drama_update_progress.py`：清理候选标题中的拆分音轨噪声（如 `DDP 5 1`）与 emoji/装饰符号并保留严格年份/衍生剧防串剧守卫（`share_identity_conflicts`），确保 `📺 此刻的生活 (2026) S01E24 ✨4K WEB-DL DDP 5 1` 等真实单集分享正常进入 preview 切至最新集（115 队列主链优先保留最新集）；修复 `current_preview.ok=False` 或解析为空时回退任务历史真实季集号，消除畸形 `current=SE`。
+> 2. **`Issue #19` · 修复追剧任务转存后定向刷新 `target_paths=[]` 导致 STRM 不生成与 Emby 不刷新**：
+>    - `history_and_state.py` + `drive_account_lsdir_scan.py`：追剧转存完成后定向扫描统一传入 `allow_static_path_rescan=True, include_static_base=False` 并规范化目标路径，解决 `savepath` 位于 `static_base` 下且 `allow_static=False` 时 `target_paths` 被削空（`scanned_dirs=0`）导致新集不生成 `.strm`、不刷 Emby 的回归；未实际扫目录时跳过无效 STRM 全库空跑。
+> 3. **`P0-A14` · 修复 `trusted_proxies_explicit` 因默认值恒为 `True` 架空 Lucky/Docker 播放兼容**：
+>    - `uds_control_service.py` 精确区分用户显式配置 `TRUSTED_PROXIES` 与 `Settings` 内置默认值，未显式配置时正确下发 `trusted_proxies_explicit=False`，让 Go 播放三入口（`/dl2/`/`:8097`/`/dav/`）真正启用 `TrustedProxies ∪ IntranetCIDRs`。
+> 4. **`P0-A08` · 修复 UDS 触发子号 JIT 秒传后 `MediaReplica` 随只读外层会话关闭回滚丢失**：
+>    - `playback_replica/materialize.py` 将子号 JIT 副本落库提交与外层 `auto_commit=False` 读取会话解耦，改由独立短写事务可靠持久化提交（网络秒传期间不持 DB 锁），彻底杜绝冷播/重启后丢失副本记录触发重复秒传。
+> 5. **`P0-A10` · 修复子号 LRU 6 小时播放保护窗死代码**：
+>    - `playback_replica/lifecycle.py` 将紧急水位修正为 `EMERGENCY_QUOTA_RATIO=1.15` + 4 小时紧急保护窗（常规超额 `100%–115%` 严格执行 6 小时活跃播放保护窗，仅远超硬线时向硬线回退），杜绝长片暂停半小时被后台回收。
+> 6. **`P0-A09` · 修复 123 子号防双重秒传漏命中默认目录 `/_cloudautostrm_play_cache`**：
+>    - `dl2_redirect_parts/drive_resolver.py` 统一校验默认子号目录 `DEFAULT_REPLICA_CACHE_DIR`、账号自定义 `replica_cache_dir` 与兼容 `/_cas_cache`，并在递归重试中完整保留 123 专属参数上下文。
+
+---
+
 ## [v3.2.5] - 2026-12-13（Codex L7 异构复审 5 项 P0 + 核心 P1 极速止血：Range 200 零截断、快照重启恢复与 30s 防误清缓存、`:8097` 多源/子路径/转码/旧配置对齐、WebDAV CAS 真 302 备源优先与双扩展名/去重/大目录修复、反代探针防假绿）
 
 > **数据库迁移**：**零新迁移**（保持单一 Alembic head **`20261211_v3000_merge_dl302_cas_tables`**，`SQLite` / `MySQL 8.0` 双库与 `Base.metadata` 零差异；OpenAPI 升级至 **`v3.2.5`** / **`533`** 条路径且与 `src/types/openapi.gen.ts` 100% 零漂移；全套 7 道后端静态/吞错/架构/错误码/跨模块/换行/结构棘轮门禁 + `sync_public_oss --dry-run` `8/8` + Go 12/12 包 `-race` 与双架构交叉编译 + 前端 `vue-tsc`/`vite build`/Vitest 全绿；PWA `sw.js` 升级至 `cloudautostrm-shell-v3.2.5-r1`）。

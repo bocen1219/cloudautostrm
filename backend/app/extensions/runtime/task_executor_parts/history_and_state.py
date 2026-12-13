@@ -16,7 +16,7 @@ from app.models.drive_account import DriveAccount
 from app.models.task import Task
 from app.models.task_execution import TaskExecution
 from app.models.task_savepath_snapshot import TaskSavepathSnapshot
-from app.services.drive_account_lsdir_scan import trigger_drive_account_lsdir_targeted_scan
+from app.services.drive_account_lsdir_scan import _build_target_paths, trigger_drive_account_lsdir_targeted_scan
 from app.services.task_share_links import load_share_links
 
 logger = logging.getLogger(__name__)
@@ -184,24 +184,26 @@ class TaskStateHelpersMixin:
         account_id = int(account_row[0])
         account_drive_type = str(account_row[1] or "")
         changed_relative_dirs = getattr(tree, "_changed_relative_dirs", None)
-        relative_dir_paths = changed_relative_dirs if isinstance(changed_relative_dirs, list) else []
+        try:
+            targets = _build_target_paths(savepath, changed_relative_dirs if isinstance(changed_relative_dirs, list) else [], recursive_savepath=False)
+        except ValueError as exc:
+            log.line(f"ls_dir 缓存增量刷新: 跳过（{exc}）")
+            return
+        savepath = targets[0][0]
+        relative_dir_paths = [path.removeprefix(savepath.rstrip("/") + "/") for path, _ in targets[1:]]
         source = f"task_executor.drama.task_id={int(getattr(task, 'id', 0) or 0)}"
         queued = trigger_drive_account_lsdir_targeted_scan(
             account_id,
             savepath=savepath,
-            relative_dir_paths=[str(item or "") for item in relative_dir_paths],
+            relative_dir_paths=relative_dir_paths,
+            allow_static_path_rescan=True, include_static_base=False,
             source=source,
         )
         # v2.50.0 (M-14): 追剧转存完成后统一经由变更协调中枢直推唤醒匹配监控整理源
         try:
             from app.services.cache_freshness_coordinator import notify_mutation
 
-            norm_save = "/" + str(savepath or "").strip().strip("/")
-            mutated_paths = [norm_save]
-            for rel_d in relative_dir_paths:
-                rel_clean = str(rel_d or "").strip().strip("/")
-                if rel_clean:
-                    mutated_paths.append(f"{norm_save.rstrip('/')}/{rel_clean}" if norm_save != "/" else f"/{rel_clean}")
+            mutated_paths = [path for path, _ in targets]
             notify_mutation(
                 {"id": account_id, "name": account_name, "drive_type": account_drive_type},
                 mutated_paths,

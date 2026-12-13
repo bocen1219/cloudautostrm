@@ -615,7 +615,7 @@ def _normalize_optional_scan_path(value: Any) -> str | None:
     text = str(value or "").strip()
     if not text:
         return None
-    return _normalize_parent_path(text)
+    return _normalize_parent_path(text.replace("\\", "/"))
 
 
 def _build_static_signature(account_id: int, drive_type: str, static_path: str | None) -> str | None:
@@ -659,13 +659,24 @@ def _build_runtime_lsdir_scope(*, account_id: int, drive_type: str, runtime_conf
     }
 
 
+def normalize_targeted_savepath(savepath: str) -> str:
+    path = str(savepath or "").strip().replace("\\", "/")
+    if not path or "\x00" in path or any(seg in (".", "..") for seg in path.split("/")):
+        raise ValueError("无效的定向刷新路径")
+    return _normalize_parent_path(path)
+
+
 def _build_target_paths(savepath: str, relative_dir_paths: list[str] | None, *, recursive_savepath: bool) -> list[tuple[str, bool]]:
-    normalized_savepath = _normalize_parent_path(savepath)
+    normalized_savepath = normalize_targeted_savepath(savepath)
     target_paths: list[tuple[str, bool]] = [(normalized_savepath, bool(recursive_savepath))]
     seen_paths = {normalized_savepath}
     for raw in relative_dir_paths or []:
-        relative = str(raw or "").strip().strip("/")
-        full_path = normalized_savepath if not relative else _join_full_path(normalized_savepath, relative)
+        try:
+            path = normalize_targeted_savepath(raw)
+        except ValueError as exc:
+            logger.debug("skip invalid changed directory: %s", exc)
+            continue
+        full_path = path if is_same_or_child_path(normalized_savepath, path) else _join_full_path(normalized_savepath, path)
         if full_path in seen_paths:
             continue
         seen_paths.add(full_path)
@@ -681,8 +692,6 @@ def _append_cas_root_dir_target_paths(target_paths: list[TargetPathSpec]) -> lis
     if not cas_root_dir:
         return target_paths
     cas_root_dir = _normalize_parent_path(cas_root_dir)
-    if not cas_root_dir:
-        return target_paths
     if any(item.full_path == cas_root_dir for item in target_paths):
         return target_paths
     target_paths.append(TargetPathSpec(full_path=cas_root_dir, recursive=True))
@@ -703,38 +712,30 @@ def _build_requested_target_specs(
     raw_targets = _build_target_paths(savepath, relative_dir_paths, recursive_savepath=recursive_savepath)
     target_specs: list[TargetPathSpec] = []
 
+    # 明确指定静态库内的子目录时只刷新该子树，不扩大为整库重扫。
+    # 整个静态根及从祖先遍历进入的静态子树仍需显式授权。
+    inside_static = bool(static_base_path and raw_targets[0][0] != static_base_path
+                         and is_same_or_child_path(static_base_path, raw_targets[0][0]))
     for full_path, recursive in raw_targets:
         normalized_path = _normalize_parent_path(full_path)
         if static_base_path and is_same_or_child_path(parent_path=static_base_path, child_path=normalized_path):
-            if not allow_static_path_rescan:
+            if not (allow_static_path_rescan or inside_static):
                 continue
-            # R2-16 / R2-18: 允许定向重扫静态路径子树时，精确扫描目标子路径；
-            # 仅当目标就是整个 static_base_path 且递归扫描时才标 is_static=True，避免局部子目录刷新覆盖静态全扫状态标记。
-            is_full_static = bool(normalized_path == static_base_path and recursive)
-            target_specs.append(
-                TargetPathSpec(
-                    full_path=normalized_path,
-                    recursive=bool(recursive),
-                    is_static=is_full_static,
-                )
-            )
+            target_specs.append(TargetPathSpec(
+                full_path=normalized_path, recursive=bool(recursive),
+                is_static=bool(normalized_path == static_base_path and recursive),
+            ))
             continue
         excluded_subtrees: tuple[str, ...] = ()
         if (
             not allow_static_path_rescan
             and static_base_path
-            and bool(lsdir_scope.get("static_within_cache"))
             and is_same_or_child_path(parent_path=normalized_path, child_path=static_base_path)
         ):
             excluded_subtrees = (static_base_path,)
-        target_specs.append(
-            TargetPathSpec(
-                full_path=normalized_path,
-                recursive=bool(recursive),
-                is_static=False,
-                excluded_subtrees=excluded_subtrees,
-            )
-        )
+        target_specs.append(TargetPathSpec(
+            full_path=normalized_path, recursive=bool(recursive), is_static=False, excluded_subtrees=excluded_subtrees,
+        ))
 
     if include_cas_root_dir:
         target_specs = _append_cas_root_dir_target_paths(target_specs)
@@ -797,7 +798,7 @@ def trigger_drive_account_lsdir_targeted_scan(
     force_empty_overwrite: bool = False,
 ) -> bool:
     account_key = int(account_id)
-    normalized_savepath = _normalize_parent_path(savepath)
+    normalized_savepath = normalize_targeted_savepath(savepath)
     rel_list = [str(item or "") for item in (relative_dir_paths or [])]
     src_text = str(source or "")
 
@@ -1091,7 +1092,7 @@ def refresh_drive_account_lsdir_paths(
     force_empty_overwrite: bool = False,
 ) -> ScanStats:
     account_key = int(account_id)
-    normalized_savepath = _normalize_parent_path(savepath)
+    normalized_savepath = normalize_targeted_savepath(savepath)
     status_kind_text = str(status_kind or refresh_status.KIND_TARGETED)
     refresh_status.mark_queued(
         account_key,
@@ -1219,7 +1220,7 @@ def refresh_drive_account_lsdir_paths(
                     raise
 
         _with_lock_retry(_post_scan_commit)
-        if trigger_strm and not stats.paused:
+        if trigger_strm and not stats.paused and stats.scanned_dirs > 0:
             with SessionLocal() as strm_db:
                 _trigger_dl302_strm_after_scan(
                     db=strm_db,
@@ -1310,7 +1311,7 @@ def trigger_drive_account_lsdir_refresh_async(
     用于 dl302 通知重试、同一任务多次回调等场景。返回是否真正入队。
     """
     account_key = int(account_id)
-    normalized_savepath = _normalize_parent_path(savepath)
+    normalized_savepath = normalize_targeted_savepath(savepath)
     relative_dirs = [str(item or "") for item in (relative_dir_paths or [])]
     status_kind_text = str(status_kind or refresh_status.KIND_TARGETED)
 
@@ -1845,12 +1846,10 @@ def _scan_drive_account_targeted_worker(
                 static_base = _normalize_optional_scan_path(context.lsdir_scope.get("static_cache_base_path"))
                 if static_base:
                     with SessionLocal() as check_db:
-                        st_total = int(
-                            get_drive_account_lsdir_cache_subtree_freshness(
-                                check_db, account_id=context.account_id, full_path=static_base
-                            ).get("total")
-                            or 0
+                        freshness = get_drive_account_lsdir_cache_subtree_freshness(
+                            check_db, account_id=context.account_id, full_path=static_base
                         )
+                        st_total = int(freshness.get("total") or 0)
                     if st_total == 0:
                         logger.info(
                             "drive account lsdir targeted scan auto-enabled initial static scan account_id=%s source=%s static_path=%s",
@@ -1920,6 +1919,8 @@ def _scan_drive_account_targeted_worker(
                     prune_unchanged_dirs=False,
                     force_empty_overwrite=bool(force_empty_overwrite),
                 )
+                if stats.paused or not stats.scanned_dirs:
+                    return
                 hb_targeted.beat(stage="strm_sync", progress="定向扫描完成，按需联动 STRM...")
                 with SessionLocal() as db:
                     _trigger_dl302_strm_after_scan(
