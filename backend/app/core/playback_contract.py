@@ -176,6 +176,12 @@ DEFAULT_GUANGYA_DOWNLOAD_UA = (
     "AppleWebKit/537.36 (KHTML, like Gecko) "
     "Chrome/147.0.0.0 Safari/537.36"
 )
+# v3.2.2: 夸克 / UC TV 直链走 Go 服务端流代时的默认标准 UA（杜绝裸发 Go-http-client/1.1 遭 CDN 403）
+DEFAULT_QUARK_DOWNLOAD_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/131.0.0.0 Safari/537.36"
+)
 
 # v3.1.0 / v3.2.0: 同网盘主/子号分流 + 纯秒传灾备盘角色单一真相源常量
 DRIVE_ACCOUNT_ROLES: tuple[str, ...] = ("standalone", "master", "sub_player", "cas_backup")
@@ -305,6 +311,9 @@ def ensure_upstream_playback_headers(
             out.append(("Referer", DEFAULT_GUANGYA_REFERER))
         if not any(k.lower() == "user-agent" for k, _ in out):
             out.append(("User-Agent", DEFAULT_GUANGYA_DOWNLOAD_UA))
+    elif dk in ("quark", "uc"):
+        if not any(k.lower() == "user-agent" for k, _ in out):
+            out.append(("User-Agent", DEFAULT_QUARK_DOWNLOAD_UA))
     return tuple(out)
 
 
@@ -312,12 +321,12 @@ def ensure_upstream_playback_headers(
 _SAME_VENDOR_CDN_FAMILIES: tuple[tuple[str, ...], ...] = (
     ("123pan.cn", "123pan.com", "123295.com", "cjjd19.com", "123684.com", "123865.com", "123912.com", "123592.com", "123242.com"),
     ("quark.cn",),
-    ("uc.cn",),
+    ("uc.cn", "ucweb.com"),
     ("115.com", "115cdn.net"),
     ("aliyundrive.com", "alipan.com"),
     ("cloud.189.cn", "189.cn", "ctfile.com", "ctyunxs.cn"),
     ("139.com", "mcloud.139.com"),
-    ("guangyapan.com", "guangya.cn"),
+    ("guangyapan.com", "guangyacdn.com", "guangya.cn"),
 )
 
 

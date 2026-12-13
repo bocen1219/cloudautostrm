@@ -132,11 +132,9 @@ def _emby_items(url: str, token: str, library_id: str, timeout: int) -> list[dic
 
 
 def build_emby_drift_report(db: Session, *, sample_limit: int = 20, timeout: int = 15) -> dict[str, Any]:
-    """对账 Emby 条目 vs 本地 `.strm`，只报告不修改。"""
-    cfg = load_effective_strm_config(db)
+    """对账 Emby 条目 vs 本地 `.strm`，只报告不修改（提前提取目标并释放 DB 事务后再做磁盘/HTTP I/O）。"""
+    cfg = load_effective_strm_config(db, create_if_missing=False)
     root = Path(str(cfg.get("strm_root_dir") or "/strm"))
-    local = _local_strm_paths(root)
-    local_index = _suffix_index(local)
     # 只对账「本项目 strm 目录下」的条目：容器内根是 `/strm`，Emby 侧看到的是
     # `/media/strm/cloudautostrm/...`；其它业务线的库（如 `/media/115/...`）一律跳过。
     markers = ("/strm/", "/" + root.name + "/")
@@ -147,6 +145,20 @@ def build_emby_drift_report(db: Session, *, sample_limit: int = 20, timeout: int
             ExternalMediaTarget.kind == "emby",
         )
     ).scalars().all()
+    raw_targets = [
+        (
+            getattr(t, "id", None),
+            _text(getattr(t, "name", "")),
+            _text(getattr(t, "url", "")).rstrip("/"),
+            _text(getattr(t, "token", "")),
+        )
+        for t in targets
+    ]
+    # 释放只读事务，避免遍历大量 .strm 或请求 Emby HTTP 时长期占住 SQLite 读快照/连接
+    db.commit()
+
+    local = _local_strm_paths(root)
+    local_index = _suffix_index(local)
 
     report: dict[str, Any] = {
         "ok": True,
@@ -159,17 +171,17 @@ def build_emby_drift_report(db: Session, *, sample_limit: int = 20, timeout: int
         "emby_only_samples": [],
         "message": "",
     }
-    if not targets:
+    if not raw_targets:
         report["message"] = "没有启用中的 Emby 媒体库目标，跳过对账"
         return report
 
     strm_only_all: list[str] = []
     emby_only_all: list[str] = []
 
-    for target in targets:
-        url = _text(getattr(target, "url", "")).rstrip("/")
-        token = _text(getattr(target, "token", ""))
-        entry: dict[str, Any] = {"target_id": getattr(target, "id", None), "name": _text(getattr(target, "name", "")), "ok": True}
+    for tid, tname, turl, ttoken in raw_targets:
+        url = _text(turl).rstrip("/")
+        token = _text(ttoken)
+        entry: dict[str, Any] = {"target_id": tid, "name": _text(tname), "ok": True}
         if not url or not token:
             entry.update({"ok": False, "message": "缺少 url 或 token"})
             report["targets"].append(entry)

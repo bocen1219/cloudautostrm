@@ -73,7 +73,13 @@ from app.services.dl302_strm import (
     submit_strm_prefix_audit_job,
     submit_strm_sync_job,
 )
-from app.services.dl302_settings import get_or_create_dl302_setting, list_supported_dl302_drivers, load_dl302_config, update_dl302_setting
+from app.services.dl302_settings import (
+    get_dl302_setting_readonly,
+    get_or_create_dl302_setting,
+    list_supported_dl302_drivers,
+    load_dl302_config,
+    update_dl302_setting,
+)
 
 
 router = APIRouter()
@@ -106,7 +112,7 @@ def get_dl302_supported_drivers(db: Session = Depends(get_db)) -> list[DL302Supp
 
 @router.get("/config", response_model=DL302ConfigOut, dependencies=[Depends(require_permissions(TASK_READ))])
 def get_dl302_config(request: Request, db: Session = Depends(get_db)) -> DL302ConfigOut:
-    item = get_or_create_dl302_setting(db)
+    item = get_dl302_setting_readonly(db)
     payload = load_dl302_config(item)
     if not str(payload.get("strm_prefix_url") or "").strip():
         derived = ensure_strm_prefix_url(db, request=request, persist_if_empty=False)

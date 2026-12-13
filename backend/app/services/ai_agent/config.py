@@ -264,9 +264,17 @@ def save_agent_config(db: Session, payload: dict[str, Any], *, updated_by: str |
     return load_agent_config(db)
 
 
-def test_agent_connection(db: Session, override: dict[str, Any] | None = None) -> dict[str, Any]:
-    """实时探测智能体 LLM 接口连通性与 Tool Calling 兼容度。"""
-    cfg = load_agent_config(db)
+def test_agent_connection(
+    db: Session | None,
+    override: dict[str, Any] | None = None,
+    *,
+    cfg: AgentConfig | None = None,
+) -> dict[str, Any]:
+    """实时探测智能体 LLM 接口连通性与 Tool Calling 兼容度（传预加载 cfg 时零持 DB 连接）。"""
+    if cfg is None:
+        if db is None:
+            raise ValueError("test_agent_connection requires db or preloaded cfg")
+        cfg = load_agent_config(db)
     ov = override or {}
     use_shared = bool(ov.get("use_shared_ai_config")) if "use_shared_ai_config" in ov and ov["use_shared_ai_config"] is not None else cfg.use_shared_ai_config
 

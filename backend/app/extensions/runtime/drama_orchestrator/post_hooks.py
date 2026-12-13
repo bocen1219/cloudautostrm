@@ -86,7 +86,7 @@ class DramaPostHooksMixin(DramaPostHooksUpgradeMixin):
                             ep_key=slot.ep_key or "",
                             file_name=dname,
                             size=self._coerce_quality_file_size(hit_dest.get("size")),
-                            resolution_rank=int(qp.resolution_rank),
+                            resolution_rank=int(qp.rank),
                             hdr_tag=str(qp.hdr_tag or ""),
                             full_path=old_fp,
                             fid=dfid,

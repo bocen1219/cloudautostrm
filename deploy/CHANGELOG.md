@@ -5,6 +5,32 @@
 
 ---
 
+## [v3.2.2] - 2026-12-13（夸克 / UC 8 MiB 滚动续流、`/dl302/config` 50s 超时与追剧 `plan_transfer` 崩溃三连热修：恢复 `quark_intranet_transport` 全链路 Go 接线 + 根治 `?mode=proxy` 502 + O(1) 清单摘要缓存 & AI Agent 脱 `get_db` + 修复同集碰撞 `MediaQualityInfo.resolution_rank` 崩溃）
+
+> **数据库迁移**：**零新迁移**（保持单一 Alembic head **`20261211_v3000_merge_dl302_cas_tables`**，`SQLite` / `MySQL 8.0` 双库与 `Base.metadata` 零差异；OpenAPI 升级至 **`v3.2.2`** / **`533`** 条路径且与 `src/types/openapi.gen.ts` 100% 零漂移；全套 6 道后端静态/吞错/架构/错误码/跨模块/结构棘轮门禁 + `sync_public_oss --dry-run` `8/8` + Go 12/12 包 `-race` 与双架构交叉编译 + 前端 `vue-tsc`/Vitest/`vite build` 全绿；PWA `sw.js` 升级至 `cloudautostrm-shell-v3.2.2-r1`）。
+>
+> 1. **`P0-Q1` · 恢复夸克 / UC `quark_intranet_transport` 全链路 Go 快照与三入口接线**：
+>    - `uds_control_service.py::build_runtime_snapshot` 与 `core-go/internal/config/snapshot.go` 补齐 `quark_intranet_transport`（默认 `auto`）字段透传；
+>    - 新增 `core-go/internal/stream/rolling.go::ShouldForceQuarkWindowedProxy`，在 Go `/dl2/`（`gateway.go`）、`:8097`（`revproxy/handler.go`）与 `/dav/`（`webdav/handler.go`）三大播放入口完整恢复 `v2.x` 策略：默认 `auto` 下有界 `<=64 MiB` Range（如 Entryway 多段并发）继续直出 302 跑满速，无 Range / 无界 `Range: bytes=0-`（如 Kodi / VLC）或 `>64 MiB` 大 Range 自动切 Go 8 MiB 滚动窗口代理，彻底绕开夸克 CDN 对无界长连接 `~100 KB/s` 限速。
+> 2. **`P0-Q2` · Go 原生数据面上线 8 MiB 滚动窗口续流器（`core-go/internal/stream/rolling.go`）**：
+>    - 为夸克 / UC / 光鸭（代理态）的无界 `Range: bytes=N-`、整文件 GET 与 `>8 MiB` 大 Range 提供边读边写（64 KiB 复用缓冲、零 8 MiB 堆缓冲 OOM）的 8 MiB 连续有界窗口续流，并同步接入片头缓存 `Case 3 HIT-PREFIX` 尾部拼接；
+>    - 支持窗口中途直链过期自动静默 `RefreshSpec`（最多 2 次）+ 新旧 `FileSize` 强一致校验防脏拼接，上游返回 `200 OK` 忽略 Range 或未知总长遇 `416` EOF 时立即正常收尾绝不死循环。
+> 3. **`P0-Q3` · 根治夸克 / UC `?mode=proxy` 强制中转报 `502 upstream stream failed`**：
+>    - 在 `playback_contract.py::ensure_upstream_playback_headers` 与 Go `stream/proxy.go::openUpstreamChecked` 为 `quark`/`uc`（及空头上游）注入标准浏览器 `User-Agent`（彻底杜绝夸克 TV 空头回落裸发 `Go-http-client/1.1` 遭 CDN 403）；
+>    - `X-CloudAutoStrm-Hop` 环路防护头精确收窄至 OpenList、受权 LAN 源与私网测试目标（不再向公网云盘 CDN WAF 透传内部自定义头）；
+>    - `security/ssrf.go` 与 `playback_contract.py` 严格守住 `INV-15` 独立隔离 `quark.cn` 与 `uc.cn / ucweb.com` 域族并补齐光鸭 CDN 域族；三大播放入口捕获并脱敏记录 `ServeStream` 真实上游错误原因至 `OutcomeReport.ErrorDetail`。
+> 4. **`P0-P1` · 根治 `GET /api/dl302/config` 50 秒超时（`timeout of 50000ms exceeded`）与 AI Agent 长 I/O 占池雪崩**：
+>    - `manifest_store.py::get_db_manifest_counts` 消除无索引 `ORDER BY id` 反复全表重排循环，升级为单次 `COUNT/MAX(id)/MAX(updated_at)` 校验 + 进程内 `(bind, root_key, mode)` 摘要缓存（热命中 `<2ms`，冷未命中单趟线性流式投影 `yield_per(5000)`，写删清空精准失效）；
+>    - `GET /api/dl302/config` 与 `get_dl302_strm_summary` 切换为严格只读查询（`get_dl302_setting_readonly` + 单次账号查询），杜绝 GET 触发写锁；
+>    - 新增薄编排模块 `services/ai_agent/scoped_ops.py`，将 `routes/ai_agent.py` 全部 7 条长 I/O 路由（`/sessions/{id}/chat`、`/approvals/{id}/approve`、`/settings/test`、`/wecom/test`、`/wecom/menu*`）切换至 `require_permissions_scoped` + `get_current_user_scoped` 零 `get_db` 依赖，发起大模型与企微 HTTP 前彻底归还 DB 连接池；`_tool_check_strm_and_emby_health` 与 `emby_drift.py` 分段释放事务、限制采样与超时（5s），大盘扫盘与 AI 巡检并发时不再拖垮 `/dl302/config`。
+> 5. **`P0-D1` · 修复追剧转存计划同集碰撞检查 `AttributeError: 'MediaQualityInfo' object has no attribute 'resolution_rank'`**：
+>    - `drama_orchestrator/post_hooks.py` 在目标目录命中同集旧文件构建 `ExistingEpisodeMeta` 时将 `qp.resolution_rank` 修正为 `qp.rank`，彻底消除老追剧任务重跑或同集洗版在 `plan_transfer` 阶段崩溃的问题。
+> 6. **`P0-123` · 修复 123 Web 播放子号 JIT 秒传与下一集预热丢弃 `replica_path` 导致子号必然 404 回退主号**：
+>    - `resolve_helpers.py::_try_jit_sub_player_replica` 升级返回四元组 `(replica_fid, file_size, replica_pick_code, replica_path)`（涵盖冷 JIT 与已有 `MediaReplica` 复用），主路径与 failover 路径命中后直接以 `[jit_path]` 传给 `_resolve_for_single_account`，使 123 Web（`pan123_openapi_fast=False`）直接在子号 `/_cas_cache/...` 副本签出直链而不再用主号原路径寻址 404 回退主号；
+>    - 同步打通 `prewarm.py` → `dl2_redirect.py` → `resolve_pipeline.py` 的 `hint_replica_path` 透传，修复 123 Web 子号下一集后台预热同源 404 问题。
+
+---
+
 ## [v3.2.1] - 2026-12-13（生产热修专版：123 网盘 403 `50006` 零流量秒传临时副本绕过 + Go 120s 长流断流 & SingleFlight 取消株连根治 + MySQL `playback_records` 1406 截断对齐 + 多 123 账号无效 `self_heal` / 404 掩盖 502 修复 + Compose `UMASK` 兼容与非 root 媒体卷权限收口）
 
 > **数据库迁移**：**零新迁移**（保持单一 Alembic head **`20261211_v3000_merge_dl302_cas_tables`**，`SQLite` / `MySQL 8.0` 双库与 `Base.metadata` 零差异；OpenAPI 升级至 **`v3.2.1`** / **`533`** 条路径且与 `src/types/openapi.gen.ts` 100% 零漂移；全套 6 道后端静态/吞错/架构/错误码/跨模块/结构棘轮门禁 + `sync_public_oss --dry-run` `8/8` + Go 12/12 包 `-race` 与双架构交叉编译 + 前端 `vue-tsc`/Vitest/`vite build` 全绿；PWA `sw.js` 升级至 `cloudautostrm-shell-v3.2.1-r1`）。

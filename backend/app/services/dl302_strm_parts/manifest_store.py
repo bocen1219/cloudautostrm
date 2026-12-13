@@ -39,6 +39,33 @@ _MIGRATION_STATE_PREFIX = ".dl302_strm_manifest_migration_"
 _UPSERT_BATCH_SIZE = 1000
 _WAVE2_CHUNK_SIZE = 2000
 
+_DB_MANIFEST_COUNTS_LOCK = threading.Lock()
+_DB_MANIFEST_COUNTS_CACHE: dict[tuple[str, str, str], tuple[int, int, str, int]] = {}
+
+
+def _db_bind_identity(db: Session) -> str:
+    bind = getattr(db, "bind", None)
+    if bind is None:
+        try:
+            bind = db.get_bind()
+        except Exception as exc:
+            logger.debug("manifest_store bind identity fallback: %s", exc)
+            return "default"
+    return f"{id(bind)}:{getattr(bind, 'url', '')}"
+
+
+def _invalidate_db_manifest_counts(root_key: str, norm_mode: str) -> None:
+    with _DB_MANIFEST_COUNTS_LOCK:
+        stale = [k for k in _DB_MANIFEST_COUNTS_CACHE if k[1] == root_key and k[2] == norm_mode]
+        for k in stale:
+            _DB_MANIFEST_COUNTS_CACHE.pop(k, None)
+
+
+def clear_db_manifest_counts_cache() -> None:
+    """清空进程内 DB STRM 清单统计缓存（供测试或显式刷新调用）。"""
+    with _DB_MANIFEST_COUNTS_LOCK:
+        _DB_MANIFEST_COUNTS_CACHE.clear()
+
 
 def _utcnow() -> datetime:
     return datetime.now(timezone.utc).replace(tzinfo=None)
@@ -244,6 +271,7 @@ def upsert_manifest_entries_batch(
                     db.add(StrmManifestEntry(**item))
         written += len(batch)
     db.flush()
+    _invalidate_db_manifest_counts(root_key, norm_mode)
     return written
 
 
@@ -338,6 +366,7 @@ def delete_manifest_entries(
         )
         removed += int(getattr(res, "rowcount", 0) or 0)
     db.flush()
+    _invalidate_db_manifest_counts(root_key, norm_mode)
     return removed
 
 
@@ -369,6 +398,7 @@ def pop_manifest_entries_by_prefix(
     for idx in range(0, len(ids), 400):
         db.execute(delete(StrmManifestEntry).where(StrmManifestEntry.id.in_(ids[idx : idx + 400])))
     db.flush()
+    _invalidate_db_manifest_counts(root_key, norm_mode)
     return rels
 
 
@@ -382,46 +412,56 @@ def clear_manifest_entries(db: Session, *, root_dir: str | Path, mode: str) -> i
         )
     )
     db.flush()
+    _invalidate_db_manifest_counts(root_key, norm_mode)
     return int(getattr(res, "rowcount", 0) or 0)
 
 
 def get_db_manifest_counts(db: Session, *, root_dir: str | Path, mode: str) -> tuple[bool, int, int]:
-    """O(1) 查表统计 `(has_db_rows, file_count, dir_count)`，供 `/api/overview` 与摘要复用。"""
+    """O(1) 缓存统计 `(has_db_rows, file_count, dir_count)`，冷未命中时单趟线性流式扫描（零反复排序全表）。"""
     root_key = compute_strm_root_key(root_dir)
     norm_mode = str(mode or "independent").strip().lower()
-    total = int(
-        db.execute(
-            select(func.count(StrmManifestEntry.id)).where(
-                StrmManifestEntry.root_key == root_key,
-                StrmManifestEntry.mode == norm_mode,
-            )
-        ).scalar_one()
-        or 0
-    )
+    agg = db.execute(
+        select(
+            func.count(StrmManifestEntry.id),
+            func.max(StrmManifestEntry.id),
+            func.max(StrmManifestEntry.updated_at),
+        ).where(
+            StrmManifestEntry.root_key == root_key,
+            StrmManifestEntry.mode == norm_mode,
+        )
+    ).one()
+    total = int(agg[0] or 0)
     if total <= 0:
+        _invalidate_db_manifest_counts(root_key, norm_mode)
         return False, 0, 0
-    # 轻量流式统计目录数（仅投影 rel_path，避免全对象实例化）
+    max_id = int(agg[1] or 0)
+    max_updated = str(agg[2] or "")
+    cache_key = (_db_bind_identity(db), root_key, norm_mode)
+    with _DB_MANIFEST_COUNTS_LOCK:
+        cached = _DB_MANIFEST_COUNTS_CACHE.get(cache_key)
+        if cached is not None and cached[0] == total and cached[1] == max_id and cached[2] == max_updated:
+            return True, total, cached[3]
+
+    # 冷未命中：单趟线性流式投影 rel_path（去除无索引 ORDER BY id 导致的 20x 临时 B-Tree 全表重排）
     dir_set: set[str] = set()
-    last_id = 0
-    while True:
-        batch = db.execute(
-            select(StrmManifestEntry.id, StrmManifestEntry.rel_path)
-            .where(
-                StrmManifestEntry.root_key == root_key,
-                StrmManifestEntry.mode == norm_mode,
-                StrmManifestEntry.id > last_id,
-            )
-            .order_by(StrmManifestEntry.id.asc())
-            .limit(5000)
-        ).all()
-        if not batch:
-            break
-        last_id = int(batch[-1][0])
-        for _rid, rel in batch:
-            parent = posixpath.dirname(str(rel or "").replace("\\", "/"))
-            if parent and parent not in {".", "/"}:
-                dir_set.add(parent)
-    return True, total, len(dir_set)
+    rel_stream = db.execute(
+        select(StrmManifestEntry.rel_path)
+        .where(
+            StrmManifestEntry.root_key == root_key,
+            StrmManifestEntry.mode == norm_mode,
+        )
+        .execution_options(yield_per=5000)
+    ).scalars()
+    for rel in rel_stream:
+        parent = posixpath.dirname(str(rel or "").replace("\\", "/"))
+        if parent and parent not in {".", "/"}:
+            dir_set.add(parent)
+    dir_count = len(dir_set)
+    with _DB_MANIFEST_COUNTS_LOCK:
+        if len(_DB_MANIFEST_COUNTS_CACHE) >= 64:
+            _DB_MANIFEST_COUNTS_CACHE.clear()
+        _DB_MANIFEST_COUNTS_CACHE[cache_key] = (total, max_id, max_updated, dir_count)
+    return True, total, dir_count
 
 
 def iter_db_manifest_rel_paths(

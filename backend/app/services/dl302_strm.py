@@ -322,7 +322,7 @@ def load_effective_strm_config(db: Session, *, mode: str | None = None, create_i
 
 
 def ensure_strm_prefix_url(db: Session, request: Request | None = None, *, persist_if_empty: bool = True) -> str | None:
-    item = get_or_create_dl302_setting(db)
+    item = get_or_create_dl302_setting(db) if persist_if_empty else get_dl302_setting_readonly(db)
     config = load_dl302_config(item)
     prefix = str(config.get("strm_prefix_url") or "").strip() or None
     if prefix or not persist_if_empty or request is None:
@@ -1434,27 +1434,27 @@ def _get_manifest_counts_cached(manifest_path: Path) -> tuple[int, int]:
 
 
 def get_dl302_strm_summary(db: Session, *, mode: str | None = None) -> dict[str, Any]:
-    config = load_effective_strm_config(db, mode=mode)
-    effective_mode = str(config.get("strm_mode") or "auto")
-    root_dir = str(config.get("strm_root_dir") or "/strm")
-    prefix_url = str(config.get("strm_prefix_url") or "").strip()
-    accounts = list_strm_source_accounts(db)
-    cookie_missing_accounts = list_strm_cookie_missing_accounts(db)
-    path_ready_account_count = sum(1 for account in accounts if list_account_strm_sources(config, account))
+    from app.services.drive_account_roles import get_account_role, is_non_ingest_role
     from app.services.dl302_strm_parts.manifest_store import get_summary_counts_with_fallback
+    config = load_effective_strm_config(db, mode=mode, create_if_missing=False)
+    effective_mode, root_dir = str(config.get("strm_mode") or "auto"), str(config.get("strm_root_dir") or "/strm")
+    eligible = [r for r in _list_active_dl302_accounts(db) if not is_non_ingest_role(get_account_role(r))]
+    accounts, cookie_missing_accounts = [], []
+    for row in eligible:
+        ok, reason = account_supports_strm_302(row)
+        if ok:
+            accounts.append(row)
+        else:
+            cookie_missing_accounts.append({"account_id": int(getattr(row, "id", 0) or 0), "name": str(getattr(row, "name", "") or ""), "drive_type": str(getattr(row, "drive_type", "") or ""), "reason": reason or "tv_only_no_cookie"})
+    ready_cnt = sum(1 for account in accounts if list_account_strm_sources(config, account))
     file_count, dir_count = get_summary_counts_with_fallback(db, root_dir=root_dir, mode=effective_mode)
     return {
-        "enabled": bool(config.get("strm_enabled")),
-        "mode": "independent" if effective_mode == "independent" else "auto",
-        "prefix_ready": bool(prefix_url),
-        "root_exists": Path(root_dir).exists(),
-        "source_account_count": len(accounts),
-        "path_ready_account_count": path_ready_account_count,
-        "path_missing_account_count": max(0, len(accounts) - path_ready_account_count),
-        "unsupported_account_count": len(cookie_missing_accounts),
-        "cookie_missing_accounts": cookie_missing_accounts,
-        "generated_file_count": file_count,
-        "generated_dir_count": dir_count,
+        "enabled": bool(config.get("strm_enabled")), "mode": "independent" if effective_mode == "independent" else "auto",
+        "prefix_ready": bool(str(config.get("strm_prefix_url") or "").strip()), "root_exists": Path(root_dir).exists(),
+        "source_account_count": len(accounts), "path_ready_account_count": ready_cnt,
+        "path_missing_account_count": max(0, len(accounts) - ready_cnt),
+        "unsupported_account_count": len(cookie_missing_accounts), "cookie_missing_accounts": cookie_missing_accounts,
+        "generated_file_count": file_count, "generated_dir_count": dir_count,
     }
 
 

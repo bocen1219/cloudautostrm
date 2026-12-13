@@ -69,10 +69,27 @@ def _tool_scrape_strm_nfo(db: Session, _current: CurrentUser, args: dict[str, An
 def _tool_check_strm_and_emby_health(db: Session, _current: CurrentUser, _args: dict[str, Any]) -> dict[str, Any]:
     from app.services import core_client, dl302_strm, emby_drift, strm_health, three_way_reconcile
 
-    hc = strm_health.run_strm_health_check(db, auto_heal=False)
-    reconcile = dl302_strm.reconcile_orphan_strm_files(db, dry_run=True, trigger="ai_agent")
-    three_way = three_way_reconcile.build_three_way_reconcile(db, sample_limit=20)
-    drift = emby_drift.build_emby_drift_report(db)
+    # 每项只读巡检前提交释放事务，限制采样上限与 Emby 超时，避免 AI 对话拖慢 /dl302/config 与连接池
+    db.commit()
+    hc = strm_health.run_strm_health_check(db, auto_heal=False, limit=200)
+    db.commit()
+    try:
+        reconcile = dl302_strm.reconcile_orphan_strm_files(db, dry_run=True, trigger="ai_agent")
+    except Exception as exc:
+        logger.warning("ai_agent check_strm_and_emby_health reconcile failed: %s", exc)
+        reconcile = {"error": str(exc)[:200]}
+    db.commit()
+    try:
+        three_way = three_way_reconcile.build_three_way_reconcile(db, sample_limit=20)
+    except Exception as exc:
+        logger.warning("ai_agent check_strm_and_emby_health three_way failed: %s", exc)
+        three_way = {"summary": {"error": str(exc)[:200]}}
+    db.commit()
+    try:
+        drift = emby_drift.build_emby_drift_report(db, sample_limit=20, timeout=5)
+    except Exception as exc:
+        logger.warning("ai_agent check_strm_and_emby_health emby_drift failed: %s", exc)
+        drift = {"message": f"Emby 漂移检查失败：{str(exc)[:180]}"}
     dl2_stats = core_client.fetch_core_stats(timeout=1.5)
     cas_stats = core_client.get_cas_engine_stats()
     return {
