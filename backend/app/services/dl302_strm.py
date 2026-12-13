@@ -30,12 +30,12 @@ from app.services.dl302_settings import (
     DL302_SUPPORTED_DRIVE_TYPES,
     extract_dl302_strm_output_subdir,
     extract_dl302_strm_scan_base_paths,
-    get_or_create_dl302_setting,
+    get_dl302_setting_readonly, get_or_create_dl302_setting,
     inspect_dl302_account_capability,
     load_dl302_config,
     update_dl302_setting,
 )
-
+from app.services.openlist_drive_plugin import active_strm_drive_types, collect_openlist_protected_account_names
 
 logger = logging.getLogger(__name__)
 
@@ -60,7 +60,7 @@ _DL2_DRIVE_TYPE_ROUTE_MAP = {
     "aliyun": "/dl2/aliyun",
     "quark": "/dl2/quark",
     "uc": "/dl2/uc",
-    "guangya": "/dl2/guangya",
+    "guangya": "/dl2/guangya", "openlist": "/dl2/openlist",
 }
 
 # STAGING-B2 单一真相源：仅认本系统直链引擎生成的 /dl2/<drive>/ 与历史 /dl/<drive>/ 路由归属，
@@ -124,7 +124,7 @@ def _drive_route_for(
     """返回驱动对应的 STRM 路由段；已启用自研 /dl2/ 的网盘（189/115/139/123/aliyun）走自研 /dl2/<drive>。"""
     key = str(drive_type or "").strip()
     effective_dl2 = _effective_dl2_strm_drives(dl2_drives)
-    if key in effective_dl2 and key in _DL2_DRIVE_TYPE_ROUTE_MAP:
+    if key == "openlist" or (key in effective_dl2 and key in _DL2_DRIVE_TYPE_ROUTE_MAP):
         return _DL2_DRIVE_TYPE_ROUTE_MAP[key]
     return _DRIVE_TYPE_ROUTE_MAP.get(key)
 
@@ -313,8 +313,8 @@ class StrmSource(tuple):
         return bool(self[2])
 
 
-def load_effective_strm_config(db: Session, *, mode: str | None = None) -> dict[str, Any]:
-    item = get_or_create_dl302_setting(db)
+def load_effective_strm_config(db: Session, *, mode: str | None = None, create_if_missing: bool = True) -> dict[str, Any]:
+    item = get_or_create_dl302_setting(db) if create_if_missing else get_dl302_setting_readonly(db)
     config = load_dl302_config(item)
     if mode in {"auto", "independent"}:
         config["strm_mode"] = mode
@@ -352,7 +352,7 @@ def account_supports_strm_302(account: DriveAccount) -> tuple[bool, str | None]:
 
 
 def _list_active_dl302_accounts(db: Session) -> list[DriveAccount]:
-    strm_drive_types = tuple(DL302_SUPPORTED_DRIVE_TYPES) + ("123pan", "aliyun")
+    strm_drive_types = active_strm_drive_types(tuple(DL302_SUPPORTED_DRIVE_TYPES) + ("123pan", "aliyun"), db)
     rows = (
         db.execute(
             select(DriveAccount).where(
@@ -377,15 +377,15 @@ def _list_active_dl302_accounts(db: Session) -> list[DriveAccount]:
 
 
 def list_strm_source_accounts(db: Session) -> list[DriveAccount]:
-    from app.services.drive_account_roles import get_account_role
-    return [row for row in _list_active_dl302_accounts(db) if get_account_role(row) != "sub_player" and account_supports_strm_302(row)[0]]
+    from app.services.drive_account_roles import get_account_role, is_non_ingest_role
+    return [row for row in _list_active_dl302_accounts(db) if not is_non_ingest_role(get_account_role(row)) and account_supports_strm_302(row)[0]]
 
 
 def list_strm_cookie_missing_accounts(db: Session) -> list[dict[str, Any]]:
-    from app.services.drive_account_roles import get_account_role
+    from app.services.drive_account_roles import get_account_role, is_non_ingest_role
     skipped: list[dict[str, Any]] = []
     for row in _list_active_dl302_accounts(db):
-        if get_account_role(row) == "sub_player": continue
+        if is_non_ingest_role(get_account_role(row)): continue
         supported, reason = account_supports_strm_302(row)
         if not supported:
             skipped.append({"account_id": int(getattr(row, "id", 0) or 0), "name": str(getattr(row, "name", "") or ""), "drive_type": str(getattr(row, "drive_type", "") or ""), "reason": reason or "tv_only_no_cookie"})
@@ -602,7 +602,7 @@ def list_cached_media_items(
     return [row for row in rows if _is_allowed_media_file_path(str(getattr(row, "full_path", "") or ""), allowed_exts)]
 
 
-_ANCHOR_SKIP_DRIVE_TYPES = frozenset({"baidu", "local"})
+_ANCHOR_SKIP_DRIVE_TYPES = frozenset({"baidu", "local", "openlist"})
 _ANCHOR_SAFE_RE = re.compile(r"^[A-Za-z0-9._:@~-]{1,128}$")
 
 
@@ -929,7 +929,7 @@ def rebuild_dl302_strm(
             effective_mode = "independent" if effective_mode == "independent" else "auto"
 
             # v2.41.4 P0-1: 预收集失活/缺 Cookie 账号名；空缓存账号在流式遍历结束后、删孤儿前合并判定
-            strm_drive_types = tuple(DL302_SUPPORTED_DRIVE_TYPES) + ("123pan", "aliyun")
+            strm_drive_types = active_strm_drive_types(tuple(DL302_SUPPORTED_DRIVE_TYPES) + ("123pan", "aliyun"), db)
             inactive_enabled_accounts = [
                 acc
                 for acc in db.execute(
@@ -943,7 +943,7 @@ def rebuild_dl302_strm(
                 .all()
                 if list_account_strm_sources(config, acc)
             ]
-            base_protected_names: set[str] = set()
+            base_protected_names: set[str] = collect_openlist_protected_account_names(db)
             for acc in inactive_enabled_accounts:
                 nm = str(getattr(acc, "name", "") or "").strip()
                 if nm:
@@ -1127,7 +1127,7 @@ def rebuild_dl302_strm(
         "empty_cache_accounts": empty_cache_accounts,
         "account_breakdown": account_breakdown,
         "changed_dirs": list(stats.get("changed_dirs") or []),
-        "removed_dirs": list(stats.get("removed_dirs") or []),
+        "removed_dirs": list(stats.get("removed_dirs") or []), "removed_strm_paths": list(stats.get("removed_strm_paths") or stats.get("pruned_paths") or []),
         "sidecar_dirty_dirs": list(stats.get("sidecar_dirty_dirs") or []),
         "changed_urls": list(stats.get("changed_urls") or []),
         "changed_strm_paths": list(stats.get("changed_strm_paths") or []),
@@ -1235,22 +1235,18 @@ def _dispatch_strm_phase3_post_hooks(
     if not prewarm_urls:
         c_urls = list(stats.get("changed_urls") or [])
         c_set = set(c_urls)
-        a_urls = list(stats.get("all_urls") or [])
-        prewarm_urls = c_urls + [u for u in a_urls if u not in c_set]
-
+        prewarm_urls = c_urls + [u for u in list(stats.get("all_urls") or []) if u not in c_set]
     mirror_targets = sorted(set(changed_dirs) | set(sidecar_dirs))
     eff_full_sidecar = bool(sidecar_full_library) and bool(config.get("strm_mirror_sidecars"))
     want_mirror = bool(config.get("strm_mirror_sidecars")) and (bool(mirror_targets) or eff_full_sidecar)
     want_refresh = bool(config.get("strm_auto_refresh_media")) and (not skip_media_refresh) and bool(
-        changed_dirs or removed_dirs or sidecar_dirs or eff_full_sidecar
+        changed_dirs or removed_dirs or stats.get("removed_strm_paths") or stats.get("pruned_paths") or sidecar_dirs or eff_full_sidecar
     )
     want_nfo = bool(trigger_nfo_after_mirror)
     want_prewarm = bool(prewarm_urls)
     want_mediainfo_preprobe = (not skip_mediainfo_preprobe) and bool(changed_strm_paths or changed_strm_count > 0)
-
     if not (want_mirror or want_refresh or want_nfo or want_prewarm or want_mediainfo_preprobe):
         return {"sidecar_mirror_triggered": False, "media_refresh_triggered": False}
-
     try:
         from app.services.post_ingest_pipeline import PostIngestRequest, post_ingest_pipeline
 
@@ -1261,6 +1257,7 @@ def _dispatch_strm_phase3_post_hooks(
                 root_dir=root_dir,
                 changed_dirs=changed_dirs,
                 removed_dirs=removed_dirs,
+                removed_strm_paths=list(stats.get("removed_strm_paths") or stats.get("pruned_paths") or []),
                 sidecar_dirty_dirs=sidecar_dirs,
                 changed_strm_paths=changed_strm_paths,
                 changed_strm_count=changed_strm_count,

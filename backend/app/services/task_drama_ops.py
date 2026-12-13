@@ -472,46 +472,59 @@ def task_out(
 
 
 def pick_default_account_name(db: Session, drive_type: str) -> str | None:
-    active = (
+    from app.services.drive_account_roles import get_account_role, is_non_ingest_role
+
+    active_rows = (
         db.execute(
             select(DriveAccount)
             .where(DriveAccount.enabled.is_(True), DriveAccount.drive_type == drive_type, DriveAccount.runtime_status == "active")
             .order_by(DriveAccount.is_default.desc(), DriveAccount.id.asc())
         )
         .scalars()
-        .first()
+        .all()
     )
-    if active is not None:
-        return active.name
-    fallback = (
+    for row in active_rows:
+        if not is_non_ingest_role(get_account_role(row)):
+            return row.name
+    fallback_rows = (
         db.execute(
             select(DriveAccount)
             .where(DriveAccount.enabled.is_(True), DriveAccount.drive_type == drive_type)
             .order_by(DriveAccount.is_default.desc(), DriveAccount.id.asc())
         )
         .scalars()
-        .first()
+        .all()
     )
-    return None if fallback is None else fallback.name
+    for row in fallback_rows:
+        if not is_non_ingest_role(get_account_role(row)):
+            return row.name
+    return None
 
 
 def pick_any_default_account(db: Session) -> DriveAccount | None:
-    active = (
+    from app.services.drive_account_roles import get_account_role, is_non_ingest_role
+
+    active_rows = (
         db.execute(
             select(DriveAccount)
             .where(DriveAccount.enabled.is_(True), DriveAccount.runtime_status == "active")
             .order_by(DriveAccount.is_default.desc(), DriveAccount.id.asc())
         )
         .scalars()
-        .first()
+        .all()
     )
-    if active is not None:
-        return active
-    return (
+    for row in active_rows:
+        if not is_non_ingest_role(get_account_role(row)):
+            return row
+    fallback_rows = (
         db.execute(select(DriveAccount).where(DriveAccount.enabled.is_(True)).order_by(DriveAccount.is_default.desc(), DriveAccount.id.asc()))
         .scalars()
-        .first()
+        .all()
     )
+    for row in fallback_rows:
+        if not is_non_ingest_role(get_account_role(row)):
+            return row
+    return None
 
 
 def get_active_account(db: Session, account_name: str) -> DriveAccount | None:

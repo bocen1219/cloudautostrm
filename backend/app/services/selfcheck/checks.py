@@ -521,7 +521,7 @@ def check_data_strm(db: Session | None) -> dict[str, Any]:
             duration_ms=dur,
             message=f".strm 有效 {valid}/{total}，发现 {invalid} 个损坏/空内容文件{trunc_note}",
             evidence=evidence,
-            recommendation="前往「302 代理 → STRM 管理」执行前缀修正或重新生成 STRM",
+            recommendation="前往「网盘 → STRM 同步」执行前缀修正或重新生成 STRM",
             priority=1,
         )
     if mismatch:
@@ -624,7 +624,7 @@ def check_data_three_way_reconcile(db: Session, *, include_drive_scan: bool = Fa
             duration_ms=dur,
             message=f"发现差异：{' / '.join(diff_parts)}（drive_scan_source={drive_scan_source}）",
             evidence=evidence,
-            recommendation="前往「302 代理 → 三方对账」一键补生成缺失 STRM、刷新目录缓存或核查跳过账号",
+            recommendation="前往「网盘 → STRM 同步」一键补生成缺失 STRM、刷新目录缓存或核查跳过账号",
             priority=2,
         )
     return _make_result(
@@ -641,6 +641,18 @@ def check_data_three_way_reconcile(db: Session, *, include_drive_scan: bool = Fa
 def check_data_library_health(db: Session) -> dict[str, Any]:
     t0 = time.monotonic()
     try:
+        from app.services.builtin_extensions import is_builtin_module_enabled
+
+        if not is_builtin_module_enabled(db, "library_health"):
+            return _make_result(
+                group="data",
+                name="data.library_health",
+                title="媒体库健康巡检",
+                status="skip",
+                duration_ms=int((time.monotonic() - t0) * 1000),
+                message="媒体库健康巡检扩展未启用（可在「系统设置 → 插件扩展」按需开启）",
+                evidence={"enabled": False},
+            )
         from app.services.library_health import scan_library_health
 
         res = scan_library_health(db)
@@ -661,7 +673,12 @@ def check_data_library_health(db: Session) -> dict[str, Any]:
             for k, v in severe_counts.items()
             if k not in ("unknown_subtitle", "quality_unknown")
         )
-        info_cnt = sum(int(v or 0) for v in info_counts.values())
+        raw_info_total = res.get("info_total") if isinstance(res, dict) else None
+        info_cnt = (
+            int(raw_info_total)
+            if isinstance(raw_info_total, int) and not isinstance(raw_info_total, bool)
+            else sum(int(v or 0) for v in info_counts.values())
+        )
         evidence = {
             "total_videos": res.get("total_videos", 0),
             "total_works": res.get("total_works", 0),
@@ -957,5 +974,5 @@ def check_data_emby_drift(db: Session) -> dict[str, Any]:
         "warn",
         f"{report.get('message')}（缺失多为尚未刷库；死条目点开将 404）",
         evidence,
-        recommendation="对缺失项执行媒体库刷新；对死条目用 /api/library-admin/delete 清理",
+        recommendation="对缺失项执行媒体库刷新；对死条目可在媒体库清理工具中核对并清理",
     )

@@ -32,11 +32,17 @@ from sqlalchemy.orm import Session
 
 from app.core.errors import not_found
 from app.core.settings import settings
-from app.db.session import SessionLocal
+from app.db.session import SessionLocal, session_scope
 from app.models.drive_account import DriveAccount
 from app.models.drive_account_lsdir_cache import DriveAccountLsdirCache
 from app.models.operation_log import OperationLog
 from app.services import dl302_strm, library_episode_dedup, operation_logs, task_heartbeat
+from app.services.library_health_rules import (
+    build_stem_uniqueness_sets,
+    index_local_strm_tree_scoped,
+    is_valid_video_naming,
+    resolve_mediainfo_path,
+)
 from app.services.notifications.sender import send_runtime
 
 logger = logging.getLogger(__name__)
@@ -409,57 +415,8 @@ _parse_mediainfo_file = parse_mediainfo_file
 
 
 def _index_local_strm_tree(strm_root: Path) -> dict[str, Any]:
-    """一次只读遍历本地 /strm 目录，建立 mediainfo / 字幕 / 封面 索引。"""
-    mediainfo_by_stem: dict[str, Path] = {}
-    local_dir_files: dict[str, set[str]] = defaultdict(set)
-    local_work_posters: set[str] = set()
-    local_strm_items: list[dict[str, Any]] = []
-
-    if not strm_root.exists() or not strm_root.is_dir():
-        return {
-            "mediainfo_by_stem": mediainfo_by_stem,
-            "local_dir_files": local_dir_files,
-            "local_work_posters": local_work_posters,
-            "local_strm_items": local_strm_items,
-        }
-
-    for dirpath, dirnames, filenames in os.walk(strm_root):
-        dirnames[:] = [d for d in dirnames if not d.startswith(".")]
-        cur = Path(dirpath)
-        try:
-            rel_dir = cur.relative_to(strm_root).as_posix()
-        except ValueError:
-            rel_dir = ""
-        norm_rel_dir = "/" + rel_dir.strip("/") if rel_dir and rel_dir != "." else "/"
-        dir_base_low = cur.name.lower()
-
-        for fn in filenames:
-            low = fn.lower()
-            local_dir_files[norm_rel_dir.lower()].add(low)
-            if low.endswith("-mediainfo.json"):
-                stem_key = low[: -len("-mediainfo.json")]
-                mediainfo_by_stem[stem_key] = cur / fn
-            elif low in _POSTER_EXACT_NAMES or (dir_base_low and low == f"{dir_base_low}.jpg"):
-                local_work_posters.add(norm_rel_dir.lower())
-                local_work_posters.add(dir_base_low)
-            elif low.endswith(".strm"):
-                stem = fn[:-5]
-                local_strm_items.append(
-                    {
-                        "account_name": "local_strm",
-                        "full_path": _norm_posix(f"{norm_rel_dir}/{stem}.mkv" if "." not in stem else f"{norm_rel_dir}/{stem}"),
-                        "name": stem,
-                        "size": None,
-                        "from_strm": True,
-                    }
-                )
-
-    return {
-        "mediainfo_by_stem": mediainfo_by_stem,
-        "local_dir_files": local_dir_files,
-        "local_work_posters": local_work_posters,
-        "local_strm_items": local_strm_items,
-    }
+    """一次只读遍历本地 /strm 目录，建立精确相对路径 / 作品目录 / stem 三级 mediainfo 与字幕/封面索引。"""
+    return index_local_strm_tree_scoped(strm_root)
 
 
 def _escape_sql_like(value: str) -> str:
@@ -497,7 +454,7 @@ def list_library_health_candidate_roots(
         logger.debug("list_library_health_candidate_roots cache query failed: %s", exc)
 
     try:
-        config = dl302_strm.load_effective_strm_config(db)
+        config = dl302_strm.load_effective_strm_config(db, create_if_missing=False)
         strm_root = Path(str(strm_root_override or config.get("strm_root_dir") or "/strm"))
         if strm_root.is_dir():
             for child in strm_root.iterdir():
@@ -549,7 +506,7 @@ def validate_library_health_root(
     if dir_exists_in_cache:
         return 0
 
-    config = dl302_strm.load_effective_strm_config(db)
+    config = dl302_strm.load_effective_strm_config(db, create_if_missing=False)
     strm_root = Path(str(strm_root_override or config.get("strm_root_dir") or "/strm")).resolve()
     rel_sub = norm_root.lstrip("/")
     local_sub_exists = False
@@ -572,7 +529,7 @@ def validate_library_health_root(
 def _load_library_snapshot(db: Session, *, root: str, strm_root_override: str | None = None) -> dict[str, Any]:
     """短只读事务快照：读取目录缓存与配置，随后立即可关闭 Session。"""
     norm_root = _norm_posix(root)
-    config = dl302_strm.load_effective_strm_config(db)
+    config = dl302_strm.load_effective_strm_config(db, create_if_missing=False)
     strm_root_dir = str(strm_root_override or config.get("strm_root_dir") or "/strm")
 
     acc_names = {
@@ -624,67 +581,19 @@ def _load_library_snapshot(db: Session, *, root: str, strm_root_override: str | 
         if len(batch) < batch_size:
             break
     entries.sort(key=lambda item: item["full_path"])
+    known_accounts = sorted({str(n).strip().lower() for n in acc_names.values() if str(n).strip()})
     return {
         "root": norm_root,
         "strm_root_dir": strm_root_dir,
         "root_matched_rows": len(entries),
         "total_cache_rows": total_cache_rows,
+        "known_accounts": known_accounts,
         "entries": entries,
     }
 
 
-def _evaluate_library_snapshot(
-    snapshot: dict[str, Any],
-    *,
-    limits: dict[str, int] | None = None,
-    sample_limit: int = 50,
-    progress_cb: Callable[[str, str], None] | None = None,
-) -> tuple[dict[str, Any], dict[str, Any]]:
-    """纯内存 + 只读文件系统五类健康分析，返回 (summary_report, full_report)。"""
-    started = time.monotonic()
-    norm_root = str(snapshot["root"])
-    strm_root = Path(str(snapshot["strm_root_dir"])).resolve()
-    entries: list[dict[str, Any]] = list(snapshot["entries"])
-
-    if progress_cb:
-        progress_cb("index_local", "扫描本地 STRM 与 mediainfo 索引")
-    local_idx = _index_local_strm_tree(strm_root)
-    mediainfo_by_stem: dict[str, Path] = local_idx["mediainfo_by_stem"]
-    local_dir_files: dict[str, set[str]] = local_idx["local_dir_files"]
-    local_work_posters: set[str] = local_idx["local_work_posters"]
-
-    thresholds = _load_bitrate_thresholds()
-    file_ignore_rules, env_ignore_rules = _load_ignore_rules(strm_root, norm_root)
-
-    # 建立网盘缓存按目录的文件索引（用于无字幕 / 无封面判定）；命中忽略清单的文件直接跳过，不参与任何分类也不计数
-    cloud_dir_files: dict[str, set[str]] = defaultdict(set)
-    videos: list[dict[str, Any]] = []
-    ignored_count = 0
-    for e in entries:
-        fp = e["full_path"]
-        name = e["name"]
-        parent = posixpath.dirname(fp)
-        cloud_dir_files[parent.lower()].add(name.lower())
-        ext = posixpath.splitext(name)[1].lower()
-        if ext in _VIDEO_EXTS:
-            if _is_ignored_path(fp, norm_root, file_ignore_rules, env_ignore_rules):
-                ignored_count += 1
-                continue
-            videos.append(e)
-
-    # D-53: 仅当数据库网盘缓存完全为空（total_cache_rows==0）时，才允许降级扫描本地 .strm，
-    # 防止库内已有缓存但用户传入不存在子目录 root 时误把无关 .strm 拉进来全判为 quality_unknown / unknown_subtitle。
-    total_cache_rows = int(snapshot.get("total_cache_rows") or 0)
-    if not videos and total_cache_rows == 0 and local_idx["local_strm_items"]:
-        for item in local_idx["local_strm_items"]:
-            if _is_ignored_path(item["full_path"], norm_root, file_ignore_rules, env_ignore_rules):
-                ignored_count += 1
-                continue
-            videos.append(item)
-
-    # 1) 重复检测：同一「作品+季+集」>=2 个文件，或 size 相同(>0) 且文件名相似度 >= 0.9
-    if progress_cb:
-        progress_cb("check_duplicate", f"检查重复文件（{len(videos)} 视频）")
+def _collect_duplicate_items(videos: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """检测同一「作品+季+集」重复或同体积高相似度重复视频。"""
     ep_groups: dict[tuple[Any, ...], list[dict[str, Any]]] = defaultdict(list)
     size_groups: dict[int, list[dict[str, Any]]] = defaultdict(list)
     for v in videos:
@@ -703,7 +612,7 @@ def _evaluate_library_snapshot(
 
     dup_items: list[dict[str, Any]] = []
     dup_seen_paths: set[str] = set()
-    for gkey, members in ep_groups.items():
+    for _gkey, members in ep_groups.items():
         if len(members) < 2:
             continue
         paths = [m["full_path"] for m in members]
@@ -747,10 +656,67 @@ def _evaluate_library_snapshot(
                                 "peers": [peer["full_path"]],
                             }
                         )
+    return dup_items
+
+
+def _evaluate_library_snapshot(
+    snapshot: dict[str, Any],
+    *,
+    limits: dict[str, int] | None = None,
+    sample_limit: int = 50,
+    progress_cb: Callable[[str, str], None] | None = None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """纯内存 + 只读文件系统五类健康分析，返回 (summary_report, full_report)。"""
+    started = time.monotonic()
+    norm_root = str(snapshot["root"])
+    strm_root = Path(str(snapshot["strm_root_dir"])).resolve()
+    entries: list[dict[str, Any]] = list(snapshot["entries"])
+
+    if progress_cb:
+        progress_cb("index_local", "扫描本地 STRM 与 mediainfo 索引")
+    local_idx = _index_local_strm_tree(strm_root)
+    local_dir_files: dict[str, set[str]] = local_idx["local_dir_files"]
+    local_work_posters: set[str] = local_idx["local_work_posters"]
+    known_accounts = {str(a).strip().lower() for a in (snapshot.get("known_accounts") or ()) if str(a).strip()}
+
+    thresholds = _load_bitrate_thresholds()
+    file_ignore_rules, env_ignore_rules = _load_ignore_rules(strm_root, norm_root)
+
+    # 建立网盘缓存按目录的文件索引（用于无字幕 / 无封面判定）；命中忽略清单的文件直接跳过，不参与任何分类也不计数
+    cloud_dir_files: dict[str, set[str]] = defaultdict(set)
+    videos: list[dict[str, Any]] = []
+    ignored_count = 0
+    for e in entries:
+        fp = e["full_path"]
+        name = e["name"]
+        parent = posixpath.dirname(fp)
+        cloud_dir_files[parent.lower()].add(name.lower())
+        ext = posixpath.splitext(name)[1].lower()
+        if ext in _VIDEO_EXTS:
+            if _is_ignored_path(fp, norm_root, file_ignore_rules, env_ignore_rules):
+                ignored_count += 1
+                continue
+            videos.append(e)
+
+    # D-53: 仅当数据库网盘缓存完全为空（total_cache_rows==0）时，才允许降级扫描本地 .strm，
+    # 防止库内已有缓存但用户传入不存在子目录 root 时误把无关 .strm 拉进来全判为 quality_unknown / unknown_subtitle。
+    total_cache_rows = int(snapshot.get("total_cache_rows") or 0)
+    if not videos and total_cache_rows == 0 and local_idx["local_strm_items"]:
+        for item in local_idx["local_strm_items"]:
+            if _is_ignored_path(item["full_path"], norm_root, file_ignore_rules, env_ignore_rules):
+                ignored_count += 1
+                continue
+            videos.append(item)
+
+    # 1) 重复检测：同一「作品+季+集」>=2 个文件，或 size 相同(>0) 且文件名相似度 >= 0.9
+    if progress_cb:
+        progress_cb("check_duplicate", f"检查重复文件（{len(videos)} 视频）")
+    dup_items = _collect_duplicate_items(videos)
 
     # 2) 低码率 / 质量未知 / 3) 无字幕 / 5) 命名不规范（单遍扫描）
     if progress_cb:
         progress_cb("check_quality", f"检查低码率 / 无字幕 / 命名规范（{len(videos)} 视频）")
+    entry_dirs_by_stem, sidecar_dirs_by_stem = build_stem_uniqueness_sets(videos, local_idx)
     low_bitrate_items: list[dict[str, Any]] = []
     quality_unknown_items: list[dict[str, Any]] = []
     no_subtitle_items: list[dict[str, Any]] = []
@@ -769,7 +735,14 @@ def _evaluate_library_snapshot(
             works_seen[work_dir] = {"work_dir": work_dir, "account_name": v.get("account_name") or ""}
 
         media_kind = _classify_media_kind(fp, name)
-        mi_path = mediainfo_by_stem.get(stem_low)
+        mi_path = resolve_mediainfo_path(
+            v,
+            local_idx,
+            norm_root=norm_root,
+            known_accounts=known_accounts,
+            entry_dirs_by_stem=entry_dirs_by_stem,
+            sidecar_dirs_by_stem=sidecar_dirs_by_stem,
+        )
         mi = _parse_mediainfo_file(mi_path) if mi_path is not None else None
         sz = v.get("size")
 
@@ -869,11 +842,11 @@ def _evaluate_library_snapshot(
                     }
                 )
 
-        # 5) 命名不规范
+        # 5) 命名不规范（覆盖括号年份、百集番剧与全部视频封装）
         if not v.get("from_strm"):
-            naming_ok = bool(_TV_NAMING_RE.match(name)) if media_kind == "tv" else bool(_MOVIE_NAMING_RE.match(name))
+            naming_ok = is_valid_video_naming(name, media_kind, full_path=fp)
             if not naming_ok:
-                expected_hint = "需符合 *.SxxExx*.mkv/mp4" if media_kind == "tv" else "需符合 *.YYYY.mkv/mp4 或 *.YYYY.*.mkv/mp4"
+                expected_hint = "需符合 *.SxxExx*.<视频后缀>" if media_kind == "tv" else "需符合 片名 (YYYY) 或 *.YYYY.<视频后缀>"
                 bad_naming_items.append(
                     {
                         "path": fp,
@@ -940,7 +913,19 @@ def _evaluate_library_snapshot(
         for k in _ALL_CATEGORIES
     }
     severe_total = sum(severe_counts.values())
-    info_total = sum(info_counts.values())
+    missing_mediainfo_paths = {
+        str(it.get("path") or "")
+        for it in (*quality_unknown_items, *unknown_subtitle_items)
+        if it.get("path")
+    }
+    missing_mediainfo_videos = len(missing_mediainfo_paths)
+    info_paths = {
+        str(it.get("path") or "")
+        for cat in _ALL_CATEGORIES
+        for it in full_items[cat]
+        if it.get("severity") != "severe" and it.get("path")
+    }
+    info_total = len(info_paths)
     samples = {k: _cap(k, v) for k, v in full_items.items()}
 
     summary_report = {
@@ -963,6 +948,7 @@ def _evaluate_library_snapshot(
         "info_counts": info_counts,
         "severe_total": severe_total,
         "info_total": info_total,
+        "missing_mediainfo_videos": missing_mediainfo_videos,
         "samples": samples,
     }
     full_report = {
@@ -1005,9 +991,14 @@ def _build_weekly_notify_text(report: dict[str, Any]) -> tuple[str, str]:
     samples = report.get("samples") or {}
     unk_sub = int(counts.get("unknown_subtitle", 0) or 0)
     qual_unk = int(counts.get("quality_unknown", 0) or 0)
+    missing_cnt = int(
+        report["missing_mediainfo_videos"]
+        if isinstance(report.get("missing_mediainfo_videos"), int) and not isinstance(report.get("missing_mediainfo_videos"), bool)
+        else max(unk_sub, qual_unk)
+    )
     lines = [
-        f"扫描目录：{report.get('root') or '/媒体库'}（视频 {report.get('total_videos', 0)} 个 / 作品 {report.get('total_works', 0)} 部 / 忽略 {report.get('ignored_count', 0)} 个）",
-        f"汇总：需处理 {severe_total} 项 / 仅提示 {info_total} 项（内容本身如此）",
+        f"扫描目录：{report.get('root') or '/'}（视频 {report.get('total_videos', 0)} 个 / 作品 {report.get('total_works', 0)} 部 / 忽略 {report.get('ignored_count', 0)} 个）",
+        f"汇总：需处理 {severe_total} 项 / 仅提示 {info_total} 项（按视频路径去重）",
         f"- 重复文件：{counts.get('duplicate', 0)}",
         f"- 低码率：{counts.get('low_bitrate', 0)}",
         f"- 质量未知（缺 mediainfo）：{qual_unk}",
@@ -1016,8 +1007,8 @@ def _build_weekly_notify_text(report: dict[str, Any]) -> tuple[str, str]:
         f"- 无封面：{counts.get('no_poster', 0)}",
         f"- 命名不规范：{counts.get('bad_naming', 0)}",
     ]
-    if unk_sub > 0 or qual_unk > 0:
-        lines.append(f"提示：有 {max(unk_sub, qual_unk)} 个视频缺少 mediainfo，可跑一次 mediainfo 补齐后再核对码率与内嵌字幕。")
+    if missing_cnt > 0:
+        lines.append(f"提示：共 {missing_cnt} 个视频暂缺 MediaInfo（可一键从 Emby 同步补齐后再核验码率与内嵌字幕）。")
     labels = [
         ("duplicate", "重复样本"),
         ("low_bitrate", "低码率样本"),
@@ -1273,6 +1264,21 @@ def get_latest_library_health_report(db: Session, *, trend_limit: int = 8) -> di
             if raw_info is not None
             else {k: (counts[k] if k in ("unknown_subtitle", "quality_unknown") else 0) for k in _ALL_CATEGORIES}
         )
+        raw_info_total = parsed.get("info_total")
+        if isinstance(raw_info_total, int) and not isinstance(raw_info_total, bool):
+            dedup_info_total = raw_info_total
+        else:
+            legacy_missing = max(info_counts.get("quality_unknown", 0), info_counts.get("unknown_subtitle", 0))
+            legacy_other = sum(
+                v for k, v in info_counts.items() if k not in ("quality_unknown", "unknown_subtitle")
+            )
+            dedup_info_total = legacy_missing + legacy_other
+        raw_missing_mi = parsed.get("missing_mediainfo_videos")
+        missing_mi_val = (
+            raw_missing_mi
+            if isinstance(raw_missing_mi, int) and not isinstance(raw_missing_mi, bool)
+            else max(counts.get("quality_unknown", 0), counts.get("unknown_subtitle", 0))
+        )
         scanned_at = parsed.get("generated_at") or (row.finished_at.isoformat() if row.finished_at else (row.started_at.isoformat() if row.started_at else None))
         trend.append(
             {
@@ -1284,7 +1290,7 @@ def get_latest_library_health_report(db: Session, *, trend_limit: int = 8) -> di
                 "counts": counts,
                 "severe_counts": severe_counts,
                 "severe_total": sum(severe_counts.values()),
-                "info_total": sum(info_counts.values()),
+                "info_total": dedup_info_total,
             }
         )
         if idx == 0:
@@ -1293,7 +1299,7 @@ def get_latest_library_health_report(db: Session, *, trend_limit: int = 8) -> di
                 "log_id": int(row.id),
                 "action": str(row.action or ""),
                 "scanned_at": scanned_at,
-                "root": str(parsed.get("root") or "/媒体库"),
+                "root": str(parsed.get("root") or "/"),
                 "total_videos": int(parsed.get("total_videos") or 0),
                 "total_works": int(parsed.get("total_works") or 0),
                 "ignored_count": int(parsed.get("ignored_count") or 0),
@@ -1303,7 +1309,8 @@ def get_latest_library_health_report(db: Session, *, trend_limit: int = 8) -> di
                 "severe_counts": severe_counts,
                 "info_counts": info_counts,
                 "severe_total": sum(severe_counts.values()),
-                "info_total": sum(info_counts.values()),
+                "info_total": dedup_info_total,
+                "missing_mediainfo_videos": missing_mi_val,
                 "samples": {k: (raw_samples.get(k) or []) for k in _ALL_CATEGORIES},
             }
 
@@ -1330,26 +1337,16 @@ def get_latest_library_health_report(db: Session, *, trend_limit: int = 8) -> di
     }
 
 
-def export_library_health_csv(db: Session, *, root: str = "/") -> tuple[str, dict[str, Any]]:
-    """导出全量媒体库健康明细 CSV（UTF-8 BOM）。"""
+def reset_library_health_state_for_tests() -> None:
+    """清空进程内健康报告缓存与任务状态（供测试隔离调用）。"""
+    global _LATEST_FULL_REPORT
     with _JOB_LOCK:
-        cached = dict(_LATEST_FULL_REPORT) if _LATEST_FULL_REPORT is not None else None
+        _LATEST_FULL_REPORT = None
+        _JOBS.clear()
+        _JOB_ORDER.clear()
 
-    if cached is not None and isinstance(cached.get("items"), dict):
-        items_map = cached["items"]
-        report_meta = cached
-    else:
-        latest = get_latest_library_health_report(db)
-        if latest.get("latest") and isinstance(latest["latest"].get("samples"), dict):
-            items_map = latest["latest"]["samples"]
-            report_meta = latest["latest"]
-        else:
-            # 兜底即时只读扫描
-            snapshot = _load_library_snapshot(db, root=root)
-            _, full = _evaluate_library_snapshot(snapshot, sample_limit=500)
-            items_map = full["items"]
-            report_meta = full
 
+def _format_library_health_csv(items_map: dict[str, Any]) -> str:
     def _safe_csv_cell(val: Any) -> str:
         s = str(val if val is not None else "")
         if s and s[0] in ("=", "+", "-", "@", "\t", "\r"):
@@ -1372,4 +1369,63 @@ def export_library_health_csv(db: Session, *, root: str = "/") -> tuple[str, dic
                 "" if item.get("size") is None else str(item.get("size")),
                 _safe_csv_cell(detail),
             ])
-    return buf.getvalue(), report_meta
+    return buf.getvalue()
+
+
+def export_library_health_csv_short_session(
+    *,
+    root: str = "/",
+    strm_root_override: str | None = None,
+) -> tuple[str, dict[str, Any]]:
+    """短只读会话导出全量媒体库健康明细：校验 root、校验缓存 root 匹配、失配时事务外全量重算且零写 OperationLog。"""
+    norm_root = _norm_posix(root)
+    with session_scope(auto_commit=False) as db:
+        validate_library_health_root(db, root=norm_root, strm_root_override=strm_root_override)
+
+    with _JOB_LOCK:
+        cached = dict(_LATEST_FULL_REPORT) if _LATEST_FULL_REPORT is not None else None
+
+    if (
+        cached is not None
+        and isinstance(cached.get("items"), dict)
+        and str(cached.get("root") or "") == norm_root
+    ):
+        items_map = cached["items"]
+        report_meta = cached
+    else:
+        with session_scope(auto_commit=False) as db:
+            snapshot = _load_library_snapshot(db, root=norm_root, strm_root_override=strm_root_override)
+        _, full = _evaluate_library_snapshot(snapshot, sample_limit=500)
+        items_map = full["items"]
+        report_meta = full
+
+    return _format_library_health_csv(items_map), report_meta
+
+
+def export_library_health_csv(
+    db: Session,
+    *,
+    root: str = "/",
+    strm_root_override: str | None = None,
+) -> tuple[str, dict[str, Any]]:
+    """导出全量媒体库健康明细 CSV（兼容已有 Session 入参，强制 root 校验与缓存 root 一致性检查）。"""
+    norm_root = _norm_posix(root)
+    validate_library_health_root(db, root=norm_root, strm_root_override=strm_root_override)
+
+    with _JOB_LOCK:
+        cached = dict(_LATEST_FULL_REPORT) if _LATEST_FULL_REPORT is not None else None
+
+    if (
+        cached is not None
+        and isinstance(cached.get("items"), dict)
+        and str(cached.get("root") or "") == norm_root
+    ):
+        items_map = cached["items"]
+        report_meta = cached
+    else:
+        snapshot = _load_library_snapshot(db, root=norm_root, strm_root_override=strm_root_override)
+        _, full = _evaluate_library_snapshot(snapshot, sample_limit=500)
+        items_map = full["items"]
+        report_meta = full
+
+    return _format_library_health_csv(items_map), report_meta

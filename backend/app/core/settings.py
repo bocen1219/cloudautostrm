@@ -331,8 +331,8 @@ class Settings(BaseSettings):
     # v2.27 F-152: 入库搬迁单次上限（字节/文件数），超限要求分批
     migrate_max_bytes: int = Field(default=50 * 1024**3, validation_alias="MIGRATE_MAX_BYTES")
     migrate_max_files: int = Field(default=200, validation_alias="MIGRATE_MAX_FILES")
-    # v2.33.0: Go dl302 已彻底移除，native 自研搬运直接读取本机 Python FastAPI /dl/ 与 /dl2/（端口 8000）
-    migrate_dl_base_url: str = Field(default="http://127.0.0.1:8000", validation_alias="MIGRATE_DL_BASE_URL")
+    # v3.0.0 / v3.2.0-r15: Python 控制面已迁移至 UDS（无 :8000 TCP 端口），留空时自动指向本机统一入口 127.0.0.1:${WEB_PORT:-5115}
+    migrate_dl_base_url: str = Field(default="", validation_alias="MIGRATE_DL_BASE_URL")
     migrate_default_backend: str = Field(default="native", validation_alias="MIGRATE_DEFAULT_BACKEND")
     # v2.28.2: 天翼 .strm 默认走自研旁路 /dl2/189（设为 0/false 可回退 /dl/189）
     strm_cloud189_via_dl2: bool = Field(default=True, validation_alias="STRM_CLOUD189_VIA_DL2")
@@ -354,6 +354,10 @@ class Settings(BaseSettings):
     outbound_allow_loopback: bool = Field(
         default=False,
         validation_alias="OUTBOUND_ALLOW_LOOPBACK",
+    )
+    enable_openlist_drive_plugin: bool = Field(
+        default=False,
+        validation_alias="ENABLE_OPENLIST_DRIVE_PLUGIN",
     )
 
     @property

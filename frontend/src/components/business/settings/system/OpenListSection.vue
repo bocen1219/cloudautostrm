@@ -17,7 +17,7 @@ import {
   XCircle,
 } from 'lucide-vue-next'
 import { useToast } from '@/composables/useToast'
-import { TASK_WRITE } from '@/constants/permissions'
+import { SYNC_WRITE, TASK_WRITE } from '@/constants/permissions'
 import { useAuthStore } from '@/stores/auth'
 import { useOpenListConfigQuery } from '@/hooks/queries/settings'
 import { usePatchOpenListConfigMutation } from '@/hooks/mutations/settings'
@@ -27,7 +27,10 @@ import { getDriveTypeLabel } from '@/utils/driveType'
 
 const { toast } = useToast()
 const auth = useAuthStore()
-const canWrite = computed(() => auth.permissions.includes(TASK_WRITE))
+const canWrite = computed(
+  () => auth.permissions.includes(TASK_WRITE) || auth.permissions.includes(SYNC_WRITE),
+)
+const canTestEscapeHatch = computed(() => auth.permissions.includes(TASK_WRITE))
 
 const { data: olData, isLoading, isFetching, refetch } = useOpenListConfigQuery()
 const mutation = usePatchOpenListConfigMutation()
@@ -127,7 +130,7 @@ function save() {
 }
 
 async function handleTestEscapeHatch() {
-  if (!canWrite.value || testing.value) return
+  if (!canTestEscapeHatch.value || testing.value) return
   testing.value = true
   testResult.value = null
   try {
@@ -302,7 +305,7 @@ async function handleTestEscapeHatch() {
             保存 OpenList 配置
           </Button>
           <Button
-            v-if="canWrite"
+            v-if="canTestEscapeHatch"
             type="button"
             variant="outline"
             :disabled="testing"

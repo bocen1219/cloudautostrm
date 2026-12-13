@@ -165,6 +165,8 @@ class IdentifyResult:
     cache_hit: bool = False
     cache_source: str | None = None
     tmdb_score: float = 1.0
+    ai_verified_tmdb_score: float = 0.0
+    learned_alias_hit: bool = False
     episode_group_id: str | None = None
 
     @property
@@ -177,29 +179,17 @@ class IdentifyResult:
 
     def to_payload(self) -> dict[str, Any]:
         return {
-            "cleaned_name": self.cleaned_name,
-            "title": self.title,
-            "type": self.type_label,
-            "year": self.year,
-            "season": self.season,
-            "episode": self.episode,
-            "episode_range": self.episode_range,
-            "screen_size": self.screen_size,
-            "media_type": self.media_type,
-            "alt_title": self.alt_title,
-            "tmdb_id": self.tmdb_id,
-            "stage": self.stage,
-            "confidence": round(self.confidence, 3),
-            "needs_confirm": self.needs_confirm,
-            "is_pack": self.is_pack,
-            "is_variety": self.is_variety,
-            "is_special": self.is_special,
-            "special_tag": self.special_tag,
-            "episode_fraction": self.episode_fraction,
+            "cleaned_name": self.cleaned_name, "title": self.title, "type": self.type_label, "year": self.year,
+            "season": self.season, "episode": self.episode, "episode_range": self.episode_range,
+            "screen_size": self.screen_size, "media_type": self.media_type, "alt_title": self.alt_title,
+            "tmdb_id": self.tmdb_id, "stage": self.stage, "confidence": round(self.confidence, 3),
+            "needs_confirm": self.needs_confirm, "is_pack": self.is_pack, "is_variety": self.is_variety,
+            "is_special": self.is_special, "special_tag": self.special_tag, "episode_fraction": self.episode_fraction,
             "edit_version": self.edit_version, "edition": self.edition, "is_extra": self.is_extra,
             "version_tag": self.version_tag, "content_variant": self.content_variant, "part": self.part,
             "period_no": self.period_no, "date_period": self.date_period, "has_explicit_episode": self.has_explicit_episode,
             "episode_group_id": self.episode_group_id, "reason": self.reason, "candidates": self.candidates,
+            "learned_alias_hit": bool(self.learned_alias_hit),
             "cache": {"hit": bool(self.cache_hit), "source": self.cache_source},
         }
 
@@ -886,6 +876,7 @@ def _execute_tmdb_lookup_core(
     fallback_year: int | None,
     base_confidence: float,
     caller_needs_confirm: bool,
+    dir_episode_count: int | None = None,
 ) -> dict[str, Any]:
     status, candidates = _search_candidates(db, parse=parse, media_type_hint=media_type_hint)
     if status == "skipped_invalid":
@@ -902,6 +893,8 @@ def _execute_tmdb_lookup_core(
     ]
     scored.sort(key=lambda pair: pair[0], reverse=True)
     scored, prefetched_details = _enrich_low_score_aliases(db, scored, parse=parse, media_type_hint=media_type_hint)
+    from app.services.monitor_organize.dir_consensus import apply_episode_structure_tiebreak
+    scored = apply_episode_structure_tiebreak(scored, dir_episode_count=dir_episode_count)
     brief_candidates = [_to_candidate_brief(item) for _score, item in scored[:8]]
     best_score, best = scored[0]
     best_year = _candidate_year(best)
@@ -1006,6 +999,7 @@ def _apply_tmdb_stage(
     parse: ParseResult,
     *,
     media_type_hint: str,
+    dir_episode_count: int | None = None,
 ) -> None:
     cache_title = (parse.title or result.title or "").strip()
     cache_media_type = (
@@ -1069,6 +1063,7 @@ def _apply_tmdb_stage(
             fallback_year=result.year,
             base_confidence=result.confidence,
             caller_needs_confirm=bool(result.needs_confirm),
+            dir_episode_count=dir_episode_count,
         ),
     )
 
@@ -1204,15 +1199,20 @@ def apply_ai_result_with_tmdb(
             allowed_cand_ids.add(cid_ok)
 
     tmdb_id: int | None = None
+    ai_verified_score = 0.0
+    cand_by_id: dict[int, dict[str, Any]] = {}
+    for c in cand_pool or ():
+        if isinstance(c, dict):
+            cid_ok2 = _parse_positive_int(c.get("id") if c.get("id") is not None else c.get("tmdb_id"))
+            if cid_ok2 is not None:
+                cand_by_id[cid_ok2] = c
     if raw_ai_tid is not None:
         if raw_ai_tid in allowed_cand_ids:
             tmdb_id = raw_ai_tid
+            if raw_ai_tid in cand_by_id:
+                ai_verified_score = _score_candidate(cand_by_id[raw_ai_tid], title=ai_title or (result.title or ""), alt_title="", year=ai_year or result.year, media_type=media_type)
         else:
-            logger.info(
-                "AI 直出 tmdb_id=%s 不在输入候选白名单内（size=%d），已丢弃并回落片名 TMDB 二次核验",
-                raw_ai_tid,
-                len(allowed_cand_ids),
-            )
+            logger.info("AI 直出 tmdb_id=%s 不在候选白名单内（size=%d），回落片名 TMDB 二次核验", raw_ai_tid, len(allowed_cand_ids))
 
     # Item 5.2 + Item 7.3 + v2.58.2 防 AI 幻觉护栏：AI 反推出片名或双语检索词但未给合法候选 tmdb_id 时，
     # 由程序拿 title + search_queries 去 TMDB 二次交叉核验（含异语别名核验），严禁 AI 凭空编造 tmdb_id
@@ -1288,7 +1288,7 @@ def apply_ai_result_with_tmdb(
                 if top_score >= 0.72 or (top_score >= 0.65 and year_exact):
                     accepted_tid = _parse_positive_int(best_c.get("id"))
                     if accepted_tid is not None:
-                        tmdb_id = accepted_tid
+                        tmdb_id, ai_verified_score = accepted_tid, float(top_score)
                         media_type = str(best_c.get("media_type") or media_type or "tv")
                         if media_type in ("movie", "tv"):
                             details = prefetched_ai_det.get((media_type, accepted_tid))
@@ -1297,6 +1297,9 @@ def apply_ai_result_with_tmdb(
 
     if tmdb_id is not None and media_type in ("movie", "tv") and details is None and db is not None:
         details = _fetch_details(db, media_type=media_type, tmdb_id=int(tmdb_id))
+    if tmdb_id is not None and details is not None and ai_verified_score < 0.78:
+        ai_verified_score = max(ai_verified_score, _score_candidate(details, title=ai_title or (result.title or ""), alt_title="", year=ai_year or result.year, media_type=media_type))
+    result.ai_verified_tmdb_score = float(ai_verified_score) if tmdb_id is not None else 0.0
 
     result.media_type = media_type
     result.tmdb_id = str(tmdb_id) if tmdb_id is not None else result.tmdb_id
@@ -1388,13 +1391,11 @@ def identify_file(
     local_nfo_dir: str = "",
     source_id: int | None = None,
     current_fid: str = "",
+    persist_learned: bool = False,
 ) -> IdentifyResult:
-    """三阶识别入口（5 层防线）：`{[tmdbid=...]}`/`{tmdb-ID}` → 全局识别词 → 无状态 media_parser → TMDB → AI。"""
-    from app.services.monitor_organize.identify_words import (
-        apply_global_identify_words,
-        apply_pending_mpv2_offset_words,
-        get_global_identify_words,
-    )
+    """三阶识别入口（5 层防线）：`{[tmdbid=...]}`/`{tmdb-ID}` → 全局识别词 → 本地学习别名 → media_parser → TMDB → AI。"""
+    from app.services.monitor_organize import learned_aliases
+    from app.services.monitor_organize.identify_words import apply_global_identify_words, apply_pending_mpv2_offset_words, get_global_identify_words
 
     emb_tag = extract_embedded_meta_tag(file_name=file_name, parent_dir=parent_dir or directory_title)
     explicit_tmdb_id = emb_tag.tmdb_id if emb_tag else None
@@ -1489,18 +1490,22 @@ def identify_file(
     nfo_tmdb_id = read_tmdbid_from_local_nfo(local_nfo_dir, stem=os.path.splitext(os.path.basename(str(file_name or "")))[0], root_boundary=path_hint) if (not explicit_tmdb_id and local_nfo_dir) else None
     locked_tmdb_id = explicit_tmdb_id or nfo_tmdb_id or words_outcome.bound_tmdb_id
     locked_mt = explicit_mtype or words_outcome.bound_media_type or (media_type_hint if media_type_hint in ("movie", "tv") else None)
+    learned_hit = None if (locked_tmdb_id or db is None) else learned_aliases.lookup_learned_alias(db, file_name=eff_file_name, parent_dir=eff_parent_dir, directory_title=eff_dir_title, parsed_title=parse.title, year=parse.year, media_type_hint=locked_mt, record_hit=persist_learned)
+    if learned_hit:
+        locked_tmdb_id, locked_mt = int(learned_hit["tmdb_id"]), learned_hit["media_type"]
     locked_applied = False
     if locked_tmdb_id:
-        lock_label = f"显式标记强锁 {explicit_tag}" if explicit_tmdb_id else (f"同目录 .nfo 复用 TMDB:{nfo_tmdb_id}" if nfo_tmdb_id else f"全局识别词强锁 TMDB:{locked_tmdb_id}")
-        locked_applied = _apply_locked_tmdb_id(
-            db if use_tmdb else None, result, tmdb_id=int(locked_tmdb_id),
-            media_type_hint=locked_mt, forced_season=words_outcome.bound_season, reason_label=lock_label,
-        )
+        lock_label = f"显式标记强锁 {explicit_tag}" if explicit_tmdb_id else (f"同目录 .nfo 复用 TMDB:{nfo_tmdb_id}" if nfo_tmdb_id else (f"全局识别词强锁 TMDB:{locked_tmdb_id}" if words_outcome.bound_tmdb_id else f"本地学习别名直中 TMDB:{locked_tmdb_id}"))
+        locked_applied = _apply_locked_tmdb_id(db if use_tmdb else None, result, tmdb_id=int(locked_tmdb_id), media_type_hint=locked_mt, forced_season=words_outcome.bound_season, reason_label=lock_label)
         if locked_applied:
             result.needs_confirm = bool(must_confirm and not result.episode)
+            if learned_hit:
+                result.learned_alias_hit = True
     if not locked_applied:
         if use_tmdb and result.title:
-            _apply_tmdb_stage(db, result, parse, media_type_hint=media_type_hint)
+            _apply_tmdb_stage(db, result, parse, media_type_hint=media_type_hint, dir_episode_count=(len(sibling_names) if sibling_names else None))
+            from app.services.monitor_organize.meta_bridge import bridge_low_confidence_with_external_meta
+            bridge_low_confidence_with_external_meta(db, result, parse, media_type_hint=media_type_hint, dir_episode_count=(len(sibling_names) if sibling_names else None), apply_tmdb_fn=_apply_tmdb_stage)
             if result.stage == "tmdb":
                 if must_confirm or not result.title:
                     result.needs_confirm = True
@@ -1536,6 +1541,8 @@ def identify_file(
             result.reason = "；".join(filter(None, (result.reason, "剧集缺少有效集号，需人工确认")))
     if not result.media_type or not result.title or must_confirm:
         result.needs_confirm = True
+    if persist_learned and db is not None and result.stage == "ai" and not result.needs_confirm:
+        learned_aliases.maybe_learn_alias_from_result(db, result, file_name=eff_file_name, parent_dir=eff_parent_dir, directory_title=eff_dir_title, persist_learned=True)
     return result
 
 

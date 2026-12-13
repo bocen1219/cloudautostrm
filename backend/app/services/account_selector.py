@@ -357,6 +357,9 @@ def select_for_task(
         name = str(cand.get("name") or "").strip()
         if name in exclude_set:
             return "excluded"
+        role = str(cand.get("account_role") or "standalone").strip().lower()
+        if role == "cas_backup":
+            return "cas_backup_role"
         if not allow_inactive:
             rt = str(cand.get("runtime_status") or "").strip().lower()
             if rt in ("inactive", "error", "disabled"):
@@ -456,7 +459,7 @@ def select_for_task(
         c
         for c in pool
         if str(c.get("drive_type") or "").strip().lower() == target_dt
-        and str(c.get("account_role") or "standalone").strip().lower() != "sub_player"
+        and str(c.get("account_role") or "standalone").strip().lower() not in ("sub_player", "cas_backup")
     ]
     if not same_type:
         return None

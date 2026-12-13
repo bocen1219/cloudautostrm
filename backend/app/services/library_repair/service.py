@@ -1316,10 +1316,7 @@ def apply_library_repair(
                     if val and val not in seen_refresh:
                         seen_refresh.add(val)
                         refresh_paths.append(val)
-            emby_refresh_result = _refresh_emby_targets(
-                db,
-                paths=refresh_paths,
-            )
+            emby_refresh_result = _refresh_emby_targets(db, paths=refresh_paths, account_id=acc_id)
 
         strm_ok = True
         if need_strm_rebuild:

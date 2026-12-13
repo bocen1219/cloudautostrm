@@ -421,8 +421,7 @@ class TaskBodyRunnerMixin:
         allow_drama_plugins: bool = False,
         keep_runtime_tree: bool = False,
         repair_banned_after: bool = False,
-        force_bypass_quality_wait: bool = False,
-        quality_now_utc: datetime | None = None,
+        force_bypass_quality_wait: bool = False, quality_now_utc: datetime | None = None, bypass_runweek: bool = False,
         audit_enabled: bool = True,
         audit_actor: object | None = None,
         audit_source: str = audit.SOURCE_AUTO,
@@ -467,8 +466,7 @@ class TaskBodyRunnerMixin:
             log=log,
             persist_execution=persist_execution,
             keep_runtime_tree=keep_runtime_tree,
-            quality_now_utc=quality_now_utc,
-            force_bypass_quality_wait=force_bypass_quality_wait,
+            quality_now_utc=quality_now_utc, force_bypass_quality_wait=force_bypass_quality_wait, bypass_runweek=bypass_runweek,
         )
         if early_exec is not None:
             return early_exec

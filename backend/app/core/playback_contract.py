@@ -113,19 +113,42 @@ DL2_DRIVE_SPECS: dict[str, Dl2DriveSpec] = {
         drive_key="guangya",
         drive_type="guangya",
         label="光鸭云盘",
-        mode="proxy",
+        mode="redirect",
         ua_bound=False,
         follow_cdn_hop=False,
         default_ttl=600,
-        note="服务端 Range 流式反代 + 长连接池 + 片头 2MB/片尾 1MB 内存快缓",
+        note="支持真 302 直连与服务端 8 MiB 流式反代（auto 模式未限速走 302、检测 ms=1024 限速自动切 8 MiB 流代）",
     ),
 }
 
-# v2.31.0: 8 大网盘全接入（5 盘真 302 + 3 盘流式反代）
+# v3.2.0: 8 大网盘全接入（6 盘真 302 + 2 盘流式反代；光鸭默认 auto 按 ms=1024 自动切流代）
 DL2_SUPPORTED: dict[str, str] = {spec.drive_key: spec.drive_type for spec in DL2_DRIVE_SPECS.values()}
 
 # 反向映射：DriveAccount.drive_type -> /dl2/{drive_key}
 DL2_DRIVE_TYPE_TO_KEY: dict[str, str] = {spec.drive_type: spec.drive_key for spec in DL2_DRIVE_SPECS.values()}
+
+# v3.2.0：可选边缘插件驱动规格（DL2_DRIVE_SPECS 严格保持 8 原生盘，零 DB 依赖）
+DL2_PLUGIN_DRIVE_SPECS: dict[str, Dl2DriveSpec] = {
+    "openlist": Dl2DriveSpec(
+        drive_key="openlist",
+        drive_type="openlist",
+        label="OpenList 边缘网盘",
+        mode="proxy",
+        ua_bound=False,
+        follow_cdn_hop=False,
+        default_ttl=600,
+        note="按挂载点 transport_mode 自适应：无附加头标准 HTTPS 直出 302，带鉴权/防盗链头自动流代",
+    ),
+}
+
+
+def get_dl2_drive_spec(drive_key: str | None, *, include_plugins: bool = False) -> Dl2DriveSpec | None:
+    """按短键查询 /dl2/ 驱动规格（默认仅 8 原生盘；include_plugins=True 合并边缘插件）。"""
+    key = str(drive_key or "").strip().lower()
+    spec = DL2_DRIVE_SPECS.get(key)
+    if spec is not None:
+        return spec
+    return DL2_PLUGIN_DRIVE_SPECS.get(key) if include_plugins else None
 
 # 保留字典常量向后兼容（v2.31.0 起 quark/uc/guangya 均已通过流式反代原生接入 /dl2/）
 DL2_NON_REDIRECTABLE: dict[str, tuple[str, str]] = {}
@@ -145,9 +168,19 @@ DEFAULT_123_DOWNLOAD_UA = (
 )
 # v2.61.3 (WP-4.1): 123 云盘默认传输策略单一真相源（内网真 302 + 外网单跳流代防跨城 realc 1010 / Referer 403）
 DEFAULT_PAN123_TRANSPORT = "wan_proxy"
+# v3.2.0: 光鸭云盘传输策略与流代必需头单一真相源（signedURL 不绑 Cookie 支持客户端真 302；auto 按 ms=1024 限速自动分流）
+DEFAULT_GUANGYA_TRANSPORT = "auto"
+DEFAULT_GUANGYA_REFERER = "https://www.guangyapan.com/"
+DEFAULT_GUANGYA_DOWNLOAD_UA = (
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/147.0.0.0 Safari/537.36"
+)
 
-# v3.1.0: 同网盘多账户主/子号分流单一真相源常量
-DRIVE_ACCOUNT_ROLES: tuple[str, ...] = ("standalone", "master", "sub_player")
+# v3.1.0 / v3.2.0: 同网盘主/子号分流 + 纯秒传灾备盘角色单一真相源常量
+DRIVE_ACCOUNT_ROLES: tuple[str, ...] = ("standalone", "master", "sub_player", "cas_backup")
+NON_INGEST_DRIVE_ROLES: tuple[str, ...] = ("sub_player", "cas_backup")
+CAS_BACKUP_SUPPORTED_DRIVES: tuple[str, ...] = ("cloud189", "115", "cloud139", "123pan", "quark", "uc", "aliyun")
 MASTER_PLAYBACK_POLICIES: tuple[str, ...] = (
     "master_fallback_only",
     "master_storage_only",
@@ -185,6 +218,55 @@ def should_proxy_pan123(
     return False, ""
 
 
+def has_guangya_ms1024_throttle(url: str | None) -> bool:
+    """检测光鸭下载直链是否携带 ms=1024 限速标记。"""
+    raw = str(url or "").strip()
+    if not raw or "ms=" not in raw:
+        return False
+    from urllib.parse import parse_qs
+
+    q_idx = raw.find("?")
+    if q_idx < 0:
+        return False
+    query_part = raw[q_idx + 1 :].split("#", 1)[0]
+    qs = parse_qs(query_part, keep_blank_values=False)
+    vals = qs.get("ms") or []
+    return bool(vals and str(vals[0]).strip() == "1024")
+
+
+def should_proxy_guangya(
+    *,
+    transport: str = DEFAULT_GUANGYA_TRANSPORT,
+    url: str = "",
+    is_head: bool = False,
+    mode_override: str = "",
+    has_account_proxy: bool = False,
+) -> tuple[bool, str]:
+    """判定光鸭云盘播放请求是否走服务端 8 MiB 流式反代（纯函数，全入口复用）。
+
+    - `redirect`：强制真 302 直连（零服务器带宽，适合小带宽 VPS）；
+    - `proxy`：强制服务端 8 MiB 窗口流式反代（绕限速 + 片头内存快缓）；
+    - `auto`（默认）：账号配独立代理或检测到 `ms=1024` 限速走 8 MiB 流代，其余未限速直链直接真 302 跳转。
+    """
+    if is_head:
+        return False, ""
+    mo = str(mode_override or "").strip().lower()
+    if mo in ("302", "redirect"):
+        return False, "guangya-query-mode-redirect"
+    if mo == "proxy":
+        return True, "guangya-query-mode-proxy"
+    tr = str(transport or DEFAULT_GUANGYA_TRANSPORT).strip().lower()
+    if tr == "proxy":
+        return True, "guangya-config-proxy"
+    if tr == "redirect":
+        return False, "guangya-config-redirect"
+    if has_account_proxy:
+        return True, "guangya-account-proxy"
+    if has_guangya_ms1024_throttle(url):
+        return True, "guangya-auto-ms1024-proxy"
+    return False, "guangya-auto-redirect"
+
+
 def ensure_115_upstream_user_agent(
     headers: tuple[tuple[str, str], ...] | list[tuple[str, str]] | None,
     *,
@@ -218,6 +300,11 @@ def ensure_upstream_playback_headers(
         if not any(k.lower() == "user-agent" for k, _ in out):
             eff_ua = str(user_agent or "").strip() or DEFAULT_123_DOWNLOAD_UA
             out.append(("User-Agent", eff_ua))
+    elif dk == "guangya":
+        if not any(k.lower() == "referer" for k, _ in out):
+            out.append(("Referer", DEFAULT_GUANGYA_REFERER))
+        if not any(k.lower() == "user-agent" for k, _ in out):
+            out.append(("User-Agent", DEFAULT_GUANGYA_DOWNLOAD_UA))
     return tuple(out)
 
 
@@ -230,6 +317,7 @@ _SAME_VENDOR_CDN_FAMILIES: tuple[tuple[str, ...], ...] = (
     ("aliyundrive.com", "alipan.com"),
     ("cloud.189.cn", "189.cn", "ctfile.com", "ctyunxs.cn"),
     ("139.com", "mcloud.139.com"),
+    ("guangyapan.com", "guangya.cn"),
 )
 
 

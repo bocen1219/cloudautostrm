@@ -14,7 +14,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.errors import bad_request
-from app.core.playback_contract import DEFAULT_PAN123_TRANSPORT
+from app.core.playback_contract import DEFAULT_GUANGYA_TRANSPORT, DEFAULT_PAN123_TRANSPORT
 from app.extensions.runtime.adapter_registry import AdapterRegistry
 from app.models.dl302_setting import DL302Setting
 from app.models.drive_account import DriveAccount
@@ -71,6 +71,7 @@ DL302_DL2_PREFER_CACHED_ACCOUNT_KEY = "Dl2PreferCachedAccount"
 DL302_QUARK_DOWNLOAD_API_KEY = "QuarkDownloadAPI"
 DL302_QUARK_INTRANET_TRANSPORT_KEY = "QuarkIntranetTransport"
 DL302_PAN123_TRANSPORT_KEY = "Pan123Transport"
+DL302_GUANGYA_TRANSPORT_KEY = "GuangyaTransport"
 DL302_QUARK_PLAY_MODE_KEY = "QuarkPlayMode"
 DL302_QUARK_WAN_STREAMING_KEY = "QuarkWanStreamingEnabled"
 DL302_QUARK_LAN_QUALITY_KEY = "QuarkLanDefaultQuality"
@@ -87,6 +88,7 @@ DL2_STICKY_SCOPES = ("auto", "client_ip", "client_ip_path", "device_id")
 QUARK_DOWNLOAD_APIS = ("auto", "tv", "web")
 QUARK_INTRANET_TRANSPORTS = ("auto", "redirect", "proxy")
 PAN123_TRANSPORTS = ("redirect", "proxy", "wan_proxy")
+GUANGYA_TRANSPORTS = ("auto", "redirect", "proxy")
 QUARK_PLAY_MODES = ("all_streaming", "wan_streaming", "download")
 QUARK_STREAMING_FALLBACKS = ("fallback_raw", "strict")
 QUARK_M3U8_POLICIES = ("auto", "allow", "fallback_raw")
@@ -119,6 +121,11 @@ DL302_DEFAULT_INTRANET_CIDRS = (
 def generate_default_dl2_url_token() -> str:
     """生成 24 位 URL 安全随机防盗链 Token（仅在全新初始化创建 dl302_settings 记录时调用）。"""
     return secrets.token_urlsafe(18)[:24]
+
+
+def get_dl302_setting_readonly(db: Session) -> DL302Setting | None:
+    """只读查询 DL302Setting 记录，缺行时不触发隐式 INSERT（避免只读路径持写锁）。"""
+    return db.execute(select(DL302Setting).order_by(DL302Setting.id.asc())).scalars().first()
 
 
 def get_or_create_dl302_setting(db: Session) -> DL302Setting:
@@ -181,6 +188,7 @@ def serialize_dl302_config_kv(payload: dict[str, object]) -> str:
         DL302_QUARK_DOWNLOAD_API_KEY,
         DL302_QUARK_INTRANET_TRANSPORT_KEY,
         DL302_PAN123_TRANSPORT_KEY,
+        DL302_GUANGYA_TRANSPORT_KEY,
         DL302_QUARK_PLAY_MODE_KEY,
         DL302_QUARK_WAN_STREAMING_KEY,
         DL302_QUARK_LAN_QUALITY_KEY,
@@ -202,7 +210,7 @@ def serialize_dl302_config_kv(payload: dict[str, object]) -> str:
     return ";".join(parts)
 
 
-def load_dl302_config(item: DL302Setting) -> dict[str, object]:
+def load_dl302_config(item: DL302Setting | None) -> dict[str, object]:
     payload = parse_dl302_config_kv(getattr(item, "config_kv", ""))
     offset_raw = str(payload.get(DL302_PROXY_PATH_OFFSET_KEY, "") or "").strip()
     try:
@@ -269,6 +277,9 @@ def load_dl302_config(item: DL302Setting) -> dict[str, object]:
     pan123_transport = str(payload.get(DL302_PAN123_TRANSPORT_KEY, "") or "").strip().lower() or DEFAULT_PAN123_TRANSPORT
     if pan123_transport not in PAN123_TRANSPORTS:
         pan123_transport = DEFAULT_PAN123_TRANSPORT
+    guangya_transport = str(payload.get(DL302_GUANGYA_TRANSPORT_KEY, "") or "").strip().lower() or DEFAULT_GUANGYA_TRANSPORT
+    if guangya_transport not in GUANGYA_TRANSPORTS:
+        guangya_transport = DEFAULT_GUANGYA_TRANSPORT
     quark_wan_raw = str(payload.get(DL302_QUARK_WAN_STREAMING_KEY, "") or "").strip().lower()
     quark_wan_streaming_enabled = quark_wan_raw in {"1", "true", "yes", "on"}
     quark_play_mode = str(payload.get(DL302_QUARK_PLAY_MODE_KEY, "") or "").strip().lower()
@@ -329,6 +340,7 @@ def load_dl302_config(item: DL302Setting) -> dict[str, object]:
         "quark_download_api": quark_download_api,
         "quark_intranet_transport": quark_intranet_transport,
         "pan123_transport": pan123_transport,
+        "guangya_transport": guangya_transport,
         "quark_play_mode": quark_play_mode,
         "quark_wan_streaming_enabled": quark_wan_streaming_enabled,
         "quark_lan_default_quality": quark_lan_default_quality,
@@ -1036,6 +1048,18 @@ def _apply_dl2_multi_account_kv(current: dict[str, str], payload: dict[str, obje
             current[DL302_DL2_JIT_TIMEOUT_SEC_KEY] = str(num)
 
 
+_DL302_ENUM_UPDATE_SPECS: tuple[tuple[str, str, tuple[str, ...], str], ...] = (
+    ("quark_download_api", DL302_QUARK_DOWNLOAD_API_KEY, QUARK_DOWNLOAD_APIS, "夸克播放取链模式"),
+    ("quark_intranet_transport", DL302_QUARK_INTRANET_TRANSPORT_KEY, QUARK_INTRANET_TRANSPORTS, "夸克传输策略"),
+    ("pan123_transport", DL302_PAN123_TRANSPORT_KEY, PAN123_TRANSPORTS, "123 云盘播放传输策略"),
+    ("guangya_transport", DL302_GUANGYA_TRANSPORT_KEY, GUANGYA_TRANSPORTS, "光鸭云盘播放传输策略"),
+    ("quark_lan_default_quality", DL302_QUARK_LAN_QUALITY_KEY, QUARK_STREAMING_QUALITIES, "夸克内网默认画质"),
+    ("quark_wan_default_quality", DL302_QUARK_WAN_QUALITY_KEY, QUARK_STREAMING_QUALITIES, "夸克外网默认画质"),
+    ("quark_streaming_fallback", DL302_QUARK_STREAMING_FALLBACK_KEY, QUARK_STREAMING_FALLBACKS, "夸克无转码兜底策略"),
+    ("quark_m3u8_policy", DL302_QUARK_M3U8_POLICY_KEY, QUARK_M3U8_POLICIES, "夸克/UC m3u8 策略"),
+)
+
+
 def update_dl302_setting(db: Session, *, payload: dict[str, object]) -> DL302Setting:
     item = get_or_create_dl302_setting(db)
     current = parse_dl302_config_kv(item.config_kv)
@@ -1207,15 +1231,7 @@ def update_dl302_setting(db: Session, *, payload: dict[str, object]) -> DL302Set
         else:
             current[DL302_DL2_PREFER_CACHED_ACCOUNT_KEY] = "true" if bool(value) else "false"
 
-    for _field, _kv_key, _allowed, _label in (
-        ("quark_download_api", DL302_QUARK_DOWNLOAD_API_KEY, QUARK_DOWNLOAD_APIS, "夸克播放取链模式"),
-        ("quark_intranet_transport", DL302_QUARK_INTRANET_TRANSPORT_KEY, QUARK_INTRANET_TRANSPORTS, "夸克传输策略"),
-        ("pan123_transport", DL302_PAN123_TRANSPORT_KEY, PAN123_TRANSPORTS, "123 云盘播放传输策略"),
-        ("quark_lan_default_quality", DL302_QUARK_LAN_QUALITY_KEY, QUARK_STREAMING_QUALITIES, "夸克内网默认画质"),
-        ("quark_wan_default_quality", DL302_QUARK_WAN_QUALITY_KEY, QUARK_STREAMING_QUALITIES, "夸克外网默认画质"),
-        ("quark_streaming_fallback", DL302_QUARK_STREAMING_FALLBACK_KEY, QUARK_STREAMING_FALLBACKS, "夸克无转码兜底策略"),
-        ("quark_m3u8_policy", DL302_QUARK_M3U8_POLICY_KEY, QUARK_M3U8_POLICIES, "夸克/UC m3u8 策略"),
-    ):
+    for _field, _kv_key, _allowed, _label in _DL302_ENUM_UPDATE_SPECS:
         if _field in payload:
             _val = payload.get(_field)
             if _val is None:
@@ -1294,23 +1310,44 @@ def update_dl302_setting(db: Session, *, payload: dict[str, object]) -> DL302Set
 _CAS_RAPID_TARGET_DRIVES = frozenset({"cloud189", "115", "cloud139", "123pan", "quark", "uc", "aliyun"})
 
 
+def _inspect_openlist_capability(cfg: dict[str, object]) -> dict[str, object]:
+    """v3.2.0 OL-INV-4：OpenList 边缘盘仅支持 302/流代播放源，永不参与 CAS（源/目标）；插件关闭时静默休眠。"""
+    from app.services.openlist_drive_plugin import is_openlist_drive_plugin_active
+
+    base = {"supports_cas": False, "supports_cas_source": False, "supports_cas_target": False}
+    if not is_openlist_drive_plugin_active():
+        return {**base, "credential_mode": "dormant", "supports_302": False, "unsupported_reason": "plugin_dormant", "capability_note": "OpenList 边缘网盘驱动未启用，账号处于静默休眠态。"}
+    has_url = bool(str(cfg.get("base_url") or "").strip())
+    has_token = bool(str(cfg.get("token") or "").strip())
+    has_pw = bool(str(cfg.get("username") or "").strip() and str(cfg.get("password") or "").strip())
+    if has_url and (has_token or has_pw or bool(cfg.get("mount_whitelist"))):
+        return {**base, "credential_mode": "token" if has_token else ("password" if has_pw else "guest"), "supports_302": True, "unsupported_reason": None}
+    return {**base, "credential_mode": "missing", "supports_302": False, "unsupported_reason": "openlist_config_incomplete" if has_url else "base_url_missing", "capability_note": "请完整配置 OpenList 服务地址、凭据与挂载子目录后再启用 STRM/302 播放。"}
+
+
 def inspect_dl302_account_capability(account: DriveAccount) -> dict[str, object]:
     """BUG-036 / P2-2 (M-22): 统一识别 302 / CAS 源盘（supports_cas_source）与 CAS 秒传备源（supports_cas_target）能力。"""
+    from app.services.drive_account_roles import extract_account_role_fields
+
     drive_type = str(getattr(account, "drive_type", "") or "").strip().lower()
     cfg = AdapterRegistry.parse_config_json(
         drive_type,
         getattr(account, "config_json", None),
         getattr(account, "cookie", None),
     )
+    acc_role = extract_account_role_fields(cfg)["account_role"]
+    is_cas_backup_only = acc_role == "cas_backup"
     cookie = str(cfg.get("cookie") or "").strip()
     has_tv = any(str(cfg.get(k) or "").strip() for k in ("refresh_token", "device_id", "query_token"))
+    if drive_type == "openlist":
+        return _inspect_openlist_capability(cfg)
     if drive_type in {"quark", "uc"}:
         if cookie:
             return {
                 "credential_mode": "cookie",
                 "supports_302": True,
                 "supports_cas": True,
-                "supports_cas_source": True,
+                "supports_cas_source": not is_cas_backup_only,
                 "supports_cas_target": True,
                 "unsupported_reason": None,
             }
@@ -1333,7 +1370,7 @@ def inspect_dl302_account_capability(account: DriveAccount) -> dict[str, object]
             "credential_mode": "token",
             "supports_302": True,
             "supports_cas": True,
-            "supports_cas_source": True,
+            "supports_cas_source": not is_cas_backup_only,
             "supports_cas_target": True,
             "unsupported_reason": None,
         }
@@ -1342,7 +1379,7 @@ def inspect_dl302_account_capability(account: DriveAccount) -> dict[str, object]
         "credential_mode": "cookie",
         "supports_302": supported,
         "supports_cas": supported,
-        "supports_cas_source": supported,
+        "supports_cas_source": bool(supported and not is_cas_backup_only),
         "supports_cas_target": bool(supported and drive_type in _CAS_RAPID_TARGET_DRIVES),
         "unsupported_reason": None if supported else "unsupported_drive",
     }
@@ -1403,6 +1440,7 @@ def list_supported_dl302_drivers(db: Session) -> list[dict[str, object]]:
                 "drive_name": str(profile.get("drive_name") or AdapterRegistry.get_drive_type_meta(drive_type).get("drive_name") or drive_type),
                 "enabled": bool(account_data.get("enabled")),
                 "is_default": bool(account_data.get("is_default")),
+                "account_role": str(account_data.get("account_role") or "standalone"),
                 "dl2_weight": dl2_weight,
                 "runtime_status": account_data.get("runtime_status"),
                 "nickname": str(profile.get("nickname") or "").strip() or None,

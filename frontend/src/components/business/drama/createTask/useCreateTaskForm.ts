@@ -32,6 +32,7 @@ import {
 import {
   computeEffectiveDriveOrderPills,
   extractRunweekFromTmdbDetail,
+  extractShareUrlFromPastedText,
   getTmdbPoster,
   getTmdbTitle,
   getTmdbYear,
@@ -74,9 +75,11 @@ export function useCreateTaskForm(props: CreateTaskSheetProps, emit: CreateTaskS
   )
 
   const activeAccounts = computed(() =>
-    (accountsData.value || []).filter(
-      (a) => a.enabled && a.runtime_status === 'active' && String(a.account_role || 'standalone') !== 'sub_player',
-    ),
+    (accountsData.value || []).filter((a) => {
+      if (!a.enabled || a.runtime_status !== 'active') return false
+      const r = String(a.account_role || 'standalone').trim().toLowerCase()
+      return r !== 'sub_player' && r !== 'cas_backup'
+    }),
   )
   const syncTasksLoaded = computed(() => syncTasksData.value !== undefined)
   const syncTasks = computed(() => syncTasksData.value || [])
@@ -182,13 +185,16 @@ export function useCreateTaskForm(props: CreateTaskSheetProps, emit: CreateTaskS
   const advancedOpen = ref(false)
   const qualityPolicyOpen = ref(false)
   const fixedShareLinkOpen = ref(false)
+  const sourceMode = ref<'auto' | 'manual'>('auto')
   const submitting = ref(false)
   const globalQualityPolicy = ref<Record<string, any> | null>(null)
 
   const hasEnabled115Account = computed(() =>
-    (accountsData.value || []).some(
-      (a) => a.enabled && String(a.drive_type || '').toLowerCase() === '115' && String(a.account_role || 'standalone') !== 'sub_player',
-    ),
+    (accountsData.value || []).some((a) => {
+      if (!a.enabled || String(a.drive_type || '').toLowerCase() !== '115') return false
+      const r = String(a.account_role || 'standalone').trim().toLowerCase()
+      return r !== 'sub_player' && r !== 'cas_backup'
+    }),
   )
 
   const effectiveDriveOrderPills = computed(() =>
@@ -230,11 +236,35 @@ export function useCreateTaskForm(props: CreateTaskSheetProps, emit: CreateTaskS
     qualityPolicyOpen.value = true
   }
 
+  function switchSourceMode(mode: 'auto' | 'manual') {
+    if (sourceMode.value === mode) return
+    sourceMode.value = mode
+    if (mode === 'manual') {
+      state.dynamic_search_each_run = false
+      if (state.auto_search_trigger !== 'on_missing') {
+        state.auto_search_trigger = 'on_missing'
+      }
+    } else {
+      state.dynamic_search_each_run = true
+      state.auto_search_enabled = true
+      if (state.auto_search_trigger === 'on_missing') {
+        state.auto_search_trigger = 'when_outdated'
+      }
+    }
+  }
+
+  function normalizeMainShareurlInput() {
+    const cleaned = extractShareUrlFromPastedText(state.shareurl)
+    if (cleaned !== state.shareurl) {
+      state.shareurl = cleaned
+    }
+  }
+
   function clearLegacyShareLinks() {
     state.shareurl = ''
     backupLinks.value = []
     backupOpen.value = false
-    toast.info('已清空旧链接，保存后将完全按动态搜源追更')
+    toast.info('已清空旧链接，保存后将完全按全自动托管搜源追更')
   }
 
   watch(
@@ -760,7 +790,9 @@ export function useCreateTaskForm(props: CreateTaskSheetProps, emit: CreateTaskS
         // 编辑存量老任务默认 false，严禁擅自篡改存量语义
         state.dynamic_search_each_run = Boolean((task.extra as any)?.dynamic_search_each_run)
         state.magnet_fallback_enabled = Boolean((task.extra as any)?.magnet_fallback_enabled)
-        fixedShareLinkOpen.value = Boolean(String(task.shareurl || '').trim() || (task.shareurls && task.shareurls.length > 0))
+        const hasExistingLinks = Boolean(String(task.shareurl || '').trim() || (task.shareurls && task.shareurls.length > 0))
+        fixedShareLinkOpen.value = hasExistingLinks
+        sourceMode.value = state.dynamic_search_each_run ? 'auto' : (hasExistingLinks ? 'manual' : 'auto')
         state.dedup_library_episodes = (task.extra as any)?.dedup_library_episodes !== false
         state.variety_episode_mode = (String((task.extra as any)?.variety_episode_mode || '') as any) || ''
         state.variety_extra_policy = (String((task.extra as any)?.variety_extra_policy || '') as any) || ''
@@ -845,7 +877,12 @@ export function useCreateTaskForm(props: CreateTaskSheetProps, emit: CreateTaskS
         resetForm()
         if (preset) {
           state.taskname = preset.taskname || ''
-          if (preset.shareurl) state.shareurl = String(preset.shareurl).trim()
+          if (preset.shareurl) {
+            state.shareurl = extractShareUrlFromPastedText(String(preset.shareurl))
+            sourceMode.value = 'manual'
+            state.dynamic_search_each_run = false
+            state.auto_search_trigger = 'on_missing'
+          }
           state.tmdb_id = preset.tmdb_id || null
           state.tmdb_media_type = preset.tmdb_media_type || 'tv'
           // 有TMDB关联时默认使用自动更新日模式
@@ -914,6 +951,7 @@ export function useCreateTaskForm(props: CreateTaskSheetProps, emit: CreateTaskS
     state.dynamic_search_each_run = true
     state.magnet_fallback_enabled = true
     fixedShareLinkOpen.value = false
+    sourceMode.value = 'auto'
     state.dedup_library_episodes = true
     state.variety_episode_mode = ''
     state.variety_extra_policy = ''
@@ -1089,14 +1127,14 @@ export function useCreateTaskForm(props: CreateTaskSheetProps, emit: CreateTaskS
   function onBackupUrlEdited(index: number, previous: string) {
     const row = backupLinks.value[index]
     if (!row) return
-    const url = String(row.url || '').trim()
+    const url = extractShareUrlFromPastedText(row.url)
     row.url = url
     if (!url) {
       row.url = previous
       return
     }
     if (url === previous) return
-    const duplicated = [String(state.shareurl || '').trim(), ...backupLinks.value.filter((_x, i) => i !== index).map((x) => x.url)]
+    const duplicated = [extractShareUrlFromPastedText(state.shareurl), ...backupLinks.value.filter((_x, i) => i !== index).map((x) => x.url)]
       .filter(Boolean)
       .includes(url)
     if (duplicated) {
@@ -1115,7 +1153,7 @@ export function useCreateTaskForm(props: CreateTaskSheetProps, emit: CreateTaskS
   }
 
   function addBackupFromInput() {
-    const url = backupInput.value.trim()
+    const url = extractShareUrlFromPastedText(backupInput.value)
     if (!url) return
     if (!state.shareurl.trim()) {
       state.shareurl = url
@@ -1910,7 +1948,7 @@ export function useCreateTaskForm(props: CreateTaskSheetProps, emit: CreateTaskS
   // ===== Build Payload =====
   function buildPayload() {
     const accountName = state.account_choice !== '__AUTO__' ? state.account_choice : null
-    const shareurlTrim = state.shareurl.trim()
+    const shareurlTrim = extractShareUrlFromPastedText(state.shareurl)
     const effectiveAutoSearch = Boolean(state.auto_search_enabled) || Boolean(state.dynamic_search_each_run) || !shareurlTrim
     // 强制红线：编辑保存 extra 时完整保留后端存量 quality_state / manual_full_upgrade / ended / auto_search 运行态等未触碰键
     const preservedExtra: Record<string, any> =
@@ -2053,7 +2091,7 @@ export function useCreateTaskForm(props: CreateTaskSheetProps, emit: CreateTaskS
       task_type: 'drama',
       taskname: state.taskname.trim() || '未命名任务',
       shareurl: shareurlTrim,
-      shareurls: [shareurlTrim, ...backupLinks.value.map((x) => x.url)].filter(Boolean),
+      shareurls: [shareurlTrim, ...backupLinks.value.map((x) => extractShareUrlFromPastedText(x.url))].filter(Boolean),
       savepath: state.savepath.trim(),
       sync_task_uids: syncTasksLoaded.value
         ? state.sync_task_uids.filter((uid) => validSyncTaskUidSet.value.has(uid))
@@ -2083,7 +2121,12 @@ export function useCreateTaskForm(props: CreateTaskSheetProps, emit: CreateTaskS
 
   // ===== Submit =====
   async function handleSubmit() {
+    normalizeMainShareurlInput()
     const hasUrl = Boolean(state.shareurl.trim())
+    if (sourceMode.value === 'manual' && !hasUrl) {
+      toast.error('自定义链接模式下请至少填写 1 条分享链接，或切回「全自动托管」')
+      return
+    }
     if (!hasUrl && !state.taskname.trim() && !state.tmdb_id) {
       toast.error('未填写分享链接时，请至少填写任务名称或关联 TMDB')
       return
@@ -2342,14 +2385,16 @@ export function useCreateTaskForm(props: CreateTaskSheetProps, emit: CreateTaskS
   }
 
   function onResourceSelected(item: TaskSuggestionItem) {
-    state.shareurl = item.shareurl // 填充分享链接，会触发自动定位
+    state.shareurl = extractShareUrlFromPastedText(item.shareurl) // 填充分享链接，会触发自动定位
+    switchSourceMode('manual')
     if (!state.taskname?.trim() && item.taskname) state.taskname = item.taskname
   }
 
   /** 多选搜索动作：替换主链接 / 追加备用 / 替换指定备用链接 */
   function onResourceAction(key: string, items: TaskSuggestionItem[]) {
-    const urls = items.map((x) => String(x.shareurl || '').trim()).filter(Boolean)
+    const urls = items.map((x) => extractShareUrlFromPastedText(String(x.shareurl || ''))).filter(Boolean)
     if (!urls.length) return
+    switchSourceMode('manual')
     if (key === 'replace_main') {
       const first = items[0]
       const url = urls[0]
@@ -2451,6 +2496,9 @@ export function useCreateTaskForm(props: CreateTaskSheetProps, emit: CreateTaskS
     advancedOpen,
     qualityPolicyOpen,
     fixedShareLinkOpen,
+    sourceMode,
+    switchSourceMode,
+    normalizeMainShareurlInput,
     hasEnabled115Account,
     effectiveDriveOrderPills,
     qualitySummaryPillText,

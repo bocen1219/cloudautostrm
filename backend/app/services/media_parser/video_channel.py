@@ -6,6 +6,11 @@ from dataclasses import dataclass
 import os
 import re
 
+from app.services.media_parser._dirty_dict import (
+    DIRTY_CJK_NOISE_TOKENS,
+    has_substantive_outside_title,
+    is_dirty_bracket_group,
+)
 from app.services.media_parser._edition_and_disc import (
     extract_explicit_edition,
     extract_trailing_edition,
@@ -64,9 +69,9 @@ _RE_SPECIAL_TAG_NUM = re.compile(
     r"(番外篇?|总集篇|特别篇|特典)(?:[\s._\-]*(\d{1,3})(?![A-Za-z0-9]))?)",
     re.I,
 )
-_RE_POSITIVE_SE = re.compile(r"(?<![A-Za-z0-9])[Ss](?:0?[1-9]|[1-9]\d)[\s._\-]*[Ee]\d{1,4}(?![\d])")
+_RE_POSITIVE_SE = re.compile(r"(?<![A-Za-z0-9])[Ss](?:0?[1-9]|[1-9]\d)[\s._\-]*[Ee][Pp]?\d{1,4}(?![\d])")
 _RE_EXTRA_CN = re.compile(
-    r"(?:^|[\s._\-\[\(（【/])(?:预告片?|花絮|制作特辑|特辑|彩蛋|访谈|发布会|幕后|片花|宣传片)"
+    r"(?:^|[\s._\-\[\(（【/])(?:预告片?|未播花絮|后台reaction|花絮|制作特辑|特辑|彩蛋|访谈|发布会|幕后|片花|宣传片)"
     r"(?=$|[\s._\-\]\)）】/]|[-_第0-9])",
     re.I,
 )
@@ -84,7 +89,11 @@ _RE_EXTRA_EN_TRAILING_SOFT = re.compile(
     re.I,
 )
 _RE_LEADING_BRACKET_YEAR = re.compile(r"^\s*[\[【(（]\s*((?:19|20)\d{2})\s*[\]】)）][\s._\-]+")
-_RE_TITLE_EDITION_DECIMAL = re.compile(r"(?<!\d)\d\.\d{2}(?=\s*[\(（\[【]?(?:19|20)\d{2}[\)）\]】]?)")
+_RE_TITLE_EDITION_DECIMAL = re.compile(r"(?<!\d)\d\.\d{2}(?=$|[\s._\-\(\[（【])")
+_RE_TOKEN_SPLIT_KEEP_HYPHEN = re.compile(
+    r"[\s._]+|(?<![A-Za-z])-|-(?!(?:Man|Men|Woman|Verse|Fi|Ray|DL|HD)(?=$|[\s._\-\[\]()（）【】]))",
+    re.I,
+)
 # 中文单字分段位置守卫：绝不误伤《上海滩》《中国好声音》《天下第一》
 _RE_PART_TAG = re.compile(
     r"[（(\[【]\s*(上|中|下)[集期]?\s*[）)\]】]"
@@ -102,6 +111,9 @@ _RE_RELEASE_GROUP_SUFFIX = re.compile(
     r"truehd|flac|dd[p+]?\d(?:\.\d)?)-[A-Za-z0-9@._]+(?=$|[\s._])",
     re.I,
 )
+_RE_CHANNEL_AT_TAIL = re.compile(r"[\s._\-]*@(?:115|quark|夸克|ali|阿里|123pan|tg|telegram|\w*share\w*)(?=$|[\s._])", re.I)
+_RE_S_SPACE_DASH_EP = re.compile(r"(?<![A-Za-z0-9])([Ss]\d{1,2})\s+-\s+(\d{1,4})(?!\d)")
+_RE_KANA_VIDEO = re.compile(r"[\u3040-\u30ff]")
 _RE_YEAR_4 = re.compile(r"(?<!\d)((?:19|20)\d{2})(?!\d)")
 _RE_MOVIE_QUALITY_HINT = re.compile(
     r"(?<![A-Za-z0-9])(?:bluray|blu-?ray|bdrip|brrip|remux|web-?dl|webrip|hdtv|dvdrip|hdrip|uhd|imax|"
@@ -133,13 +145,16 @@ _TECH_TOKEN_RE = re.compile(
     r"^(?:\d{3,4}[pi]|\d{1,2}bit|\d{2,3}fps|(?:480|576|720|1080|2160|4320)|dd[p+a]?\d(?:\.\d)?|aac\d(?:\.\d)?|h\.?26[45])$",
     re.I,
 )
-_CJK_NOISE_TOKENS = frozenset(
-    {
-        "中字", "中文字幕", "中英字幕", "简繁", "简繁日", "简繁中", "字幕", "内封", "内嵌", "外挂", "内封字幕",
-        "国语", "粤语", "日语", "英语", "双语", "国粤双语", "完整版", "导演剪辑版", "未删减", "修复版",
-        "高清", "超清", "蓝光", "合集", "全集", "更新", "高清版", "无水印", "官方", "字幕组", "珍藏版",
-        "重制版", "国语配音", "中英双字", "双字", "生肉", "熟肉", "mp4", "mkv", "臻彩", "高码率", "杜比视界",
-    }
+_CJK_NOISE_TOKENS = (
+    frozenset(
+        {
+            "中字", "中文字幕", "中英字幕", "简繁", "简繁日", "简繁中", "字幕", "内封", "内嵌", "外挂", "内封字幕",
+            "国语", "粤语", "日语", "英语", "双语", "国粤双语", "完整版", "导演剪辑版", "未删减", "修复版",
+            "高清", "超清", "蓝光", "合集", "全集", "更新", "高清版", "无水印", "官方", "字幕组", "珍藏版",
+            "重制版", "国语配音", "中英双字", "双字", "生肉", "熟肉", "mp4", "mkv", "臻彩", "高码率", "杜比视界",
+        }
+    )
+    | DIRTY_CJK_NOISE_TOKENS
 )
 _GROUP_KEYWORDS = (
     "字幕", "subs", "sub", "fansub", "汉化", "压制", "译制", "lolihouse", "vcb", "studio",
@@ -180,13 +195,23 @@ def _strip_brackets(text: str) -> str:
             return " "
         if match.start() == 0 and seg[0] in ("[", "【"):
             after = src[match.end() :].strip()
-            if after and len(inner) <= 28 and not re.fullmatch(r"(?:19|20)\d{2}", inner):
+            if (
+                after
+                and len(inner) <= 28
+                and not re.fullmatch(r"(?:19|20)\d{2}", inner)
+                and has_substantive_outside_title(src, match.start(), match.end())
+            ):
                 return " "
-        if any(kw in low for kw in _GROUP_KEYWORDS):
+        if any(kw in low for kw in _GROUP_KEYWORDS) and has_substantive_outside_title(src, match.start(), match.end()):
+            return " "
+        if is_dirty_bracket_group(inner, src=src, span_start=match.start(), span_end=match.end()):
             return " "
         toks = [t for t in re.split(r"[\s._\-+]+", low) if t]
         if toks and all(
-            t in _STRONG_STOP_TECH_TOKENS or t in _AMBIGUOUS_SHORT_TECH_TOKENS or _TECH_TOKEN_RE.match(t)
+            t in _STRONG_STOP_TECH_TOKENS
+            or t in _AMBIGUOUS_SHORT_TECH_TOKENS
+            or t in DIRTY_CJK_NOISE_TOKENS
+            or _TECH_TOKEN_RE.match(t)
             for t in toks
         ):
             return " "
@@ -221,14 +246,14 @@ def _extract_title_single_pass(
         if m.start() < idx:
             continue
         if m.start() > idx:
-            protected_tokens.extend(t for t in re.split(r"[\s._\-]+", head[idx : m.start()]) if t)
+            protected_tokens.extend(t for t in _RE_TOKEN_SPLIT_KEEP_HYPHEN.split(head[idx : m.start()]) if t)
         if protected_tokens and m.start() > 0 and head[m.start() - 1] not in " ._-\t":
             protected_tokens[-1] = protected_tokens[-1] + m.group(0)
         else:
             protected_tokens.append(m.group(0))
         idx = m.end()
     if idx < len(head):
-        protected_tokens.extend(t for t in re.split(r"[\s._\-]+", head[idx:]) if t)
+        protected_tokens.extend(t for t in _RE_TOKEN_SPLIT_KEEP_HYPHEN.split(head[idx:]) if t)
 
     year_positions = [
         i for i, tok in enumerate(protected_tokens)
@@ -250,12 +275,17 @@ def _extract_title_single_pass(
                 detected_year = int(piece)
             continue
 
-        # 守卫 1：多年代片名（Blade Runner 2049 2017 / Wonder Woman 1984 2020）保留前置年代，
-        # 尚未消费有效标题词前严禁因年份停机（保护 1923/1899/1917/2046）
+        # 守卫 1：多年代片名（Blade Runner 2049 2017 / Wonder Woman 1984 2020 / 1917 2019 / 2001 A Space Odyssey 1968）
+        # 保留前置年代；多合法四位年份时最后一个始终作为发行年，尚未消费有效标题词前严禁因年份停机
         if re.fullmatch(r"(?:19|20)\d{2}", piece):
             yr_val = int(piece)
             has_later_year = any(pos > i for pos in year_positions)
-            differs_from_parent = has_parent_year is not None and has_parent_year != yr_val
+            is_last_of_multi_years = len(year_positions) >= 2 and i == year_positions[-1]
+            differs_from_parent = (
+                has_parent_year is not None
+                and has_parent_year != yr_val
+                and not is_last_of_multi_years
+            )
             if has_later_year or differs_from_parent:
                 title_tokens.append(piece)
                 seen_title_token = True
@@ -269,6 +299,25 @@ def _extract_title_single_pass(
             stop_name_flag = True
             continue
 
+        if (
+            not seen_title_token
+            and i == 0
+            and (low in _STRONG_STOP_TECH_TOKENS or _TECH_TOKEN_RE.match(low))
+            and i + 1 < len(protected_tokens)
+            and re.fullmatch(r"(?:19|20)\d{2}", protected_tokens[i + 1].strip(" -_.[]()"))
+            and not any(
+                (p := t.strip(" -_·．,，、[]【】()（）!！?？'\""))
+                and not re.fullmatch(r"(?:19|20)\d{2}", p)
+                and p.lower() not in _STRONG_STOP_TECH_TOKENS
+                and p.lower() not in _AMBIGUOUS_SHORT_TECH_TOKENS
+                and not _TECH_TOKEN_RE.match(p.lower())
+                and p.lower() not in _CJK_NOISE_TOKENS
+                for t in protected_tokens[i + 2 :]
+            )
+        ):
+            title_tokens.append(piece)  # `HDR.2022.S01E01` / `4K.2023.1080p` 首词即片名，不退化为年份
+            seen_title_token = True
+            continue
         if low in _STRONG_STOP_TECH_TOKENS or _TECH_TOKEN_RE.match(low) or low in _CJK_NOISE_TOKENS:
             if seen_title_token:
                 stop_name_flag = True
@@ -310,6 +359,15 @@ def _extract_title_single_pass(
         seen_title_token = True
 
     final_year = detected_year if detected_year is not None else leading_bracket_year
+    # 双语 `/` 分隔且一侧含日文假名、一侧纯汉字（如 `章鱼噼的原罪 / タコピーの原罪`）时优先保留无假名中文
+    if "/" in title_tokens or "／" in title_tokens:
+        raw_joined = " ".join(title_tokens)
+        slash_parts = [p.strip() for p in re.split(r"\s*[/／]\s*", raw_joined) if p.strip()]
+        if len(slash_parts) >= 2:
+            cn_only = [p for p in slash_parts if _CJK_RE.search(p) and not _RE_KANA_VIDEO.search(p)]
+            kana_parts = [p for p in slash_parts if _RE_KANA_VIDEO.search(p)]
+            if cn_only and kana_parts:
+                return cn_only[0], kana_parts[0], final_year
     cjk_toks = [t for t in title_tokens if _CJK_RE.search(t) or RE_VERSION_DECIMAL.fullmatch(t)]
     latin_toks = [t for t in title_tokens if not _CJK_RE.search(t) and not RE_VERSION_DECIMAL.fullmatch(t)]
     if any(_CJK_RE.search(t) for t in title_tokens):
@@ -324,6 +382,7 @@ def _prescan_variants_and_specials(base_clean: str, *, parent_dir: str) -> _PreS
     work, explicit_edition = extract_explicit_edition(work)
     work = rescue_obfuscated_bracket_title(work)
     work, _ = clean_anti_censorship_text(work)
+    work = _RE_S_SPACE_DASH_EP.sub(r"\1E\2", _RE_CHANNEL_AT_TAIL.sub(" ", work))
 
     has_positive_se = bool(_RE_POSITIVE_SE.search(base_clean))
     has_special_kw = bool(not has_positive_se and _RE_SPECIAL_TAG_NUM.search(work))
@@ -515,7 +574,11 @@ def parse_video_name(
             yv = int(cand.group(1))
             if cand.start() > 0 and _CJK_RE.match(year_src[cand.start() - 1]):
                 continue
-            if cand.group(1) in clean_title and (has_ep_marker or (parent_year_hint is not None and parent_year_hint != yv)):
+            if cand.group(1) in clean_title and (
+                has_ep_marker
+                or (parent_year_hint is not None and parent_year_hint != yv)
+                or year_src.count(cand.group(1)) == 1
+            ):
                 continue
             year = yv
 
@@ -568,7 +631,7 @@ def parse_video_name(
         ep_start=st.ep_start,
         ep_end=ep_end,
         abs_ep=st.ep_start if (st.ep_start is not None and not st.has_explicit_season and not st.is_special and not is_variety and not st.is_extra) else None,
-        is_special=st.is_special,
+        is_special=st.is_special or st.variety_tag == "先导片",
         content_variant=content_variant,
         variety_date=date_period if (is_variety or is_date_var) else None,
         variety_tag=st.variety_tag,

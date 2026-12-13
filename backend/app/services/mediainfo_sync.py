@@ -30,6 +30,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.net_safety import is_path_within, mask_secrets, validate_outbound_url
+from app.core.path_utils import ensure_world_readable_dir, ensure_world_readable_file
 from app.core.playback_contract import (
     DEFAULT_PLAYBACK_FIRST_PLAY_CONFIG,
     normalize_playback_first_play_config,
@@ -120,14 +121,13 @@ def _save_fail_backoff_map(data: dict[str, dict[str, Any]]) -> None:
             )
             for k in ordered_keys[: len(trimmed) - _FAIL_BACKOFF_MAX_ENTRIES]:
                 trimmed.pop(k, None)
-        path.parent.mkdir(parents=True, exist_ok=True)
+        ensure_world_readable_dir(path.parent)
         tmp_path = path.with_name(f".strmtmp.{secrets.token_hex(6)}")
         payload = json.dumps(trimmed, ensure_ascii=False, separators=(",", ":"))
-        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
-        if hasattr(os, "O_NOFOLLOW"):
-            flags |= os.O_NOFOLLOW
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
         fd = os.open(str(tmp_path), flags, 0o644)
         try:
+            ensure_world_readable_file(fd)
             fp = os.fdopen(fd, "w", encoding="utf-8")
             fd = -1
             with fp as fh:
@@ -704,13 +704,13 @@ def _atomic_write_json(target_path: Path, payload: dict[str, Any], *, strm_root_
     resolved_target = target_path.resolve()
     if not resolved_target.is_relative_to(strm_root_resolved):
         raise ValueError(f"目标路径越界：{target_path}")
+    ensure_world_readable_dir(target_path.parent, stop_at=strm_root_resolved)
     tmp_path = target_path.with_name(f".strmtmp.{secrets.token_hex(6)}")
     data = json.dumps(payload, ensure_ascii=False, indent=2)
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
-    if hasattr(os, "O_NOFOLLOW"):
-        flags |= os.O_NOFOLLOW
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
     fd = os.open(str(tmp_path), flags, 0o644)
     try:
+        ensure_world_readable_file(fd)
         fp = os.fdopen(fd, "w", encoding="utf-8")
         fd = -1
         with fp as fh:

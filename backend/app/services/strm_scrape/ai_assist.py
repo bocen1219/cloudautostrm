@@ -540,6 +540,18 @@ def apply_ai_fallback_approvals(
         if not rows:
             continue
         applied_works += 1
+        if eff_source == "ai_hit":
+            from app.services.monitor_organize.learned_aliases import learn_alias_from_user_approval
+
+            learn_alias_from_user_approval(
+                db,
+                file_name=str(rows[0].file_name or ""),
+                parent_dir=str(rows[0].dir_rel or ""),
+                media_type=mt,
+                tmdb_id=tid,
+                title=str(title or ""),
+                year=year,
+            )
         for row in rows:
             rid = int(row.id)
             row.media_type = mt

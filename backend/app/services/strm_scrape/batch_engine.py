@@ -27,6 +27,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.models.tmdb_media_cache import TMDBMediaCache
+from app.core.path_utils import write_world_readable_bytes
 from app.services.media_post import nfo as nfo_service
 from app.services.monitor_organize import identify
 from app.services.outbound_probe_coordinator import CircuitOpenError
@@ -861,8 +862,7 @@ def process_work_group(
                 is_flat_multi = group.key.startswith("movie_file:") or _dir_has_multiple_strms(parent_dir)
                 nfo_path = (parent_dir / f"{stem}.nfo") if is_flat_multi else (parent_dir / "movie.nfo")
                 if eff_overwrite or not nfo_path.exists():
-                    nfo_path.parent.mkdir(parents=True, exist_ok=True)
-                    nfo_path.write_bytes(nfo_service.render_movie_nfo(proxy_item, details))
+                    write_world_readable_bytes(nfo_path, nfo_service.render_movie_nfo(proxy_item, details), stop_at=root_resolved)
                 if download_images:
                     art_key = f"movie_file:{parent_dir}/{stem}" if is_flat_multi else f"movie:{parent_dir}"
                     need_art = False
@@ -892,12 +892,10 @@ def process_work_group(
                 if need_tvshow:
                     tvshow_nfo = show_dir / "tvshow.nfo"
                     if eff_overwrite or not tvshow_nfo.exists():
-                        tvshow_nfo.parent.mkdir(parents=True, exist_ok=True)
-                        tvshow_nfo.write_bytes(nfo_service.render_tvshow_nfo(proxy_item, details))
+                        write_world_readable_bytes(tvshow_nfo, nfo_service.render_tvshow_nfo(proxy_item, details), stop_at=root_resolved)
                 ep_nfo = parent_dir / f"{stem}.nfo"
                 if eff_overwrite or not ep_nfo.exists():
-                    ep_nfo.parent.mkdir(parents=True, exist_ok=True)
-                    ep_nfo.write_bytes(nfo_service.render_episode_nfo(proxy_item, details))
+                    write_world_readable_bytes(ep_nfo, nfo_service.render_episode_nfo(proxy_item, details), stop_at=root_resolved)
                 if download_images:
                     art_key = f"tv:{show_key}"
                     need_art = False

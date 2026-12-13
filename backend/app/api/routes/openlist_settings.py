@@ -6,21 +6,31 @@ import posixpath
 from fastapi import APIRouter, Depends, Request
 from sqlalchemy.orm import Session
 
-from app.core.deps import CurrentUser, get_current_user, require_permissions, require_permissions_scoped
+from app.core.deps import (
+    CurrentUser,
+    get_current_user,
+    require_any_permission,
+    require_permissions_scoped,
+)
 from app.core.net_safety import get_client_ip
-from app.core.permissions import SYNC_READ, TASK_READ, TASK_WRITE
+from app.core.permissions import SYNC_READ, SYNC_WRITE, TASK_READ, TASK_WRITE
 from app.db.session import get_db, session_scope
 from app.schemas.path_browse import PathBrowseIn, PathBrowseItemOut, PathBrowseOut, PathBrowsePathOut
 from app.schemas.openlist_settings import (
     OpenListConfigOut,
     OpenListConfigUpdateIn,
+    OpenListDrivePluginStatusOut,
     OpenListEscapeHatchTestIn,
     OpenListEscapeHatchTestOut,
+    OpenListMountListIn,
+    OpenListMountListOut,
 )
 from app.services import audit
+from app.services.openlist_drive_plugin import get_openlist_drive_plugin_status, list_openlist_mounts
 from app.services.openlist_client_factory import get_openlist_client
 from app.services.openlist_settings import (
-    get_or_create_openlist_setting,
+    get_openlist_fallback_mappings,
+    get_openlist_setting_readonly,
     load_openlist_config,
     test_openlist_escape_hatch_scoped,
     update_openlist_setting,
@@ -32,14 +42,21 @@ logger = logging.getLogger(__name__)
 router = APIRouter()
 
 
-@router.get("/config", response_model=OpenListConfigOut, dependencies=[Depends(require_permissions(TASK_READ))])
+@router.get("/config", response_model=OpenListConfigOut, dependencies=[Depends(require_any_permission(TASK_READ, SYNC_READ))])
 def get_openlist_config(db: Session = Depends(get_db)) -> OpenListConfigOut:
-    item = get_or_create_openlist_setting(db)
+    """纯只读查询 OpenList 配置（零隐式 INSERT/flush，支持 TASK_READ 或 SYNC_READ）。"""
+    item = get_openlist_setting_readonly(db)
+    if item is None:
+        return OpenListConfigOut(
+            url=None,
+            has_token=False,
+            fallback_mappings=get_openlist_fallback_mappings(db),
+        )
     data = load_openlist_config(item, db=db)
     return OpenListConfigOut(**data)
 
 
-@router.patch("/config", response_model=OpenListConfigOut, dependencies=[Depends(require_permissions(TASK_WRITE))])
+@router.patch("/config", response_model=OpenListConfigOut, dependencies=[Depends(require_any_permission(TASK_WRITE, SYNC_WRITE))])
 def patch_openlist_config(
     request: Request,
     payload: OpenListConfigUpdateIn,
@@ -172,3 +189,23 @@ async def post_openlist_test_escape_hatch(payload: OpenListEscapeHatchTestIn) ->
         fallback_mappings=payload.fallback_mappings,
     )
     return OpenListEscapeHatchTestOut(**result)
+
+
+@router.get("/drive-plugin", response_model=OpenListDrivePluginStatusOut, dependencies=[Depends(require_any_permission(TASK_READ, SYNC_READ))])
+def get_openlist_drive_plugin(db: Session = Depends(get_db)) -> OpenListDrivePluginStatusOut:
+    """v3.2.0：OpenList 边缘网盘驱动双轨状态（恒返 200；ENABLE_OPENLIST_DRIVE_PLUGIN=0 时零读库双 False）。"""
+    return OpenListDrivePluginStatusOut(**get_openlist_drive_plugin_status(db=db))
+
+
+@router.post("/drive-plugin/list-mounts", response_model=OpenListMountListOut, dependencies=[Depends(require_permissions_scoped(TASK_WRITE))])
+async def post_openlist_drive_plugin_list_mounts(payload: OpenListMountListIn) -> OpenListMountListOut:
+    """零长 DB 会话探测 OpenList 顶层挂载目录并执行 /dav/ 自挂载回环探针（插件未启用时返 404）。"""
+    result = await asyncio.to_thread(
+        list_openlist_mounts,
+        base_url=payload.base_url,
+        token=payload.token,
+        username=payload.username,
+        password=payload.password,
+        account_id=payload.account_id,
+    )
+    return OpenListMountListOut(**result)

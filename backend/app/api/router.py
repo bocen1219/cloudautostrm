@@ -15,9 +15,11 @@ from app.api.routes import (
     errors_catalog,
     execution_logs_v2,
     extended_subscriptions,
+    extensions_builtin,
     hdhive,
     health,
     inbound,
+    learned_aliases,
     library_admin,
     library_governance,
     library_health,
@@ -73,6 +75,7 @@ api_router.include_router(audit_logs.router, prefix="/audit-logs", tags=["audit-
 api_router.include_router(drive_accounts.router, prefix="/drive-accounts", tags=["drive-accounts"])
 api_router.include_router(plugins.router, prefix="/plugins", tags=["plugins"])
 api_router.include_router(sync_plugins.router, prefix="/sync-plugins", tags=["sync-plugins"])
+api_router.include_router(extensions_builtin.router, prefix="/extensions", tags=["plugins"])
 api_router.include_router(tasks.router, prefix="/tasks", tags=["tasks"])
 api_router.include_router(offline_tasks.router, prefix="/offline-tasks", tags=["offline-tasks"])
 api_router.include_router(sync_tasks.router, prefix="/sync-tasks", tags=["sync-tasks"])
@@ -102,6 +105,7 @@ api_router.include_router(hdhive.router, prefix="/hdhive", tags=["hdhive"])
 api_router.include_router(subreq.router, prefix="/subreq", tags=["subreq"])
 api_router.include_router(execution_logs_v2.router, prefix="/infra", tags=["infra"])
 api_router.include_router(monitor_organize.router, prefix="/monitor-organize", tags=["monitor-organize"])
+api_router.include_router(learned_aliases.router, prefix="/monitor-organize", tags=["monitor-organize"])
 api_router.include_router(tmdb_episode_groups.router, prefix="/media-organize", tags=["monitor-organize"])
 api_router.include_router(organize_hub.router, prefix="/organize-hub", tags=["organize-hub"])
 api_router.include_router(operation_logs.router, prefix="/operation-logs", tags=["operation-logs"])

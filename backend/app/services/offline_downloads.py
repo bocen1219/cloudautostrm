@@ -101,10 +101,12 @@ def _adapter_cls(drive_type: str | None):
 
 
 def list_offline_capable_accounts(db: Session) -> list[dict[str, Any]]:
-    """返回所有已启用且适配器声明 supports_offline=True 的网盘账号（按优先级排序）。"""
+    """返回所有已启用、非灾备/只读子号且适配器声明 supports_offline=True 的网盘账号（按优先级排序）。"""
+    from app.services.drive_account_roles import get_account_role, is_non_ingest_role
+
     out: list[dict[str, Any]] = []
     for acc in list_drive_accounts(db):
-        if not acc.enabled:
+        if not acc.enabled or is_non_ingest_role(get_account_role(acc)):
             continue
         cls = _adapter_cls(acc.drive_type)
         if cls is not None and bool(getattr(cls, "supports_offline", False)):
@@ -124,11 +126,14 @@ def list_offline_capable_accounts(db: Session) -> list[dict[str, Any]]:
 
 def get_offline_supported_schemes(db: Session, account_name: str | None = None) -> tuple[str, ...]:
     """根据目标离线网盘类型返回允许的离线链接协议集合（如 115 支持 magnet/http/https/ed2k/ftp，其他盘默认仅 magnet）。"""
+    from app.services.drive_account_roles import ensure_account_allows_ingest, get_account_role, is_non_ingest_role
+
     clean_name = str(account_name or "").strip()
     accounts = list_drive_accounts(db)
     if clean_name:
         acc = next((a for a in accounts if a.name == clean_name), None)
         if acc is not None:
+            ensure_account_allows_ingest(db, account=acc, scene="离线下载")
             cls = _adapter_cls(acc.drive_type)
             if cls is None or not bool(getattr(cls, "supports_offline", False)):
                 raise bad_request("OFFLINE_UNSUPPORTED", f"网盘类型「{acc.drive_type}」暂不支持离线下载")
@@ -136,7 +141,7 @@ def get_offline_supported_schemes(db: Session, account_name: str | None = None) 
         return ("magnet",)
 
     for acc in accounts:
-        if not acc.enabled:
+        if not acc.enabled or is_non_ingest_role(get_account_role(acc)):
             continue
         cls = _adapter_cls(acc.drive_type)
         if cls is not None and bool(getattr(cls, "supports_offline", False)):

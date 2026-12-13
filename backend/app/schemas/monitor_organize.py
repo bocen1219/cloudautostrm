@@ -528,6 +528,7 @@ class IdentifyTestOut(BaseModel):
     folder_name: str = ""
     file_name: str = ""
     candidates: list[dict[str, Any]] = Field(default_factory=list)
+    learned_alias_hit: bool = False
     cache: IdentifyCacheMetaOut = Field(default_factory=lambda: IdentifyCacheMetaOut())
 
 

@@ -7,11 +7,12 @@ import posixpath
 from typing import Any
 
 from app.extensions.runtime.drama_orchestrator.common import _get_fid, _get_name, _is_dir, _is_video_name, _normalize_name
+from app.extensions.runtime.drama_orchestrator.post_hooks_upgrade import DramaPostHooksUpgradeMixin
 
 logger = logging.getLogger(__name__)
 
 
-class DramaPostHooksMixin:
+class DramaPostHooksMixin(DramaPostHooksUpgradeMixin):
     @staticmethod
     def _coerce_quality_file_size(file_size: Any) -> int | None:
         if file_size is None or isinstance(file_size, bool):
@@ -29,22 +30,83 @@ class DramaPostHooksMixin:
             and self.quality_policy.mode in ("upgrade", "wait_then_upgrade")
         )
 
-    def _lookup_library_existing_metas(self, origin_name: str) -> list[Any]:
-        if not self._is_upgrade_policy_active() or not self.library_existing_episodes_detailed:
+    def _lookup_library_existing_metas(
+        self,
+        origin_name: str,
+        *,
+        target_name: str = "",
+        parent_dir: str = "",
+        full_path: str = "",
+        dest_file_list: list[Any] | None = None,
+    ) -> list[Any]:
+        if not self._is_upgrade_policy_active() or not _is_video_name(origin_name):
             return []
-        if not _is_video_name(origin_name):
-            return []
-        from app.services.drama_quality_policy import derive_episode_key
+        from app.services.drama_episode_slot import find_dest_slot_collision, lookup_existing_metas_unified
 
-        eff_mt = self.task_data.get("tmdb_media_type") or (
-            "movie" if (self.quality_policy and self.quality_policy.profile == "movie") else "tv"
-        )
-        ep_key = derive_episode_key(
-            origin_name,
+        eff_mt = str(
+            self.task_data.get("tmdb_media_type")
+            or ("movie" if (self.quality_policy and self.quality_policy.profile == "movie") else "tv")
+        ).strip().lower()
+        task_title = str(self.task_data.get("tmdb_series_title") or self.task_data.get("taskname") or "")
+        allow_hdr = bool(self.task_data.get("allow_hdr_variants_coexist", False))
+        hits = lookup_existing_metas_unified(
+            self.library_existing_episodes_detailed,
+            origin_name=origin_name,
+            target_name=target_name,
+            parent_dir=parent_dir,
+            full_path=full_path,
+            task_tmdb_title=task_title,
             media_type=eff_mt,
-            taskname=str(self.task_data.get("taskname") or ""),
+            allow_hdr_variants_coexist=allow_hdr,
         )
-        return list(self.library_existing_episodes_detailed.get(ep_key) or [])
+        if hits:
+            return hits
+        if dest_file_list:
+            hit_dest, slot = find_dest_slot_collision(
+                origin_name,
+                target_name or origin_name,
+                dest_file_list=dest_file_list,
+                parent_dir=parent_dir,
+                full_path=full_path,
+                task_tmdb_title=task_title,
+                media_type=eff_mt,
+                allow_hdr_variants_coexist=allow_hdr,
+            )
+            if hit_dest is not None:
+                dname = _get_name(hit_dest)
+                dfid = _get_fid(hit_dest)
+                if dname and dfid:
+                    from app.services.drama_quality_policy import parse_media_quality
+                    from app.services.library_episode_dedup import ExistingEpisodeMeta
+
+                    qp = parse_media_quality(dname, file_size=self._coerce_quality_file_size(hit_dest.get("size")))
+                    _d, old_fp = self._compose_saved_full_path(dest_relative_path="", file_name=dname)
+                    return [
+                        ExistingEpisodeMeta(
+                            ep_key=slot.ep_key or "",
+                            file_name=dname,
+                            size=self._coerce_quality_file_size(hit_dest.get("size")),
+                            resolution_rank=int(qp.resolution_rank),
+                            hdr_tag=str(qp.hdr_tag or ""),
+                            full_path=old_fp,
+                            fid=dfid,
+                            account_id=self.task_data.get("_runtime_account_id") or getattr(self, "account_id", None),
+                            account_name=str(
+                                self.task_data.get("_runtime_account_name")
+                                or getattr(self, "account_name", None)
+                                or self.task_data.get("account_name")
+                                or ""
+                            ),
+                            drive_type=str(
+                                self.task_data.get("_runtime_drive_type")
+                                or getattr(self, "drive_type", None)
+                                or getattr(self.adapter, "DRIVE_TYPE", None)
+                                or ""
+                            ),
+                            quality_label=str(qp.label or "unknown"),
+                        )
+                    ]
+        return []
 
     def _precheck_quality_gate(
         self,
@@ -292,14 +354,21 @@ class DramaPostHooksMixin:
 
     def _cleanup_upgrade_strm_after_rename_failure(self) -> None:
         """延迟碰撞重命名失败时补删旧 .strm，防磁盘残留坏链（护栏 G-2）。"""
-        if not getattr(self, "_last_upgrade_preserved_strm", False):
+        pending = getattr(self, "_pending_upgrade_strm_sync", None)
+        self._pending_upgrade_strm_sync = None
+        if not getattr(self, "_last_upgrade_preserved_strm", False) and not isinstance(pending, dict):
             return
         ctx = getattr(self, "_last_upgrade_strm_fallback_ctx", None)
         self._last_upgrade_preserved_strm = False
         self._last_upgrade_strm_fallback_ctx = None
-        if not isinstance(ctx, tuple) or len(ctx) != 3:
+        if isinstance(ctx, tuple) and len(ctx) == 3:
+            old_fid, old_full_path, acc_id = ctx
+        elif isinstance(pending, dict):
+            old_fid = str(pending.get("old_fid") or "")
+            old_full_path = str(pending.get("old_full_path") or "")
+            acc_id = int(pending.get("acc_id") or 0)
+        else:
             return
-        old_fid, old_full_path, acc_id = ctx
         if not old_full_path or int(acc_id or 0) <= 0:
             return
         try:
@@ -320,6 +389,51 @@ class DramaPostHooksMixin:
         except Exception as exc:
             logger.warning("drama_quality_upgrade fallback strm cleanup failed path=%s err=%s", old_full_path, exc)
 
+    def _finalize_pending_upgrade_strm_sync(
+        self,
+        *,
+        final_fid: str,
+        final_name: str,
+        dest_relative_path: str = "",
+        file_size: int = 0,
+    ) -> None:
+        """[P0-6] 延迟重命名彻底落盘后执行跨格式/异名洗版 `.strm` 与 MediaInfo 精准同步。"""
+        pending = getattr(self, "_pending_upgrade_strm_sync", None)
+        self._pending_upgrade_strm_sync = None
+        if not isinstance(pending, dict):
+            return
+        acc_id = int(pending.get("acc_id") or 0)
+        old_full_path = str(pending.get("old_full_path") or "")
+        old_fid = str(pending.get("old_fid") or "")
+        eff_size = int(file_size or pending.get("new_size") or 0)
+        if acc_id <= 0 or not old_full_path or not final_name:
+            return
+        _d, new_full_path = self._compose_saved_full_path(
+            dest_relative_path=dest_relative_path,
+            file_name=final_name,
+        )
+        try:
+            from app.db import session as _db_session
+            from app.models.drive_account import DriveAccount
+            from app.services.drama_episode_slot import sync_strm_after_cross_format_wash
+
+            with _db_session.SessionLocal() as db:
+                acc_row = db.get(DriveAccount, acc_id)
+                if acc_row is not None:
+                    sync_strm_after_cross_format_wash(
+                        db,
+                        account=acc_row,
+                        old_full_path=old_full_path,
+                        old_fid=old_fid,
+                        new_full_path=new_full_path,
+                        new_fid=str(final_fid or ""),
+                        new_size=eff_size,
+                        trigger="drama_quality_upgrade",
+                    )
+                    db.commit()
+        except Exception as exc:
+            logger.warning("drama_quality_upgrade finalize_pending_strm_sync failed path=%s err=%s", new_full_path, exc)
+
     def _handle_post_save_upgrade_replace(
         self,
         *,
@@ -330,6 +444,7 @@ class DramaPostHooksMixin:
         new_quality_label: str,
         replace_target: Any,
         planned_target_name: str = "",
+        file_size: int = 0,
     ) -> tuple[bool, str]:
         """v2.59.0 + v3.3.1 (护栏 G-2): 先落地校验、再安全删旧闭环（同名洗版保 .strm/Emby 进度、跨目录 monitor 移交、精准驱逐 302 缓存）。"""
         from app.services import drive_trash
@@ -339,6 +454,7 @@ class DramaPostHooksMixin:
 
         self._last_upgrade_preserved_strm = False
         self._last_upgrade_strm_fallback_ctx = None
+        self._pending_upgrade_strm_sync = None
 
         eff_fid = str(saved_fid or "").strip()
         if not eff_fid or replace_target is None:
@@ -375,7 +491,11 @@ class DramaPostHooksMixin:
             dest_relative_path=dest_relative_path,
             file_name=planned_name,
         )
-        is_same_final_path = bool(old_full_path and planned_full_path.lower() == old_full_path.lower())
+        from app.services.drama_episode_slot import classify_upgrade_strm_relation
+
+        strm_relation = classify_upgrade_strm_relation(old_full_path, planned_full_path)
+        is_same_final_path = strm_relation == "exact_same_path"
+        defer_strm_sync = bool(final_name != planned_name)
 
         # 1. 防自删核验：必须存在有效旧定位；非路径型网盘当 old_fid 与 eff_fid 不同时允许按 fids=[old_fid] 删旧
         if not old_fid and not old_full_path:
@@ -474,251 +594,7 @@ class DramaPostHooksMixin:
             new_quality_label=new_quality_label,
             record_outcome=_record_outcome,
             is_same_final_path=is_same_final_path,
+            strm_relation=strm_relation,
+            defer_strm_sync=defer_strm_sync,
+            file_size=int(file_size or 0),
         )
-
-    def _validate_upgrade_account_and_drive(
-        self,
-        *,
-        old_acc_id: Any,
-        old_acc_name: str,
-        old_drive_type: str,
-        old_full_path: str,
-        old_fid: str,
-        record_outcome: Any,
-    ) -> tuple[bool, int, str, str]:
-        from app.services import drive_trash
-
-        cur_acc_name = str(
-            self.task_data.get("_runtime_account_name")
-            or getattr(self, "account_name", None)
-            or getattr(self.adapter, "account_name", None)
-            or self.task_data.get("account_name")
-            or ""
-        ).strip()
-        cur_acc_id = self.task_data.get("_runtime_account_id")
-        if cur_acc_id is None:
-            cur_acc_id = getattr(self, "account_id", None)
-        cur_drive_type = str(
-            self.task_data.get("_runtime_drive_type")
-            or getattr(self, "drive_type", None)
-            or getattr(self.adapter, "DRIVE_TYPE", None)
-            or ""
-        ).strip().lower()
-        if cur_drive_type == "189":
-            cur_drive_type = "cloud189"
-
-        if (
-            not cur_acc_name
-            or not old_acc_name
-            or cur_acc_name != old_acc_name
-            or cur_acc_id is None
-            or old_acc_id is None
-            or int(cur_acc_id) <= 0
-            or int(old_acc_id) <= 0
-            or int(cur_acc_id) != int(old_acc_id)
-            or (old_drive_type and cur_drive_type and old_drive_type != cur_drive_type)
-        ):
-            self._line(
-                f"WARN: 洗版安全拦截（跨账号保护）：旧文件归属账号 {old_acc_name}(id={old_acc_id}) "
-                f"与当前账号 {cur_acc_name}(id={cur_acc_id}) 不一致，保留旧文件不删"
-            )
-            record_outcome(False, "cross_account")
-            return False, 0, cur_acc_name, old_drive_type or cur_drive_type
-
-        eff_drive = old_drive_type or cur_drive_type
-        can_safe, semantics, _supports_move = drive_trash.get_drive_safe_trash_capability(eff_drive)
-        if not can_safe:
-            self._line(
-                f"WARN: 洗版安全拦截：网盘 {eff_drive or 'unknown'}（删除语义={semantics}）不支持回收站或 /_回收 软删隔离区，"
-                f"严格阻断物理强删并保留旧文件：{old_full_path or old_fid}"
-            )
-            record_outcome(False, "unsafe_drive_blocked")
-            return False, int(cur_acc_id), cur_acc_name, eff_drive
-        return True, int(cur_acc_id), cur_acc_name, eff_drive
-
-    def _execute_upgrade_old_file_trash(
-        self,
-        *,
-        eff_fid: str,
-        old_fid: str,
-        old_full_path: str,
-        old_quality: str,
-        new_dir_path: str,
-        new_full_path: str,
-        cur_acc_id: int,
-        cur_acc_name: str,
-        eff_drive: str,
-        ep_key: str,
-        new_quality_label: str,
-        record_outcome: Any,
-        is_same_final_path: bool = False,
-    ) -> tuple[bool, str]:
-        from app.db import session as _db_session
-        from app.models.drive_account import DriveAccount
-        from app.services import drive_trash
-        from app.services.cache_freshness_coordinator import notify_mutation
-        from app.services.dl302_strm_parts.delete_sync import apply_instant_cloud_delete_strm_sync
-
-        try:
-            with _db_session.SessionLocal() as db:
-                trash_res = drive_trash.trash_drive_files(
-                    db,
-                    account_id=int(cur_acc_id),
-                    fids=[old_fid] if old_fid else None,
-                    paths=[old_full_path] if (not old_fid and old_full_path) else None,
-                    dry_run=False,
-                    confirm=True,
-                    permanent=False,
-                    deleted_by="drama_quality_upgrade",
-                    reason=f"自动洗版升级 {ep_key}（{old_quality} → {new_quality_label}）",
-                    trigger="drama_quality_upgrade",
-                    adapter_override=self.adapter,
-                    sync_strm_delete=False,
-                    require_safe_trash=True,
-                    path_hints={old_fid: old_full_path} if (old_fid and old_full_path) else None,
-                )
-                if not isinstance(trash_res, dict) or not bool(trash_res.get("ok")) or int(trash_res.get("trashed_count") or 0) <= 0:
-                    msg = str((trash_res or {}).get("message") or "未删除任何文件") if isinstance(trash_res, dict) else "返回异常"
-                    self._line(f"WARN: 洗版旧文件安全删除未生效（新文件已保留）：{msg}")
-                    record_outcome(False, "trash_noop")
-                    return False, eff_fid
-
-                acc_row = db.get(DriveAccount, int(cur_acc_id))
-                parent_dir = posixpath.dirname(old_full_path) or "/" if old_full_path else new_dir_path
-                try:
-                    notify_mutation(
-                        acc_row if acc_row is not None else {"id": int(cur_acc_id), "name": cur_acc_name, "drive_type": eff_drive},
-                        [parent_dir],
-                        write_through_done=True,
-                        invalidate_adapter_cache=False,
-                        source=f"drama_quality_upgrade:task_id={int(self.task_data.get('task_id') or 0)}",
-                        wake_monitor=False,
-                    )
-                except Exception as mut_exc:
-                    logger.warning("drama_quality_upgrade notify_mutation skipped: %s", mut_exc)
-
-                if acc_row is not None and old_full_path:
-                    res_targets = trash_res.get("targets") if isinstance(trash_res, dict) else None
-                    synced_fid = (
-                        str(res_targets[0].get("fid") or "").strip()
-                        if isinstance(res_targets, list) and res_targets and isinstance(res_targets[0], dict)
-                        else ""
-                    ) or old_fid
-                    if is_same_final_path:
-                        self._last_upgrade_preserved_strm = True
-                        self._last_upgrade_strm_fallback_ctx = (synced_fid, old_full_path, int(cur_acc_id))
-                        self._line(f"INFO: 同名洗版保留本地 .strm（保 Emby 已看进度），精准驱逐直链缓存并局部刷新元数据：{old_full_path}")
-                        try:
-                            from app.services.media_post.refresh import refresh_dirty_dirs_enabled
-
-                            refresh_dirty_dirs_enabled(
-                                db,
-                                paths=[parent_dir],
-                                trigger="drama_quality_upgrade",
-                                source_trigger="same_name_upgrade",
-                            )
-                        except Exception as emby_exc:
-                            logger.debug("drama_quality_upgrade same-name emby refresh skipped: %s", emby_exc)
-                    else:
-                        try:
-                            apply_instant_cloud_delete_strm_sync(
-                                db,
-                                account=acc_row,
-                                deleted_items=[{"fid": synced_fid, "path": old_full_path, "is_dir": False}],
-                                trigger="drama_quality_upgrade",
-                            )
-                        except Exception as strm_exc:
-                            logger.warning("drama_quality_upgrade strm delete sync skipped: %s", strm_exc)
-
-                if old_full_path:
-                    self._evict_upgrade_playback_cache(eff_drive, old_full_path)
-                    from app.services import core_client
-
-                    core_client.mark_media_replicas_orphaned(
-                        db,
-                        account_id=int(cur_acc_id),
-                        rel_paths=[old_full_path],
-                    )
-                    db.commit()
-
-            if old_full_path:
-                from app.services import core_client
-
-                core_client.notify_cas_source_lifecycle_change(
-                    event="upgrade_replace",
-                    account_id=int(cur_acc_id),
-                    rel_paths=[old_full_path],
-                    new_rel_path=new_full_path or None,
-                )
-
-            self._line(
-                f"OK: 洗版升级完成并安全移旧入回收站/隔离区 {ep_key}（{old_quality} → {new_quality_label}）：{old_full_path or old_fid}"
-            )
-            record_outcome(True, "")
-            return True, eff_fid
-        except Exception as trash_exc:
-            err_text = str(trash_exc).strip() or type(trash_exc).__name__
-            self._line(f"WARN: 洗版旧文件安全删除失败（新文件已保留）：{err_text}")
-            logger.warning("drama_quality_upgrade safe trash failed ep=%s old=%s err=%s", ep_key, old_full_path or old_fid, trash_exc)
-            record_outcome(False, f"trash_error:{err_text[:80]}")
-            return False, eff_fid
-
-    def _check_library_episode_dedup(
-        self,
-        origin_name: str,
-        target_name: str | None = None,
-        *,
-        file_size: int | None = None,
-        only_after_only: bool = False,
-    ) -> tuple[bool, str | None]:
-        """F-078 + R2-125: 按「作品 + 季/集/期号」及电影三级退化比对目标媒体库已有条目，并检查 extra.only_after_episode。"""
-        extra = self.task_data.get("extra") if isinstance(self.task_data.get("extra"), dict) else {}
-        only_after_ep: int | None = None
-        only_after_sn: int | None = None
-        raw_ep = extra.get("only_after_episode")
-        if raw_ep not in (None, "", 0, "0"):
-            try:
-                val = int(raw_ep)
-                if val > 0:
-                    only_after_ep = val
-            except Exception as exc:
-                logger.debug("解析 only_after_episode 失败: %s", exc)
-        raw_sn = extra.get("only_after_season")
-        if raw_sn not in (None, "", 0, "0"):
-            try:
-                val = int(raw_sn)
-                if val > 0:
-                    only_after_sn = val
-            except Exception as exc:
-                logger.debug("解析 only_after_season 失败: %s", exc)
-        existing_keys = set() if only_after_only else self.task_data.get("library_existing_episodes")
-        if not existing_keys and only_after_ep is None and only_after_sn is None:
-            return False, None
-        from app.services.library_episode_dedup import should_skip_by_episode_dedup
-
-        task_tmdb_id = self.task_data.get("tmdb_id")
-        media_type = self.task_data.get("tmdb_media_type")
-        taskname = str(self.task_data.get("taskname") or "")
-        size_int: int | None = None
-        if file_size is not None:
-            try:
-                size_int = int(file_size)
-            except (TypeError, ValueError):
-                size_int = None
-
-        for cand in (origin_name, target_name):
-            if not cand:
-                continue
-            skip, reason = should_skip_by_episode_dedup(
-                cand,
-                existing_keys=existing_keys,
-                only_after_episode=only_after_ep,
-                only_after_season=only_after_sn,
-                file_size=size_int,
-                task_tmdb_id=task_tmdb_id,
-                media_type=media_type,
-                taskname=taskname,
-            )
-            if skip:
-                return True, reason
-        return False, None

@@ -20,6 +20,8 @@ import threading
 import time
 from typing import Any, Callable, Sequence, TypeVar
 
+from app.core.net_safety import scrub_sensitive_text
+
 logger = logging.getLogger(__name__)
 
 T = TypeVar("T")
@@ -46,7 +48,7 @@ class CircuitOpenError(RuntimeError):
     def __init__(self, source_key: str, remaining_seconds: float, reason: str = "") -> None:
         self.source_key = str(source_key or "")
         self.remaining_seconds = max(0.0, float(remaining_seconds or 0.0))
-        self.reason = str(reason or "").strip()
+        self.reason = scrub_sensitive_text(str(reason or ""), max_len=240)
         rem_int = max(1, int(math.ceil(self.remaining_seconds))) if self.remaining_seconds > 0 else 1
         msg = f"{self.source_key} 熔断冷却中（剩余 {rem_int}s"
         if self.reason:
@@ -229,7 +231,7 @@ class OutboundProbeCoordinator:
     ) -> None:
         key = str(source_key or "unknown").strip() or "unknown"
         now = time.monotonic()
-        err_text = str(error or "").strip()[:300]
+        err_text = scrub_sensitive_text(str(error or ""), max_len=300)
         eff_retry_after = retry_after_seconds
         if eff_retry_after is None and status_code == 429:
             eff_retry_after = DEFAULT_RATE_LIMIT_COOLDOWN_SECONDS
@@ -304,8 +306,8 @@ class OutboundProbeCoordinator:
             "state": st.state,
             "consecutive_failures": st.consecutive_failures,
             "cooldown_remaining_s": rem_s,
-            "cooldown_reason": st.cooldown_reason if st.state == "open" else "",
-            "last_error": st.last_error,
+            "cooldown_reason": scrub_sensitive_text(st.cooldown_reason, max_len=300) if st.state == "open" else "",
+            "last_error": scrub_sensitive_text(st.last_error, max_len=300),
             "total_calls": st.total_calls,
             "total_failures": st.total_failures,
             "fast_skips": st.fast_skips,

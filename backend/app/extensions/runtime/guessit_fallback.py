@@ -30,6 +30,7 @@ _RE_EPISODE_VERSION_MARKER = r"(?:\(\s*v\d+\s*\)|v\d+)"
 _RE_EXPLICIT_SE = re.compile(r"(?<![A-Za-z0-9])S\d{1,2}E\d{1,4}(?![A-Za-z0-9])", re.I)
 
 _VARIETY_SPECIAL_TAGS = ("先导片", "超前企划", "超前营业", "先导", "番外篇", "番外", "特别篇", "特辑")
+_VARIETY_EGG_TAGS = ("超前彩蛋版", "超前彩蛋", "彩蛋版", "彩蛋")
 _VARIETY_VERSION_TAGS = tuple(t for t in _SHARED_VARIETY_VERSION_TAGS if t not in _VARIETY_SPECIAL_TAGS)
 _VARIETY_PROMO_JUNK = ("预告", "花絮", "彩蛋", "幕后", "片花", "抢先看", "精彩看点")
 
@@ -125,6 +126,14 @@ def parse_variety_signals(base: str) -> dict[str, Any]:
             out["air_date"] = _safe_make_date(ir.period_no // 10000, (ir.period_no // 100) % 100, ir.period_no % 100)
         elif 0 < ir.period_no <= _MAX_EPISODE_NUMBER:
             out["period_no"] = ir.period_no
+    if out["period_no"] is None:
+        m_cnp = re.search(r"第\s*([0-9一二两三四五六七八九十百零〇]{1,6})\s*期", text)
+        if m_cnp:
+            from app.services.media_parser.normalizers import parse_cn_number
+
+            p_val = parse_cn_number(m_cnp.group(1))
+            if p_val and 0 < p_val <= _MAX_EPISODE_NUMBER:
+                out["period_no"] = p_val
 
     if ir.variety_date is not None:
         if ir.variety_date >= 10000000 and out["air_date"] is None:
@@ -135,13 +144,24 @@ def parse_variety_signals(base: str) -> dict[str, Any]:
             out["short_mmdd"] = (ir.variety_date // 100, ir.variety_date % 100)
 
     out["part"] = ir.part or ""
+    if not out["part"]:
+        m_part_cn = re.search(r"第\s*[0-9一二两三四五六七八九十百零〇]{1,6}\s*[期集话話回]\s*[\(\[（【]?\s*([上中下])", text)
+        if m_part_cn:
+            out["part"] = m_part_cn.group(1)
+    has_var_anchor = bool(out["period_no"] is not None or out["air_date"] is not None or out["short_mmdd"] is not None)
     if ir.variety_tag and ir.variety_tag not in _VARIETY_SPECIAL_TAGS:
         out["version_tag"] = ir.variety_tag
+    if not out["version_tag"] and has_var_anchor:
+        for vtag in _VARIETY_EGG_TAGS:
+            if vtag in text:
+                out["version_tag"] = vtag
+                break
     for tag in _VARIETY_SPECIAL_TAGS:
         if tag in text:
             out["special_tag"] = tag
             break
-    if any(k in text for k in _VARIETY_PROMO_JUNK):
+    promo_hits = [k for k in _VARIETY_PROMO_JUNK if k in text]
+    if promo_hits and not (has_var_anchor and promo_hits == ["彩蛋"]):
         out["is_promo_junk"] = True
 
     out["content_variant"] = ir.content_variant or ""
@@ -210,6 +230,7 @@ def match_tmdb_episode_from_seasons_full(
     cn_season: int | None = None,
     period_no: int | None = None,
     special_tag: str = "",
+    part: str = "",
     date_tolerance_days: int = 2,
 ) -> dict[str, Any] | None:
     """用 TMDB `seasons_full` 真实单集列表精准反查综艺/剧集 `(season, episode, air_date, ep_title)`。"""
@@ -287,13 +308,27 @@ def match_tmdb_episode_from_seasons_full(
             }
 
     if period_no is not None and period_no > 0:
+        from app.services.media_parser.normalizers import parse_cn_number
+
         regular_seasons = sorted({e["season_number"] for e in episodes if e["season_number"] > 0})
         target_sn = cn_season if (cn_season is not None and cn_season in regular_seasons) else (regular_seasons[0] if regular_seasons else None)
         if target_sn is not None:
             season_eps = [e for e in episodes if e["season_number"] == target_sn]
-            period_pat = re.compile(rf"第\s*0*{period_no}\s*期(?!\d)")
-            by_title = [e for e in season_eps if period_pat.search(e["name"])]
-            picked = by_title[0] if by_title else next((e for e in season_eps if e["episode_number"] == period_no), None)
+            period_cn_re = re.compile(r"第\s*([0-9一二两三四五六七八九十百零〇]{1,6})\s*期(?![0-9])")
+            by_title = [
+                e
+                for e in season_eps
+                if any(parse_cn_number(m.group(1)) == int(period_no) for m in period_cn_re.finditer(str(e.get("name") or "")))
+            ]
+            clean_part = str(part or "").strip()
+            picked = None
+            if by_title and clean_part:
+                part_pat = re.compile(rf"(?:期|\s|[（(\[【._\-])\s*{re.escape(clean_part)}(?:$|[）)\]】\s._\-:：,，、—–|集篇部半])")
+                part_hits = [e for e in by_title if part_pat.search(str(e.get("name") or ""))]
+                if part_hits:
+                    picked = part_hits[0]
+            if picked is None:
+                picked = by_title[0] if by_title else next((e for e in season_eps if e["episode_number"] == period_no), None)
             if picked is not None:
                 return {
                     "season": picked["season_number"],
@@ -479,7 +514,11 @@ def _resolve_episode_season_pair(
 ) -> tuple[int | None, int | None, str, str, bool]:
     """统一走 media_parser + 5 级确定性定季，返回 `(season, episode, air_date, ep_title, use_slot_pad)`。"""
     ir = parse_media_path(base, parent_dir=parent_dir)
-    if ir.is_extra and not _RE_EXPLICIT_SE.search(base):
+    is_variety_egg = bool(
+        signals.get("version_tag") in _VARIETY_EGG_TAGS
+        and (signals.get("period_no") is not None or signals.get("air_date") is not None or signals.get("short_mmdd") is not None)
+    )
+    if ir.is_extra and not _RE_EXPLICIT_SE.search(base) and not is_variety_egg:
         return None, None, "", "", False
 
     matched_air_date = signals["air_date"].isoformat() if signals.get("air_date") else ""
@@ -505,6 +544,7 @@ def _resolve_episode_season_pair(
             cn_season=signals["cn_season"],
             period_no=signals["period_no"],
             special_tag=signals["special_tag"],
+            part=str(signals.get("part") or ""),
         )
         if vm:
             return (
@@ -541,6 +581,8 @@ def _resolve_episode_season_pair(
 
     # 4. 常规/动漫/中文集号统一走 media_parser + 5 级确定性定季（彻底零盲猜最新季）
     eff_ir = ir
+    if is_variety_egg and eff_ir.ep_start is None and signals.get("period_no"):
+        eff_ir = eff_ir.with_updates(ep_start=int(signals["period_no"]), has_explicit_episode=True, is_extra=False, media_type_hint="tv")
     if eff_ir.ep_start is None:
         strict_ep = _pick_known_episode_strict(base)
         if strict_ep is not None:
@@ -721,7 +763,12 @@ def guessit_episode_target(
     except Exception as exc:
         _trace(trace_tag, f"template.format failed: {exc}")
         target = f"{title}.S{season:02d}E{episode:02d}{ext}"
-    target = _RE_SPACES.sub(" ", re.sub(r"\.{2,}", ".", re.sub(r"\s*\.\s*", ".", _RE_INVALID_FS.sub(" ", str(target or ""))))).strip()
+    cleaned_target = _RE_INVALID_FS.sub(" ", str(target or ""))
+    cleaned_target = re.sub(r"\.+\s*-\s+", " - ", cleaned_target)
+    cleaned_target = re.sub(r"\s*\.\s*", ".", cleaned_target)
+    cleaned_target = re.sub(r"\.{2,}", ".", cleaned_target)
+    cleaned_target = re.sub(r"\s*-\s*(?=\.)", "", cleaned_target)
+    target = _RE_SPACES.sub(" ", cleaned_target).strip()
     if ext and not target.lower().endswith(ext.lower()):
         target = f"{target}{ext}"
     return truncate_filename_utf8(target.strip(". "))

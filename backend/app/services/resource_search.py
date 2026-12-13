@@ -27,7 +27,9 @@ from app.services.outbound_probe_coordinator import (
     outbound_probe_coordinator,
 )
 from app.services.resource_grouping import group_suggestions
-from app.services.resource_share_identity import dedupe_search_results, score_and_annotate_suggestions
+from app.services.resource_share_identity import (
+    apply_suggestion_title_filter, dedupe_search_results, sanitize_share_url, score_and_annotate_suggestions,
+)
 from app.services.resource_search_providers import (  # noqa: F401  向后兼容再导出
     EXTERNAL_TIMEOUT,
     SUPPORTED_CLOUD_TYPES,
@@ -674,6 +676,8 @@ def fetch_task_suggestions(
             for item in result.items:
                 if not isinstance(item, dict):
                     continue
+                if item.get("shareurl"):
+                    item["shareurl"] = sanitize_share_url(item.get("shareurl"))
                 item.setdefault("source", provider.display_name if provider else key)
                 item["source_key"] = key
                 search_results.append(item)
@@ -730,7 +734,9 @@ def fetch_task_suggestions(
     if source_filter:
         msg_parts.append(f"已限定搜索渠道：{', '.join(sorted(source_filter))}")
     if dt_filter:
-        msg_parts.append(f"已限定网盘类型：{dt_filter}")
+        from app.services.organize_records_query import DRIVE_TYPE_LABELS
+        dt_label = DRIVE_TYPE_LABELS.get(str(dt_filter).strip().lower(), str(dt_filter))
+        msg_parts.append(f"已限定网盘类型：{dt_label}")
     if explicit_skipped_by_scope:
         msg_parts.append(
             f"您指定的渠道受适用网盘限制已跳过：{'、'.join(explicit_skipped_by_scope)}（如需强制尝试请传 force=true）"
@@ -760,6 +766,9 @@ def fetch_task_suggestions(
             extra = f"已过滤失效链接：{len(invalid)}"
             message = f"{message}; {extra}" if message else extra
 
+    filtered, message = apply_suggestion_title_filter(
+        filtered, open_db=_open_db, keyword=keyword, tmdb_id=tmdb_id_val, media_type=media_type_val, message=message,
+    )
     score_and_annotate_suggestions(filtered, target_season=season_val)
     grouped = group_suggestions(filtered, accounts_by_type, offline_targets=offline_targets)
 

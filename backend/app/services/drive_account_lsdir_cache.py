@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import hashlib
 import logging
 import posixpath
 import threading
@@ -926,6 +927,17 @@ def _reclaim_stale_children_in_lsdir_cache(
     )
 
 
+def compact_lsdir_cache_fid(raw_fid: str | None, drive_type: str | None = None) -> str:
+    """对超过 120 字符的路径型 fid 做确定性 `olp:<sha1>` 摘要（播放解析侧按 full_path 还原）。"""
+    fid_str = str(raw_fid or "")
+    if len(fid_str) <= 120:
+        return fid_str
+    if str(drive_type or "").strip().lower() == "openlist" or fid_str.startswith("/"):
+        norm = "/" + posixpath.normpath(fid_str).strip("/")
+        return f"olp:{hashlib.sha1(norm.encode('utf-8')).hexdigest()}"
+    return fid_str[:128]
+
+
 def _bulk_upsert_lsdir_rows_sql(
     db: Session,
     *,
@@ -1096,6 +1108,10 @@ def upsert_drive_account_lsdir_items(
         ci_unique=ci_unique,
         account_id=int(account_id),
     )
+    # INV-58：路径型深层 fid（OpenList）超 120 字符折叠为 olp: 摘要，防 MySQL VARCHAR(128) DataError
+    for _it in normalized_items:
+        _it["fid"] = compact_lsdir_cache_fid(_it.get("fid"), drive_type)
+    parent_fid = compact_lsdir_cache_fid(parent_fid, drive_type) if parent_fid else parent_fid
     current_paths = [item["full_path"] for item in normalized_items]
     current_paths_by_fid = {str(item["fid"]): str(item["full_path"]) for item in normalized_items if str(item.get("fid") or "").strip()}
     parent_fid_str = str(parent_fid or "")

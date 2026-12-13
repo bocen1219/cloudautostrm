@@ -340,6 +340,34 @@ _DRIVE_SCAN_PROFILES: dict[str, DriveScanProfile] = {
         browse_max_items=500,
         browse_note="ID 索引直查 + 100/页交互上限 500 防翻页卡顿；12s 冷却",
     ),
+    # v3.2.0 OL-INV-4：OpenList 边缘网盘独立低并发桶，与原生 10 盘令牌桶完全隔离
+    "openlist": DriveScanProfile(
+        drive_type="openlist",
+        display_name="OpenList 边缘网盘",
+        default_rps=1.5,
+        min_rps=0.2,
+        max_rps=3.0,
+        default_concurrency=1,
+        max_concurrency=2,
+        batch_commit_dirs=6,
+        batch_commit_items=200,
+        page_size_hint=200,
+        rate_limit_cooldown_sec=30.0,
+        risk_cooldown_sec=120.0,
+        supports_mtime_prune=False,
+        strategy_note="保守单并发路径直寻，仅扫描白名单挂载子树，适配异构边缘后端",
+        dir_id_mode="path",
+        root_fid="/",
+        browse_risk_level="moderate",
+        browse_hot_ttl_sec=90,
+        browse_normal_ttl_sec=480,
+        browse_cold_ttl_sec=1800,
+        browse_dir_picker_ttl_sec=45,
+        browse_min_refresh_interval_sec=15.0,
+        browse_search_cooldown_sec=6.0,
+        browse_max_items=500,
+        browse_note="路径直寻 + 挂载白名单强收敛；保守单并发防上游网盘限流",
+    ),
 }
 
 _FALLBACK_PROFILE = DriveScanProfile(
@@ -385,7 +413,10 @@ def get_drive_scan_profile(drive_type: str | None) -> DriveScanProfile:
 
 
 def list_drive_scan_profiles() -> dict[str, dict[str, Any]]:
-    return {k: v.to_dict() for k, v in _DRIVE_SCAN_PROFILES.items()}
+    from app.core.settings import get_settings
+
+    include_openlist = bool(get_settings().enable_openlist_drive_plugin)
+    return {k: v.to_dict() for k, v in _DRIVE_SCAN_PROFILES.items() if include_openlist or k != "openlist"}
 
 
 def _parse_optional_float(val: Any) -> float | None:

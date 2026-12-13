@@ -98,6 +98,7 @@ describe('v3.3.2 useDriveTopologyMode 8+ topology matrix (UNI-INV-2)', () => {
     expect(single.mode).toBe('single')
     expect(single.singleStorageAccount?.id).toBe(1)
     expect(single.has123Account).toBe(false)
+    expect(single.hasQuarkAccount).toBe(false)
 
     // 单个已升格为 master 的账号视为非单盘（防藏死）
     const singleMaster = computeDriveTopology([makeAcc({ id: 1, drive_type: '115', account_role: 'master' })])
@@ -112,6 +113,7 @@ describe('v3.3.2 useDriveTopologyMode 8+ topology matrix (UNI-INV-2)', () => {
     expect(masterSub.mode).toBe('multi_same_drive')
     expect(masterSub.enabledAccounts).toHaveLength(2)
     expect(masterSub.enabledStorageAccounts).toHaveLength(1)
+    expect(masterSub.hasQuarkAccount).toBe(true)
 
     // 同盘双独立号 -> multi_same_drive
     const sameTwo = computeDriveTopology([
@@ -148,6 +150,7 @@ describe('v3.3.2 Dl302RoutingPanel single-drive compact, anti-hiding & probe car
       dl2_sticky_scope: 'auto',
       dl2_jit_timeout_sec: 10,
       pan123_transport: 'wan_proxy',
+      guangya_transport: 'auto',
       dl2_url_token: 'secret_tok_1234',
       ...opts.formOverrides,
     })
@@ -167,6 +170,7 @@ describe('v3.3.2 Dl302RoutingPanel single-drive compact, anti-hiding & probe car
           singleStorageAccount: ref(opts.mode === 'single' ? singleAcc : null),
           enabledDriveTypes: ref(['115']),
           has123Account: ref(false),
+          hasQuarkAccount: ref(false),
           hasNonStandaloneRole: ref(false),
         }),
       },
@@ -241,12 +245,13 @@ describe('v3.3.2 Dl302RoutingPanel single-drive compact, anti-hiding & probe car
     return renderToString(createSSRApp(Comp))
   }
 
-  it('shows compact single-drive card while keeping /dl2/ Token and ProbeCard always visible', async () => {
+  it('shows compact single-drive card while keeping /dl2/ Token and ProbeCard always visible (and moves 123 transport out of RoutingPanel)', async () => {
     const html = await renderRoutingPanel({ mode: 'single' })
     expect(html).toContain('single-drive-routing-summary')
     expect(html).toContain('PROBE_CARD_ALWAYS_VISIBLE')
     expect(html).toContain('dl2-url-token-card')
     expect(html).toContain('dl302-scene-guide')
+    expect(html).not.toContain('123 云盘播放传输策略')
   })
 
   it('auto-expands full routing card when single drive has non-default QPS or strategy, and shows legacy <8 drive restore banner', async () => {
@@ -258,6 +263,99 @@ describe('v3.3.2 Dl302RoutingPanel single-drive compact, anti-hiding & probe car
     expect(htmlNonDefault).toContain('multi-drive-routing-card')
     expect(htmlNonDefault).toContain('legacy-partial-dl2-drives-banner')
     expect(htmlNonDefault).toContain('PROBE_CARD_ALWAYS_VISIBLE')
+  })
+})
+
+describe('v3.2.0 Dl302QuarkPanel unified drive-specific playback strategies (123 + Quark)', () => {
+  const sfcPath = path.resolve(__dirname, '../components/business/settings/dl302/Dl302QuarkPanel.vue')
+
+  function renderDrivePoliciesPanel(opts: {
+    has123Account: boolean
+    hasQuarkAccount: boolean
+    hasGuangyaAccount?: boolean
+    formOverrides?: Record<string, any>
+  }) {
+    const form = reactive({
+      pan123_transport: 'wan_proxy',
+      guangya_transport: 'auto',
+      quark_play_mode: 'download',
+      quark_wan_streaming_enabled: false,
+      quark_lan_default_quality: '4k',
+      quark_wan_default_quality: 'super',
+      quark_streaming_fallback: 'fallback_raw',
+      quark_m3u8_policy: 'auto',
+      quark_download_api: 'auto',
+      quark_intranet_transport: 'auto',
+      ...opts.formOverrides,
+    })
+
+    const Comp = loadSfc(sfcPath, {
+      '@/components/ui/button': { Button: StubBox },
+      '@/components/ui/setting-card': { SettingCard: StubBox },
+      '@/composables/useDriveTopologyMode': {
+        useDriveTopologyMode: () => ({
+          isReady: ref(true),
+          has123Account: ref(opts.has123Account),
+          hasQuarkAccount: ref(opts.hasQuarkAccount),
+          hasGuangyaAccount: ref(Boolean(opts.hasGuangyaAccount)),
+        }),
+      },
+      './useDl302State': {
+        useDl302Context: () => ({
+          props: { mode: 'policy' },
+          canWrite: ref(true),
+          configLoaded: ref(true),
+          showQuarkCompareTable: ref(false),
+          policySubTab: ref('quark'),
+          QUARK_PRESETS: [],
+          QUARK_PLAY_MODE_GUIDES: {
+            all_streaming: { title: '全场景转码 302', tags: [], scenario: '', pros: '', cons: '' },
+            wan_streaming: { title: '仅外网转码 302', tags: [], scenario: '', pros: '', cons: '' },
+            download: { title: '原画下载', tags: [], scenario: '', pros: '', cons: '' },
+          },
+          QUARK_API_GUIDES: {
+            auto: { scenario: '', pros: '', cons: '' },
+            tv: { scenario: '', pros: '', cons: '' },
+            web: { scenario: '', pros: '', cons: '' },
+          },
+          QUARK_TRANSPORT_GUIDES: {
+            auto: { scenario: '', pros: '', cons: '' },
+            proxy: { scenario: '', pros: '', cons: '' },
+            redirect: { scenario: '', pros: '', cons: '' },
+          },
+          applyQuarkPreset: vi.fn(),
+          quarkComboDiagnostics: ref([]),
+          form,
+          savingDl302: ref(false),
+          saveDl302: vi.fn(),
+        }),
+      },
+    })
+
+    return renderToString(createSSRApp(Comp))
+  }
+
+  it('expands both 123 and Quark cards when both drives are connected', async () => {
+    const html = await renderDrivePoliciesPanel({ has123Account: true, hasQuarkAccount: true })
+    expect(html).toContain('drive-policy-123-card')
+    expect(html).toContain('drive-policy-quark-card')
+    expect(html).toContain('仅外网服务端中转（默认推荐）')
+    expect(html).toContain('保存 123 传输策略')
+    expect(html).toContain('保存夸克播放策略')
+  })
+
+  it('gently collapses unconnected drives when values are default, and auto-expands on non-default values (anti-hiding)', async () => {
+    const collapsedHtml = await renderDrivePoliciesPanel({ has123Account: false, hasQuarkAccount: false })
+    expect(collapsedHtml).toContain('drive-policy-123-collapsed')
+    expect(collapsedHtml).toContain('drive-policy-quark-collapsed')
+
+    const nonDefaultHtml = await renderDrivePoliciesPanel({
+      has123Account: false,
+      hasQuarkAccount: false,
+      formOverrides: { pan123_transport: 'proxy', quark_play_mode: 'all_streaming' },
+    })
+    expect(nonDefaultHtml).toContain('drive-policy-123-card')
+    expect(nonDefaultHtml).toContain('drive-policy-quark-card')
   })
 })
 
@@ -282,12 +380,16 @@ describe('v3.3.2 Header Omnibox, Dl2PlaybackProbeCard, ShareAndAccountSection & 
     expect(probeSrc).toContain("route.query.focus")
   })
 
-  it('enforces UNI-INV-2 & UNI-INV-3 in ShareAndAccountSection.vue without touching SavepathAutoMeta booleans', () => {
+  it('enforces UNI-INV-2 & UNI-INV-3 in ShareAndAccountSection & SourceModeAndQualitySection without touching SavepathAutoMeta booleans', () => {
     const shareSrc = fs.readFileSync(
       path.resolve(__dirname, '../components/business/drama/createTask/ShareAndAccountSection.vue'),
       'utf8',
     )
-    expect(shareSrc).toContain('智能搜源与画质策略')
+    const sourceSrc = fs.readFileSync(
+      path.resolve(__dirname, '../components/business/drama/createTask/SourceModeAndQualitySection.vue'),
+      'utf8',
+    )
+    expect(sourceSrc).toContain('搜源方式与画质策略')
     expect(shareSrc).toContain('single-drive-account-bar')
     expect(shareSrc).toContain('dangling-account-warning')
     expect(shareSrc).not.toMatch(/savepath_auto\s*=\s*(?:true|false)/)

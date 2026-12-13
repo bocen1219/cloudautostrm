@@ -54,6 +54,67 @@ def _norm_posix(path: str) -> str:
     return norm
 
 
+def resolve_strm_refresh_dir_for_cloud_path(
+    db: Session,
+    *,
+    account: Any,
+    cloud_path: str,
+) -> tuple[str, str] | None:
+    """将云盘媒体路径映射为本地 `(strm_root_dir, rel_dir)`，供同名洗版等原地刷新精准通知 Emby。"""
+    from pathlib import PurePosixPath
+    from app.services import dl302_strm as strm
+
+    if account is None or not str(cloud_path or "").strip():
+        return None
+    config = strm.load_effective_strm_config(db)
+    if not bool(config.get("strm_enabled", True)):
+        return None
+    root_dir = _norm_posix(str(config.get("strm_root_dir") or "")) or "/strm"
+    sources = strm.list_account_strm_sources(config, account, include_staging=False)
+    if not sources:
+        return None
+    norm_full = strm._normalize_relative_media_path(cloud_path)
+    layout = str(config.get("strm_layout") or "account").strip().lower()
+    if layout not in {"account", "flat"}:
+        layout = "account"
+    output_subdir = strm.extract_dl302_strm_output_subdir(account)
+    account_dir = strm._sanitize_path_segment(str(getattr(account, "name", "") or "").strip() or f"account-{getattr(account, 'id', 0)}")
+    for src in sources:
+        rel_media = strm._to_relative_media_path(norm_full, src.scan_base_path)
+        out_rel = strm._normalize_strm_output_relative_path(rel_media) if rel_media else ""
+        if not out_rel:
+            continue
+        strm_rel = strm._media_path_to_strm_relative_path(out_rel)
+        scoped = strm._join_relative_output(output_subdir, strm_rel) if output_subdir else strm_rel
+        out_key = scoped if layout == "flat" else strm._join_relative_output(account_dir, scoped)
+        parts = [p for p in PurePosixPath(str(out_key).replace("\\", "/")).parts if p not in ("", "/", ".", "..")]
+        safe_parts = strm._safe_strm_path_parts(parts) if parts else []
+        if len(safe_parts) >= 2:
+            return root_dir, "/".join(safe_parts[:-1])
+    return None
+
+
+def refresh_media_for_same_name_upgrade(
+    db: Session,
+    *,
+    account: Any,
+    media_path: str,
+    fallback_dir: str,
+) -> dict[str, Any]:
+    """同名洗版精准刷新 Emby：优先映射云盘路径至真实 STRM 相对目录，未启 STRM 时回退 post_process 目录刷新。"""
+    from app.services.media_post.refresh import refresh_dirty_dirs_enabled
+
+    mapped = resolve_strm_refresh_dir_for_cloud_path(db, account=account, cloud_path=media_path)
+    if mapped is not None:
+        s_root, s_rel_dir = mapped
+        return refresh_media_for_strm_dirty_dirs(
+            db, root_dir=s_root, changed_dirs=[s_rel_dir], trigger="drama_quality_upgrade"
+        )
+    return refresh_dirty_dirs_enabled(
+        db, paths=[fallback_dir], trigger="post_process", source_trigger="same_name_upgrade"
+    )
+
+
 def collapse_dirty_dirs(
     root_dir: str,
     rel_dirs: Sequence[str] | set[str],
@@ -131,10 +192,11 @@ def refresh_media_for_strm_dirty_dirs(
     root_dir: str,
     changed_dirs: Sequence[str] | set[str],
     removed_dirs: Sequence[str] | set[str] | None = None,
+    removed_strm_paths: Sequence[str] | set[str] | None = None,
     trigger: str = "strm_sync",
     max_dirs: int = DEFAULT_MAX_DIRTY_DIRS,
 ) -> dict[str, Any]:
-    """对 STRM 变动目录集合执行安全折叠并按批次触发外部媒体库精准局部刷新（绝不发送 Deleted /strm）。"""
+    """对 STRM 变动目录集合执行安全折叠并按批次触发外部媒体库精准局部刷新（绝不发送 Deleted /strm；透传精确已删 .strm 供 Emby 直删条目）。"""
     from app.services.media_post.refresh import refresh_dirty_dirs_enabled
 
     root_norm = _norm_posix(root_dir) or "/strm"
@@ -143,6 +205,17 @@ def refresh_media_for_strm_dirty_dirs(
     root_norm = root_norm.rstrip("/") or "/"
     root_depth = 0 if root_norm == "/" else root_norm.count("/")
     batch_cap = max(1, int(max_dirs or DEFAULT_MAX_DIRTY_DIRS))
+
+    removed_strm_abs: list[str] = []
+    seen_strm_abs: set[str] = set()
+    for raw_rel in removed_strm_paths or ():
+        rel_n = _norm_posix(raw_rel).lstrip("/")
+        if not rel_n or not rel_n.lower().endswith(".strm"):
+            continue
+        abs_p = f"{root_norm}/{rel_n}" if root_norm != "/" else f"/{rel_n}"
+        if abs_p not in seen_strm_abs:
+            seen_strm_abs.add(abs_p)
+            removed_strm_abs.append(abs_p)
 
     # 绝不上卷到 root_norm 或账号顶层 /strm/<account>（AGENTS §8.4：min_depth_offset=2，超限由下方分批发送承载）
     created_abs = collapse_dirty_dirs(root_norm, changed_dirs or (), max_dirs=batch_cap, allow_root=False, min_depth_offset=2)
@@ -160,7 +233,7 @@ def refresh_media_for_strm_dirty_dirs(
         for p in removed_abs_raw
         if p not in created_set and p != root_norm and p.count("/") >= root_depth + 2
     ]
-    if not created_abs and not deleted_only_abs:
+    if not created_abs and not deleted_only_abs and not removed_strm_abs:
         return {"ok": True, "skipped": True, "reason": "no_dirty_dirs", "paths": [], "deleted_paths": []}
 
     # 若折叠后路径数仍 > batch_cap，按 batch_cap 分批发送而非上卷到根目录
@@ -182,13 +255,16 @@ def refresh_media_for_strm_dirty_dirs(
             d_chunk = deleted_only_abs[d_idx : d_idx + batch_cap]
             d_idx += len(d_chunk)
         batch_pairs.append((c_chunk, d_chunk))
+    if not batch_pairs and removed_strm_abs:
+        batch_pairs.append(([], []))
 
     last_res: dict[str, Any] = {"ok": True, "total": 0, "success": 0, "failed": 0, "targets": []}
-    for c_chunk, d_chunk in batch_pairs:
+    for batch_idx, (c_chunk, d_chunk) in enumerate(batch_pairs):
         res = refresh_dirty_dirs_enabled(
             db,
             paths=c_chunk,
             deleted_paths=d_chunk,
+            deleted_strm_paths=(removed_strm_abs if batch_idx == 0 else None),
             trigger="post_process",
             strm_root_dir=root_norm,
             source_trigger=trigger,

@@ -29,7 +29,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.net_safety import is_path_within, is_same_origin, validate_outbound_url, validate_strm_root_path
-from app.core.path_utils import escape_like as _escape_like
+from app.core.path_utils import ensure_world_readable_dir, ensure_world_readable_file, escape_like as _escape_like
 from app.models.drive_account import DriveAccount
 from app.models.drive_account_lsdir_cache import DriveAccountLsdirCache
 from app.core.playback_contract import DL2_DRIVE_TYPE_TO_KEY
@@ -462,6 +462,7 @@ def _stream_download_once(
                 raise RuntimeError(f"文件体积超上限（{int(cl)} > {max_bytes}）")
             written = 0
             with tmp_path.open("wb") as fh:
+                ensure_world_readable_file(fh.fileno())
                 for chunk in resp.iter_content(chunk_size=32768):
                     if _is_stop_requested():
                         raise _MirrorStoppedError("伴随镜像已收到安全停止信号")
@@ -542,7 +543,7 @@ def _default_download_sidecar(
 
     ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36"
 
-    target_path.parent.mkdir(parents=True, exist_ok=True)
+    ensure_world_readable_dir(target_path.parent)
     tmp_path = target_path.with_name(f".strmtmp.{secrets.token_hex(6)}")
     for link_attempt in range(2):
         force_fresh = link_attempt > 0
@@ -580,6 +581,7 @@ def _default_download_sidecar(
                 session=session,
                 use_proxy=use_proxy,
             )
+            ensure_world_readable_file(tmp_path)
             os.replace(tmp_path, target_path)
             return written
         except Exception as dl_exc:

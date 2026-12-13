@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+from collections import deque
 import logging
+import threading
+import time
 from typing import Any, Callable
 
 from fastapi import Request
@@ -16,6 +19,39 @@ logger = logging.getLogger(__name__)
 
 _unknown_error_logger: Callable[..., Any] | None = None
 _writer_holder_provider: Callable[[], dict[str, Any] | None] | None = None
+
+_UNHANDLED_5XX_WINDOW_SECONDS = 86400.0
+_UNHANDLED_5XX_MAXLEN = 4096
+_unhandled_5xx_lock = threading.Lock()
+_unhandled_5xx_timestamps: deque[float] = deque(maxlen=_UNHANDLED_5XX_MAXLEN)
+
+
+def _prune_unhandled_5xx_locked(now: float) -> None:
+    cutoff = now - _UNHANDLED_5XX_WINDOW_SECONDS
+    while _unhandled_5xx_timestamps and _unhandled_5xx_timestamps[0] < cutoff:
+        _unhandled_5xx_timestamps.popleft()
+
+
+def record_unhandled_5xx(now: float | None = None) -> None:
+    """记录一次未捕获 500 INTERNAL_ERROR 时间戳（纯内存有界滑窗，零 DB 访问、零跨层依赖）。"""
+    ts = time.monotonic() if now is None else float(now)
+    with _unhandled_5xx_lock:
+        _unhandled_5xx_timestamps.append(ts)
+        _prune_unhandled_5xx_locked(ts)
+
+
+def count_unhandled_5xx_24h(now: float | None = None) -> int:
+    """返回近 24 小时未捕获 500 计数（O(1) 均摊惰性清理，排除 409/503 业务忙）。"""
+    ts = time.monotonic() if now is None else float(now)
+    with _unhandled_5xx_lock:
+        _prune_unhandled_5xx_locked(ts)
+        return len(_unhandled_5xx_timestamps)
+
+
+def reset_unhandled_5xx_stats() -> None:
+    """清空未捕获 500 滑窗计数（用于测试隔离）。"""
+    with _unhandled_5xx_lock:
+        _unhandled_5xx_timestamps.clear()
 
 
 def register_unknown_error_logger(fn: Callable[..., Any] | None) -> None:
@@ -151,6 +187,7 @@ def http_error_handler(request: Request, exc: Exception) -> JSONResponse:
             },
             headers={"Retry-After": "3"},
         )
+    record_unhandled_5xx()
     logger.error("Unhandled exception rid=%s", rid or "-", exc_info=True)
     info = lookup_error("INTERNAL_ERROR", fallback_message="服务器内部错误")
     return JSONResponse(

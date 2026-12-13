@@ -1044,7 +1044,9 @@ function tmdbTracked(item: TMDBBrief): boolean {
             />
             <button
               type="button"
-              class="absolute right-3 top-3 z-10 rounded-full bg-[hsl(var(--card)/0.8)] p-1.5 text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))] cursor-pointer"
+              aria-label="关闭"
+              title="关闭"
+              class="absolute right-3 top-3 z-20 rounded-full bg-[hsl(var(--card)/0.85)] p-1.5 text-[hsl(var(--muted-foreground))] shadow-sm transition hover:bg-[hsl(var(--card))] hover:text-[hsl(var(--foreground))] cursor-pointer"
               @click="detailItem = null"
             >
               <X class="h-4 w-4" />

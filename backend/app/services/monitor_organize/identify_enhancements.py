@@ -74,7 +74,7 @@ def run_ai_stage_with_copy_guard(
             for attr in (
                 "media_type", "tmdb_id", "title", "year", "season", "episode",
                 "is_pack", "is_variety", "stage", "confidence", "needs_confirm",
-                "details", "candidates", "reason",
+                "details", "candidates", "reason", "ai_verified_tmdb_score",
             ):
                 setattr(result, attr, getattr(trial, attr))
         else:

@@ -615,12 +615,22 @@ def extract_openai_error_detail(response: requests.Response) -> str:
                     detail = val.strip()
                     break
     elif raw_text and not raw_text.lstrip().startswith("<"):
-        # 非 HTML 短文本（如纯文本网关错误）安全截断
         detail = re.sub(r"\s+", " ", raw_text)[:180]
     detail = mask_secrets(detail).strip()
-    if len(detail) > 220:
-        detail = detail[:220] + "..."
-    return detail
+    return (detail[:220] + "...") if len(detail) > 220 else detail
+
+
+def _format_ai_http_error(status_code: int, detail: str = "") -> str:
+    low = str(detail or "").lower()
+    if status_code == 402 or "insufficient balance" in low or "insufficient_balance" in low or "quota" in low and status_code == 429:
+        return "API 账户余额不足或额度已用尽（HTTP 402/429），请前往服务商控制台充值后重试"
+    if status_code == 401:
+        return "API Key 无效或已过期（HTTP 401），请重新检查并保存密钥"
+    if status_code == 403:
+        return "API Key 无当前模型访问权限或被接口拦截（HTTP 403）"
+    if status_code == 429:
+        return "AI 接口请求过于频繁（HTTP 429），请稍后再试"
+    return f"网关返回 HTTP {status_code}：{detail}" if detail else f"网关返回 HTTP {status_code}（请检查 API Key、模型名与接口权限）"
 
 
 def _needs_responses_endpoint(status_code: int, err_lower: str, base_url: str) -> bool:
@@ -1133,8 +1143,7 @@ def post_openai_compatible(
                 break
             if not retried:
                 break
-        suffix = f"：{meta['error_detail']}" if meta["error_detail"] else "（请检查 API Key、模型名与接口权限）"
-        return None, f"网关返回 HTTP {meta['status_code']}{suffix}"
+        return None, _format_ai_http_error(int(meta["status_code"] or 0), str(meta.get("error_detail") or ""))
 
     def _call_responses(
         *,
@@ -1209,8 +1218,7 @@ def post_openai_compatible(
                 break
             if not retried:
                 break
-        suffix = f"：{meta['error_detail']}" if meta["error_detail"] else "（请检查 API Key、模型名与接口权限）"
-        return None, f"网关返回 HTTP {meta['status_code']}{suffix}"
+        return None, _format_ai_http_error(int(meta["status_code"] or 0), str(meta.get("error_detail") or ""))
 
     url = f"{safe_base}/chat/completions"
     payload: dict[str, Any] = {
@@ -1322,17 +1330,11 @@ def post_openai_compatible(
                 break
         break
 
-    suffix = f"：{meta['error_detail']}" if meta["error_detail"] else "（请检查 API Key、模型名与接口权限）"
-    return None, f"网关返回 HTTP {meta['status_code']}{suffix}", meta
+    return None, _format_ai_http_error(int(meta["status_code"] or 0), str(meta.get("error_detail") or "")), meta
 
 
 def _post_chat_completions(
-    cfg: AIConfig,
-    messages: list[dict[str, str]],
-    *,
-    temperature: float = 0.0,
-    max_tokens: int = DEFAULT_MAX_TOKENS,
-    use_response_format: bool = True,
+    cfg: AIConfig, messages: list[dict[str, str]], *, temperature: float = 0.0, max_tokens: int = DEFAULT_MAX_TOKENS, use_response_format: bool = True,
 ) -> tuple[requests.Response | None, str]:
     """保留旧内部签名兼容；新逻辑统一走 `post_openai_compatible`。"""
     try:
@@ -1340,16 +1342,8 @@ def _post_chat_completions(
     except ValueError as exc:
         return None, str(exc)
     url = f"{safe_base}/chat/completions"
-    headers = {
-        "Authorization": f"Bearer {cfg.api_key}",
-        "Content-Type": "application/json",
-    }
-    payload: dict[str, Any] = {
-        "model": cfg.model,
-        "messages": messages,
-        "temperature": temperature,
-        "max_tokens": max_tokens,
-    }
+    headers = {"Authorization": f"Bearer {cfg.api_key}", "Content-Type": "application/json"}
+    payload: dict[str, Any] = {"model": cfg.model, "messages": messages, "temperature": temperature, "max_tokens": max_tokens}
     if use_response_format:
         payload["response_format"] = {"type": "json_object"}
     try:
@@ -1357,10 +1351,8 @@ def _post_chat_completions(
     except Exception as exc:
         logger.warning("AI chat/completions 请求失败：%s", exc)
         return None, "请求失败：无法连接目标接口（请检查地址、网络或超时设置）"
-
     if 300 <= response.status_code < 400:
         return None, f"目标接口返回重定向 HTTP {response.status_code}（安全策略已禁止自动跳转）"
-
     if use_response_format and response.status_code == 400 and "response_format" in (response.text or "").lower():
         payload.pop("response_format", None)
         try:
@@ -1368,7 +1360,6 @@ def _post_chat_completions(
         except Exception as exc:
             logger.warning("AI chat/completions 重试失败：%s", exc)
             return None, "重试请求失败：无法连接目标接口"
-
     return response, ""
 
 

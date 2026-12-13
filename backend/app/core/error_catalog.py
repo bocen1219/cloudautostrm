@@ -39,6 +39,35 @@ _EXPLICIT_CATALOG: dict[str, dict[str, Any]] = {
         retryable=True,
         doc="ops/db-busy",
     ),
+    "OPENLIST_DRIVE_PLUGIN_DISABLED": _entry(
+        "OpenList 边缘网盘驱动未启用",
+        "需在部署环境变量开启 ENABLE_OPENLIST_DRIVE_PLUGIN=1，并在「插件扩展 → 官方内建扩展模块」打开 OpenList 边缘网盘驱动卡片。",
+    ),
+    "OPENLIST_SELF_MOUNT_LOOP": _entry(
+        "检测到指向 cloudautostrm 自身的 WebDAV/302 地址",
+        "会导致无限套娃死锁，请填写外部独立的 OpenList 服务地址（通常为 :5244）。",
+    ),
+    "OPENLIST_LOOP_DETECTED": _entry(
+        "OpenList 返回的直链回指本实例，已阻断自挂载回环",
+        "请检查 OpenList 中该挂载是否指向了本系统的 /dav/ 或 /dl2/ 地址，改为挂载原始网盘或存储。",
+    ),
+    "OPENLIST_ROOT_FORBIDDEN": _entry(
+        "OpenList 账号禁止绑定聚合根目录 /",
+        "请在挂载目录选择器中点选具体子目录（如 /pikpak/影视），避免把聚合了多个网盘的总根重复扫描入库。",
+    ),
+    "OPENLIST_CROSS_ORIGIN_TOKEN_REQUIRED": _entry(
+        "更换 OpenList 地址后必须重新填写凭据",
+        "为防止凭据被发送到其他服务器，跨源修改地址时旧令牌与密码已清空，请重新填写令牌或只读子账号密码。",
+    ),
+    "OPENLIST_ROLE_FORBIDDEN": _entry(
+        "OpenList 边缘网盘仅支持独立账号角色",
+        "OpenList 挂载盘不能设为主号/子号池成员，也不能作为 CAS 秒传写入目标，请保持「独立账号」。",
+    ),
+    "DRIVE_ACCOUNT_ROLE_FORBIDDEN": _entry(
+        "纯秒传灾备盘或只读播放子号不可用于当前入库/监控/离线场景",
+        "请改选主力盘账号，或先前往「网盘账号」将该账号角色切换为主力盘后再试。",
+        retryable=False,
+    ),
     "TEMPLATE_BUILTIN_READONLY": _entry(
         "内置官方模板为只读，不允许删除",
         "您可以直接实例化该模板，或基于已有任务另存为自定义模板后再编辑/删除。",
@@ -143,6 +172,11 @@ _EXPLICIT_CATALOG: dict[str, dict[str, Any]] = {
     "FILE_MANAGER_SEARCH_COOLDOWN": _entry(
         "云端实时搜索冷却中，请稍后再试",
         "为防止触发网盘接口限流或验证码，同账号云端实时搜索限每 5 秒 1 次；默认本地目录缓存搜索无任何冷却限制。",
+        retryable=True,
+    ),
+    "FILE_MANAGER_DRIVE_ERROR": _entry(
+        "网盘目录实时读取失败",
+        "请确认网盘账号登录凭证仍有效（必要时前往「网盘账号」重新扫码或短信登录），或避开风控冷却期后重试。",
         retryable=True,
     ),
     "VALIDATION_ERROR": _entry(
@@ -596,6 +630,7 @@ _KNOWN_CODES: tuple[str, ...] = (
     "KEYWORD_SUB_NAME_REQUIRED",
     "KEYWORD_SUB_NOT_FOUND",
     "LAST_ADMIN_PROTECTED",
+    "LEARNED_ALIAS_NOT_FOUND",
     "LIBRARY_HEALTH_JOB_NOT_FOUND",
     "LIBRARY_REPAIR_ALREADY_ROLLED_BACK",
     "LIBRARY_REPAIR_INVALID_TARGET_DIR",

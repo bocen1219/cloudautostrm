@@ -1073,16 +1073,14 @@ class Pan123Adapter(BaseCloudDriveAdapter):
         return False
 
     def extract_url(self, url: str) -> Tuple[Optional[str], str, Any, List]:
-        share_key = None
-        passcode = ""
-        pdir_fid: Any = 0
-        paths: List[Dict[str, str]] = []
+        """解析 123 云盘分享链接（保留短链 UserID 域名解析，核心字段委托单一真相源 extract_share_url_for_adapter）。"""
+        from app.services.resource_share_identity import extract_share_url_for_adapter, sanitize_share_url
 
-        raw_url = str(url or "").strip()
+        raw_url = sanitize_share_url(url)
         parsed = urlparse(raw_url)
         netloc = str(parsed.netloc or "").strip().lower()
         short_match = re.search(r"^/(?:s|ps)/([^/?#]+)", parsed.path or "")
-        if parsed.scheme and short_match and re.fullmatch(r"(?:www\.)?(?:123865|123912|123684|123pan)\.(?:com|cn)", netloc):
+        if parsed.scheme and short_match and re.fullmatch(r"(?:www\.)?(?:123865|123864|123912|123684|123685|123952|123592|123565|123242|123pan)\.(?:com|cn)", netloc):
             short_share_key = short_match.group(1).split(".")[0]
             try:
                 resp = self._session.get(
@@ -1091,40 +1089,25 @@ class Pan123Adapter(BaseCloudDriveAdapter):
                     headers={
                         "User-Agent": self.WEB_USER_AGENT,
                         "Accept": "application/json, text/plain, */*",
-                        "Referer": raw_url,
+                        "Referer": f"{parsed.scheme}://{parsed.netloc}{parsed.path}",
                     },
                     timeout=15,
                 )
                 share_key_data = resp.json()
                 user_id = ((share_key_data.get("info") or {}).get("data") or {}).get("UserID")
                 if user_id:
-                    suffix = ""
-                    if parsed.query:
-                        suffix += f"?{parsed.query}"
+                    suffix = f"?{parsed.query}" if parsed.query else ""
                     if parsed.fragment:
                         suffix += f"#{parsed.fragment}"
                     raw_url = f"https://{user_id}.share.123pan.cn/123pan/{short_share_key}{suffix}"
                     parsed = urlparse(raw_url)
             except Exception as e:
                 logger.warning(f"[123pan] resolve share uid failed: url={raw_url} err={e}")
-                logger.warning(f"[123pan] resolve share redirect failed: url={raw_url} err={e}")
         if parsed.scheme and parsed.netloc:
-            self._share_base = f"{parsed.scheme}://{parsed.netloc}"
-        qs = parse_qs(parsed.query or "")
-        passcode = (qs.get("pwd") or qs.get("passcode") or [""])[0] or ""
-
-        m = re.search(r"/(?:s|123pan)/([^/?#]+)", parsed.path or "")
-        if m:
-            share_key = m.group(1)
-            share_key = share_key.split(".")[0]
-
-        frag = parsed.fragment or ""
-        mfrag = re.search(r"(?:^|/)list/share/(\d+)", frag)
-        if mfrag:
-            try:
-                pdir_fid = int(mfrag.group(1))
-            except Exception:
-                pdir_fid = 0
+            self._share_base = f"{parsed.scheme}://{parsed.netloc}" if re.search(r"\.share\.(?:123pan|123865|123864|123684|123685|123952|123912|123592|123565|123242)\.(?:com|cn)$", parsed.netloc.lower()) else "https://www.123pan.cn"
+        share_key, passcode, pdir_fid, paths = extract_share_url_for_adapter(
+            raw_url, drive_type="123", default_pdir_fid=0, pdir_fid_as_int=True
+        )
         self._last_share_key = share_key or ""
         if self._debug:
             logger.debug(f"[123pan] extract_url: base={self._share_base} share_key={share_key} pwd_present={'Y' if bool(passcode) else 'N'}")

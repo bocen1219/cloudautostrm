@@ -1,4 +1,4 @@
-const CACHE_NAME = 'cloudautostrm-shell-v3.0.0-r6';
+const CACHE_NAME = 'cloudautostrm-shell-v3.2.0-r17';
 const PRECACHE_URLS = [
   '/',
   '/offline.html',

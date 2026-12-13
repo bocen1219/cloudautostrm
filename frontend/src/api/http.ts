@@ -3,7 +3,12 @@ import axios, { type AxiosError, type AxiosInstance, type AxiosRequestConfig } f
 import { useAuthStore } from '@/stores/auth'
 import router from '@/router'
 import { useToast } from '@/composables/useToast'
-import { buildDiagnosticText, ensureErrorCatalogLoaded, resolveCatalogEntry } from '@/lib/errorCatalog'
+import { ensureErrorCatalogLoaded, resolveCatalogEntry } from '@/lib/errorCatalog'
+import {
+  buildTroubleshootingSummary,
+  recordFailure,
+  type FailureStatus,
+} from '@/lib/troubleshootingSnapshot'
 
 const { toast } = useToast()
 
@@ -160,14 +165,35 @@ export function createHttpClient(): AxiosInstance {
         data?.rid ||
         (error.response?.headers?.['x-request-id'] as string | undefined) ||
         null
-      const diagText = buildDiagnosticText({
+      const reqBaseUrl = originalConfig?.baseURL ?? instance.defaults.baseURL
+      const failureStatus: FailureStatus =
+        typeof status === 'number'
+          ? status
+          : isRequestTimeout(error)
+            ? 'TIMEOUT'
+            : 'NETWORK_ERR'
+      const shouldRecordFailure =
+        !isRequestCanceled(error) && !(status === 401 && silentToast)
+      if (shouldRecordFailure) {
+        recordFailure({
+          method: originalConfig?.method,
+          url: originalConfig?.url,
+          baseURL: reqBaseUrl,
+          params: originalConfig?.params,
+          status: failureStatus,
+          code: data?.code,
+          rid,
+        })
+      }
+      const diagText = buildTroubleshootingSummary({
         code: data?.code,
-        message: data?.message || catEntry?.message || error.message,
-        hint: hintText,
+        status: failureStatus,
         rid,
-        status,
-        url: originalConfig?.url || '',
-        user: auth.user?.username || null,
+        method: originalConfig?.method,
+        url: originalConfig?.url,
+        baseURL: reqBaseUrl,
+        params: originalConfig?.params,
+        maxRecent: 5,
       })
 
       if (status === 403) {

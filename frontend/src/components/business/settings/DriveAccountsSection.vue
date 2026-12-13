@@ -76,6 +76,7 @@ import {
 import { fetchOperationLogs, type OperationLogItem } from '@/api/opsCenter'
 import { useQueryClient } from '@tanstack/vue-query'
 import { useToast } from '@/composables/useToast'
+import { useUiPreferences } from '@/composables/useUiPreferences'
 import { useAuthStore } from '@/stores/auth'
 import { DRIVE_ACCOUNT_WRITE, TASK_READ } from '@/constants/permissions'
 import { parseAuthChallenge, extractErrorMessage, supportsDriveSignIn, supportsFullQrcodeAuth, supportsQrcodeAuth, supportsSmsLoginAuth, supportsTvQrcodeAuth } from '@/lib/driveAuth'
@@ -96,6 +97,7 @@ import type { BulkDriveProbeStatus, DriveAccountItem, DriveAccountAuthChallenge,
 
 const router = useRouter()
 const { toast } = useToast()
+const { prefs: uiPrefs, syncedFromServer: uiPrefsSynced, patchPrefs: patchUiPrefs } = useUiPreferences()
 const queryClient = useQueryClient()
 const auth = useAuthStore()
 const canWrite = computed(() => auth.permissions.includes(DRIVE_ACCOUNT_WRITE))
@@ -391,12 +393,43 @@ onBeforeUnmount(() => {
 const driveTypesList = computed(() => driveTypes.value || [])
 const accountList = computed(() => accounts.value || [])
 
+function resolveHydratedDriveViewMode(raw: unknown, accountCount: number): { locked: boolean; mode: 'cards' | 'table' } {
+  const val = String(raw || '').trim().toLowerCase()
+  if (val === 'manual:cards') return { locked: true, mode: 'cards' }
+  if (val === 'manual:table' || val === 'table') return { locked: true, mode: 'table' }
+  // 兼容 v3.0.0 默认落库的 "cards" / "auto" / ""：未显式锁定，保留 >=12 账号自动表格体验
+  return { locked: false, mode: accountCount >= 12 ? 'table' : 'cards' }
+}
+
+// 切号复位本地手动锁定标记，等待新账号偏好水合
+watch(
+  () => auth.user?.id ?? null,
+  (uid, prev) => {
+    if (prev !== undefined && uid !== prev) {
+      userChoseView.value = false
+      viewMode.value = accountList.value.length >= 12 ? 'table' : 'cards'
+    }
+  },
+)
+
+// 服务端 UI 偏好水合（严禁触发回写 PATCH）
+watch(
+  () => [uiPrefsSynced.value, uiPrefs.drive_view_mode] as const,
+  ([synced, remoteMode]) => {
+    if (!synced) return
+    const resolved = resolveHydratedDriveViewMode(remoteMode, accountList.value.length)
+    userChoseView.value = resolved.locked
+    viewMode.value = resolved.mode
+  },
+  { immediate: true },
+)
+
 // 超过 12 个账号时自动切至紧凑表格视图（仍允许用户随时手动切回卡片）
 watch(
   () => accountList.value.length,
   (len) => {
-    if (!userChoseView.value && len >= 12) {
-      viewMode.value = 'table'
+    if (!userChoseView.value) {
+      viewMode.value = len >= 12 ? 'table' : 'cards'
     }
   },
   { immediate: true },
@@ -414,6 +447,7 @@ const availableGroups = computed(() => {
 function setViewMode(mode: 'cards' | 'table') {
   userChoseView.value = true
   viewMode.value = mode
+  void patchUiPrefs({ drive_view_mode: mode === 'table' ? 'manual:table' : 'manual:cards' })
 }
 
 function toggleSelectAccount(id: number) {
@@ -1584,6 +1618,13 @@ async function saveScheduler() {
                 <div class="min-w-0">
                   <div class="flex flex-wrap items-center gap-1">
                     <span class="truncate max-w-[160px] font-semibold text-[hsl(var(--foreground))]">{{ account.name }}</span>
+                    <span
+                      v-if="account.account_role === 'cas_backup'"
+                      class="rounded-full border border-emerald-500/35 bg-emerald-500/12 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700 dark:text-emerald-300"
+                      title="纯秒传灾备盘：仅接收 CAS 秒传与 302 灾备播放，禁止被追剧任务选中"
+                    >
+                      秒传灾备盘
+                    </span>
                     <span v-if="account.is_default" class="rounded-full bg-amber-400/15 px-1.5 py-0.5 text-[10px] text-amber-600 dark:text-amber-400">默认</span>
                     <span
                       v-if="account.account_group"
@@ -1756,6 +1797,13 @@ async function saveScheduler() {
                   class="inline-flex shrink-0 items-center rounded-full border border-amber-500/40 bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-700 dark:text-amber-300"
                 >
                   {{ account.dl2_quota_exhausted ? '日配额满' : `冷却 ${account.dl2_cooldown_remaining_s || 0}s` }}
+                </span>
+                <span
+                  v-if="account.account_role === 'cas_backup'"
+                  class="inline-flex shrink-0 items-center rounded-full border border-emerald-500/35 bg-emerald-500/12 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700 dark:text-emerald-300"
+                  title="纯秒传灾备盘：仅接收 CAS 秒传与 302 灾备播放，禁止被追剧任务选中"
+                >
+                  秒传灾备盘
                 </span>
                 <span
                   v-if="account.is_default"

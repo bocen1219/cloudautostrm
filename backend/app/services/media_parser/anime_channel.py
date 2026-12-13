@@ -2,11 +2,17 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import re
 
 import anitopy
 
+from app.services.media_parser._dirty_dict import (
+    DIRTY_CJK_NOISE_TOKENS,
+    EXTRA_ANIME_SUBGROUP_HINTS,
+    has_substantive_outside_title,
+)
 from app.services.media_parser._edition_and_disc import (
     extract_explicit_edition,
     rescue_short_numeric_anime_title,
@@ -23,6 +29,7 @@ from app.services.media_parser.normalizers import (
 from app.services.media_parser.types import ParsedMedia, strip_known_media_ext
 from app.services.media_parser.words_bridge import extract_embedded_meta_tag, strip_embedded_meta_tags
 
+logger = logging.getLogger(__name__)
 _MAX_PARSE_LEN = 512
 
 _RE_BRACKET_BLOCK = re.compile(r"\[([^\]]{1,80})\]|【([^】]{1,80})】")
@@ -59,19 +66,23 @@ _RE_BRACKET_EP = re.compile(
 )
 _RE_BRACKET_SE = re.compile(r"^[Ss](\d{1,2})[\s._\-]*[Ee](\d{1,4})(?:[-~][Ee]?(\d{1,4}))?$")
 _RE_BRACKET_SEASON = re.compile(r"^(?:[Ss](\d{1,2})|Season\s*(\d{1,2})|第\s*([0-9一二两三四五六七八九十]{1,3})\s*季)$", re.I)
-_RE_ANIME_CATEGORY_TAGS = frozenset(
-    {
-        "国漫", "日漫", "日番", "新番", "动漫", "动画", "番剧", "剧场版", "ova", "oad", "sp",
-        "bdrip", "webrip", "web-dl", "baha", "big5", "chs", "cht", "chs&cht", "cht&chs",
-        "gb", "jpn", "简日", "繁日", "简繁", "简繁日", "中字", "内封", "内嵌", "双语", "国语", "日语",
-        "1080p", "2160p", "720p", "4k", "hevc", "avc", "x265", "x264", "h265", "h264", "10bit", "8bit",
-        "aac", "flac", "opus", "ddp", "hdr", "dv", "sdr", "mp4", "mkv", "fin", "end", "complete",
-    }
+_RE_ANIME_CATEGORY_TAGS = (
+    frozenset(
+        {
+            "国漫", "日漫", "日番", "新番", "动漫", "动画", "番剧", "剧场版", "ova", "oad", "sp",
+            "bdrip", "webrip", "web-dl", "baha", "big5", "chs", "cht", "chs&cht", "cht&chs",
+            "gb", "jpn", "简日", "繁日", "简繁", "简繁日", "中字", "内封", "内嵌", "双语", "国语", "日语",
+            "1080p", "2160p", "720p", "4k", "hevc", "avc", "x265", "x264", "h265", "h264", "10bit", "8bit",
+            "aac", "flac", "opus", "ddp", "hdr", "dv", "sdr", "mp4", "mkv", "fin", "end", "complete",
+        }
+    )
+    | DIRTY_CJK_NOISE_TOKENS
 )
 _RE_SUBGROUP_HINTS = (
     "字幕", "sub", "raws", "team", "studio", "house", "ani", "lolihouse", "vcb", "sakurato",
     "lilith", "mingy", "bean", "kitauji", "sweet", "nc-raws", "gm-team", "轻之国度", "幻樱",
     "喵萌", "极影", "诸神", "澄空", "雪飘", "漫猫", "爱恋", "动漫国", "悠哈", "天月", "北宇治",
+    *EXTRA_ANIME_SUBGROUP_HINTS,
 )
 _RE_TECH_ONLY_SEGMENT = re.compile(
     r"^(?:(?:4k|8k|2160p|1080[pi]|720[pi]|480p|uhd|web[\s._\-]*dl|webrip|bdrip|bluray|remux|"
@@ -116,11 +127,18 @@ def is_anime(file_name: str, parent_dir: str = "") -> bool:
     if len(brackets) >= 3:
         return True
 
-    # 行首字幕组方括号且后有片名
-    if _RE_LEADING_ANIME_BRACKET.match(base) and brackets:
+    # 行首字幕组方括号且后有实质片名（[P0-1]: 外部仅剩年份/分辨率/集号时交给视频通道防误拆与 anitopy 崩溃）
+    first_m = _RE_LEADING_ANIME_BRACKET.match(base)
+    if first_m and brackets:
         first = brackets[0].strip()
         after = _RE_BRACKET_BLOCK.sub("", base, count=1).strip(" ._-")
-        if after and first and not _RE_BRACKET_YEAR.fullmatch(first) and not _RE_TECH_ONLY_SEGMENT.fullmatch(first):
+        if (
+            after
+            and first
+            and not _RE_BRACKET_YEAR.fullmatch(first)
+            and not _RE_TECH_ONLY_SEGMENT.fullmatch(first)
+            and has_substantive_outside_title(base, first_m.start(), first_m.end())
+        ):
             return True
 
     # 番剧强特征标签（CHS&CHT / BIG5 / Baha / 新番 / 第N话 / 尾部 [01]）
@@ -148,6 +166,21 @@ def _is_group_or_tag_segment(seg: str, idx: int) -> bool:
     return False
 
 
+_RE_KANA = re.compile(r"[\u3040-\u30ff]")
+_RE_CJK_LEAD_LATIN_TAIL = re.compile(r"^([\u4e00-\u9fff][^A-Za-z]*?[\u4e00-\u9fff!！?？]?)\s+([A-Za-z][A-Za-z0-9 :'!.\-]*[A-Za-z0-9!.])$")
+_RE_ANIME_TITLE_RESIDUE = re.compile(
+    r"\s*第\s*[0-9一二两三四五六七八九十百千零〇]{1,6}\s*[集话話]|\s*\d{2,3}\s*帧|\s+(?:MP4|MKV)\b|\s*[-－]\s*(?:OVA|OAD)\s*$",
+    re.IGNORECASE,
+)
+
+
+def _polish_anime_title(title: str) -> str:
+    """anitopy 标题尾部残留（集号/帧率/容器/OVA 尾缀/新番前缀）二次清洗。"""
+    s = strip_anime_release_prefixes(title)
+    s = _RE_ANIME_TITLE_RESIDUE.sub(" ", s)
+    return re.sub(r"\s+", " ", s).strip(" ._-[]【】()")
+
+
 def _split_bilingual_title(title: str) -> tuple[str, str]:
     """拆分 `葬送的芙莉莲 / Sousou no Frieren` 等双语动漫标题，保留中文为主名。"""
     s = str(title or "").strip(" ._-/\\|")
@@ -158,9 +191,15 @@ def _split_bilingual_title(title: str) -> tuple[str, str]:
         if len(parts) >= 2:
             cjk = [p for p in parts if _RE_CJK.search(p)]
             non_cjk = [p for p in parts if not _RE_CJK.search(p)]
+            kana = [p for p in cjk if _RE_KANA.search(p)]
+            if kana and len(kana) < len(cjk):  # 日文原名含假名：优先保留无假名的中文名
+                cjk = [p for p in cjk if not _RE_KANA.search(p)]
+                non_cjk = kana + non_cjk
             if cjk and non_cjk:
                 return cjk[0], non_cjk[0]
             return parts[0], parts[1]
+    if m_mix := _RE_CJK_LEAD_LATIN_TAIL.match(s):  # `企鹅人 The Penguin` 中英混排无分隔符
+        return m_mix.group(1).strip(), m_mix.group(2).strip()
     return s, ""
 
 
@@ -359,10 +398,15 @@ def parse_anime_name(file_name: str, *, parent_dir: str = "") -> ParsedMedia:
         return multi_hit
 
     # 2. 走纯 Python anitopy 解析（先取明确正片集号，再结合位置守卫判定花絮/特别篇，防误杀《迷宫饭》Menu 1..24 等单集标题）
-    parsed_map = anitopy.parse(work) or {}
+    try:
+        parsed_map = anitopy.parse(work) or {}
+    except Exception as exc:
+        logger.debug("anitopy.parse failed work=%r err=%s", work, exc)
+        parsed_map = {}
     raw_title = str(parsed_map.get("anime_title") or "").strip()
     raw_title = _RE_NOISE_RESIDUE.sub(" ", raw_title)
     raw_title = re.sub(r"\s+", " ", raw_title).strip(" ._-[]【】()")
+    raw_title = _polish_anime_title(raw_title) or raw_title
 
     season: int | None = None
     has_explicit_season = False
@@ -381,6 +425,10 @@ def parse_anime_name(file_name: str, *, parent_dir: str = "") -> ParsedMedia:
         has_explicit_season = True
 
     clean_title, alt_title = _split_bilingual_title(raw_title)
+    clean_title, split_season = _extract_season_from_anime_title(clean_title)
+    if split_season is not None and season is None:
+        season = split_season
+        has_explicit_season = True
 
     ep_start, ep_end = _parse_anitopy_episode(parsed_map.get("episode_number"))
     # 保护两位数字片名（86 / 24）防 anitopy 吞标题或误把片名当集号
@@ -422,6 +470,11 @@ def parse_anime_name(file_name: str, *, parent_dir: str = "") -> ParsedMedia:
         yv = int(str(raw_year))
         if 1900 <= yv <= 2099:
             year = yv
+    if year is None and clean_title:
+        m_tail_y = re.match(r"^(.+?)\s+((?:19|20)\d{2})$", clean_title)
+        if m_tail_y and m_tail_y.group(1).strip():
+            clean_title = m_tail_y.group(1).strip()
+            year = int(m_tail_y.group(2))
 
     anime_type = str(parsed_map.get("anime_type") or "").upper()
     if any(k in anime_type for k in ("OVA", "OAD", "SP", "SPECIAL")) and not has_positive_se:

@@ -790,7 +790,14 @@ def get_dl302_cas_task_summaries_batch(account_ids: list[int], db) -> dict[int, 
     if not rows:
         return {}
     try:
-        tasks = core_client.list_cas_tasks(drive_type="", account="", limit=200, latest_per_account=True)
+        tasks = core_client.list_cas_tasks(
+            drive_type="",
+            account="",
+            limit=200,
+            latest_per_account=True,
+            include_detail=False,
+            db=db,
+        )
     except Exception as exc:
         logger.debug("批量查询自研 CAS 任务摘要失败 account_ids=%s err=%s", clean_ids, exc)
         return {}

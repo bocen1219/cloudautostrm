@@ -1023,7 +1023,7 @@ def derive_episode_key(
 
     from app.services.library_episode_dedup import extract_episode_signature
 
-    sig = extract_episode_signature(filename)
+    sig = extract_episode_signature(filename, task_tmdb_title=str(taskname or ""), media_type=mt)
     part = str(sig.get("part") or "").strip()
     version = str(sig.get("version") or "").strip()
     suffix = ""

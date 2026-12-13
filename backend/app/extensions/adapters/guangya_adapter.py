@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 from __future__ import annotations
 
+import html
 import json
 import logging
 import re
@@ -64,11 +65,11 @@ def _extract_items(payload: Any) -> list[dict[str, Any]]:
         return [item for item in data if isinstance(item, dict)]
     if not isinstance(data, dict):
         return []
-    for key in ("list", "items", "records", "rows", "fileList", "files"):
+    for key in ("list", "items", "records", "rows", "fileList", "file_list", "files", "resList", "res_list"):
         value = data.get(key)
         if isinstance(value, list):
             return [item for item in value if isinstance(item, dict)]
-    for key in ("list", "items", "records", "rows"):
+    for key in ("list", "items", "records", "rows", "fileList", "file_list", "resList", "res_list"):
         value = payload.get(key) if isinstance(payload, dict) else None
         if isinstance(value, list):
             return [item for item in value if isinstance(item, dict)]
@@ -76,14 +77,14 @@ def _extract_items(payload: Any) -> list[dict[str, Any]]:
 
 
 def _extract_items_strict(payload: Any) -> list[dict[str, Any]]:
-    """严格提取光鸭列表字段：缺有效 list 键或 data 为非预期类型时抛 ProtocolDriftError，不伪装空目录。"""
+    """严格提取光鸭列表字段：缺有效 list 键或 data 为非预期类型时抛 ProtocolDriftError，不伪装空目录（空分页 omitempty 且 total==0 除外）。"""
     from app.extensions.runtime.drive_op import ProtocolDriftError
 
     data = _extract_data(payload)
     if isinstance(data, list):
         return [item for item in data if isinstance(item, dict)]
     if isinstance(data, dict):
-        for key in ("list", "items", "records", "rows", "fileList", "files"):
+        for key in ("list", "items", "records", "rows", "fileList", "file_list", "files", "resList", "res_list"):
             if key in data:
                 value = data.get(key)
                 if isinstance(value, list):
@@ -93,8 +94,15 @@ def _extract_items_strict(payload: Any) -> list[dict[str, Any]]:
                     drive_type="guangya",
                     reason="invalid_items_type",
                 )
+        # 光鸭服务端 Go/Protobuf 序列化对空目录可能 omitempty 省去 list 键，仅返回 {"total": 0, ...} 或 {"page": ..., "hasMore": false}
+        total_raw = _deep_get(data, "total", "totalCount", "count")
+        has_more_raw = _deep_get(data, "hasMore", "hasNext", "more")
+        if (total_raw is not None and _to_int(total_raw, -1) == 0) or (
+            has_more_raw is False and any(k in data for k in ("page", "pageSize", "pageNo", "pageNum"))
+        ):
+            return []
     if isinstance(payload, dict):
-        for key in ("list", "items", "records", "rows"):
+        for key in ("list", "items", "records", "rows", "fileList", "file_list", "resList", "res_list"):
             if key in payload:
                 value = payload.get(key)
                 if isinstance(value, list):
@@ -105,7 +113,7 @@ def _extract_items_strict(payload: Any) -> list[dict[str, Any]]:
                     reason="invalid_items_type",
                 )
     raise ProtocolDriftError(
-        "光鸭云盘列目录响应缺少 list/items/records/rows/fileList/files 列表字段",
+        f"光鸭云盘列目录响应缺少 list/items/records/rows/fileList/files 列表字段（{_payload_summary(payload)}）",
         drive_type="guangya",
         reason="missing_items",
     )
@@ -128,6 +136,37 @@ def _to_int(value: Any, default: int = 0) -> int:
 
 def _clean_text(value: Any) -> str:
     return str(value or "").strip()
+
+
+def _normalize_phone_e164(phone: str) -> str:
+    """对齐 OpenList guangyapan 协议：大陆 11 位手机号规范为 '+86 1xxxxxxxxxx'。"""
+    raw = _clean_text(phone).replace(" ", "")
+    if not raw:
+        return ""
+    if raw.startswith("+"):
+        return f"+86 {raw[3:]}" if (raw.startswith("+86") and len(raw) > 3) else raw
+    digits = re.sub(r"\D+", "", raw)
+    if digits.startswith("86") and len(digits) > 11:
+        digits = digits[2:]
+    return f"+86 {digits}" if len(digits) == 11 else _clean_text(phone)
+
+
+def _parse_account_json(response: requests.Response, fallback: str) -> dict[str, Any]:
+    """解析光鸭 account 接口 JSON，4xx/5xx 或显式 error 时抛中文可读 RuntimeError 而非裸 HTTPError。"""
+    try:
+        payload = response.json()
+    except ValueError:
+        payload = None
+    if response.status_code >= 400 or (isinstance(payload, dict) and payload.get("error")):
+        err_msg = ""
+        if isinstance(payload, dict):
+            err_msg = _clean_text(
+                payload.get("error_description") or payload.get("message") or payload.get("msg") or payload.get("error")
+            )
+        raise RuntimeError(f"光鸭云盘：{err_msg or _clean_text((response.text or '')[:180]) or f'HTTP {response.status_code}'}")
+    if not isinstance(payload, dict):
+        raise RuntimeError(fallback)
+    return payload
 
 
 def _is_success(payload: Any) -> bool:
@@ -237,6 +276,7 @@ class GuangyaClientLite:
         self.refresh_token_value = _clean_text(refresh_token)
         self.token_expires_at: float | None = None
         self.device_id = _clean_text(device_id) or generate_did()
+        self.device_sign = f"wdi10.{self.device_id}{token_hex(16)}"
         self._throttle_fn = throttle_fn
         self._request_fn = request_fn
         self._on_token_refreshed = on_token_refreshed
@@ -266,7 +306,7 @@ class GuangyaClientLite:
 
     def _account_headers(self, *, with_auth: bool = False) -> dict[str, str]:
         headers = {
-            "accept": "*/*",
+            "accept": "application/json, text/plain, */*",
             "content-type": "application/json",
             "origin": self.WEB_ORIGIN,
             "referer": f"{self.WEB_ORIGIN}/",
@@ -276,7 +316,7 @@ class GuangyaClientLite:
             "x-device-id": self.device_id,
             "x-device-model": "chrome%2F147.0.0.0",
             "x-device-name": "PC-Chrome",
-            "x-device-sign": f"wdi10.{self.device_id}{token_hex(16)}",
+            "x-device-sign": self.device_sign,
             "x-net-work-type": "NONE",
             "x-os-version": "MacIntel",
             "x-platform-version": "1",
@@ -333,37 +373,34 @@ class GuangyaClientLite:
         return payload
 
     def login_sms_init(self, phone_number: str, captcha_token: str | None = None) -> dict[str, Any]:
+        e164 = _normalize_phone_e164(phone_number)
         body: dict[str, Any] = {
             "client_id": self.CLIENT_ID,
             "action": "POST:/v1/auth/verification",
             "device_id": self.device_id,
-            "meta": {"phone_number": phone_number},
+            "meta": {"username": e164, "phone_number": e164, "VERIFICATION_PHONE": e164},
         }
-        if captcha_token:
-            body["captcha_token"] = captcha_token
         headers = self._account_headers()
         headers["authorization"] = None
-        response = self._session.post(
-            f"{self.API_ACCOUNT}/shield/captcha/init",
-            headers=headers,
-            json=body,
-            timeout=20,
-        )
-        response.raise_for_status()
-        return response.json()
+        if captcha_token:
+            body["captcha_token"] = captcha_token
+            headers["x-captcha-token"] = captcha_token
+        response = self._session.post(f"{self.API_ACCOUNT}/shield/captcha/init", headers=headers, json=body, timeout=20)
+        return _parse_account_json(response, "光鸭云盘：初始化短信会话失败")
 
     def login_sms_send(self, phone_number: str, captcha_token: str, target: str = "ANY") -> dict[str, Any]:
+        e164 = _normalize_phone_e164(phone_number)
         headers = self._account_headers()
-        headers["x-captcha-token"] = captcha_token
+        if captcha_token:
+            headers["x-captcha-token"] = captcha_token
         headers["authorization"] = None
         response = self._session.post(
             f"{self.API_ACCOUNT}/auth/verification",
             headers=headers,
-            json={"phone_number": phone_number, "target": target, "client_id": self.CLIENT_ID},
+            json={"phone_number": e164, "target": target, "client_id": self.CLIENT_ID},
             timeout=20,
         )
-        response.raise_for_status()
-        return response.json()
+        return _parse_account_json(response, "光鸭云盘：发送短信验证码失败")
 
     def login_sms_verify(self, verification_id: str, verification_code: str) -> dict[str, Any]:
         headers = self._account_headers()
@@ -371,25 +408,20 @@ class GuangyaClientLite:
         response = self._session.post(
             f"{self.API_ACCOUNT}/auth/verification/verify",
             headers=headers,
-            json={
-                "verification_id": verification_id,
-                "verification_code": verification_code,
-                "client_id": self.CLIENT_ID,
-            },
+            json={"verification_id": verification_id, "verification_code": verification_code, "client_id": self.CLIENT_ID},
             timeout=20,
         )
-        response.raise_for_status()
-        return response.json()
+        return _parse_account_json(response, "光鸭云盘：短信验证码校验失败")
 
     def login_sms_signin(
         self,
         verification_code: str,
         verification_token: str,
         username: str,
-        captcha_token: str,
+        captcha_token: str = "",
     ) -> dict[str, Any]:
+        del captcha_token  # 对齐 OpenList guangyapan：/v1/auth/signin 不携带 verification 阶段的 x-captcha-token
         headers = self._account_headers()
-        headers["x-captcha-token"] = captcha_token
         headers["authorization"] = None
         response = self._session.post(
             f"{self.API_ACCOUNT}/auth/signin",
@@ -397,13 +429,12 @@ class GuangyaClientLite:
             json={
                 "verification_code": verification_code,
                 "verification_token": verification_token,
-                "username": username,
+                "username": _normalize_phone_e164(username),
                 "client_id": self.CLIENT_ID,
             },
             timeout=20,
         )
-        response.raise_for_status()
-        payload = response.json()
+        payload = _parse_account_json(response, "光鸭云盘：短信登录失败")
         access_token = _clean_text(payload.get("access_token"))
         if access_token:
             self.token = access_token
@@ -502,13 +533,8 @@ class GuangyaClientLite:
         headers = self._account_headers(with_auth=True)
         if not self.token:
             headers["authorization"] = None
-        response = self._session.post(
-            f"{self.API_ACCOUNT}/user/me",
-            headers=headers,
-            timeout=20,
-        )
-        response.raise_for_status()
-        return response.json()
+        response = self._session.get(f"{self.API_ACCOUNT}/user/me", headers=headers, timeout=20)
+        return _parse_account_json(response, "光鸭云盘：获取用户信息失败")
 
     def fs_files(
         self,
@@ -629,7 +655,7 @@ class GuangyaAdapter(BaseCloudDriveAdapter):
     DRIVE_TYPE = "guangya"
     DRIVE_NAME = "光鸭云盘"
     CONFIG_FORMAT = "kv"
-    supports_direct_link: bool = False
+    supports_direct_link: bool = True
     default_config = {
         "phone_number": "",
         "access_token": "",
@@ -769,25 +795,16 @@ class GuangyaAdapter(BaseCloudDriveAdapter):
         return f"{digits[:3]}****{digits[-4:]}"
 
     def _normalize_root_parent_id(self, fid: str | None) -> str | None:
-        if _clean_text(fid) in {"", "0", "/", "root"}:
-            return None
-        return _clean_text(fid)
+        return None if _clean_text(fid) in {"", "0", "/", "root"} else _clean_text(fid)
 
     def _normalize_output_fid(self, fid: Any) -> str:
-        value = _clean_text(fid)
-        return value or "0"
+        return _clean_text(fid) or "0"
 
     def _pick_item_id(self, item: dict[str, Any]) -> str:
-        return self._normalize_output_fid(
-            _deep_get(item, "fid", "fileId", "id", "resId")
-            or _deep_get(_extract_data(item), "fid", "fileId", "id", "resId")
-        )
+        return self._normalize_output_fid(_deep_get(item, "fid", "fileId", "id", "resId") or _deep_get(_extract_data(item), "fid", "fileId", "id", "resId"))
 
     def _pick_parent_id(self, item: dict[str, Any]) -> str:
-        return self._normalize_output_fid(
-            _deep_get(item, "parentId", "pdir_fid", "parent_id")
-            or _deep_get(_extract_data(item), "parentId", "pdir_fid", "parent_id")
-        )
+        return self._normalize_output_fid(_deep_get(item, "parentId", "pdir_fid", "parent_id") or _deep_get(_extract_data(item), "parentId", "pdir_fid", "parent_id"))
 
     def _pick_name(self, item: dict[str, Any]) -> str:
         value = _deep_get(item, "file_name", "fileName", "name", "title")
@@ -1022,11 +1039,15 @@ class GuangyaAdapter(BaseCloudDriveAdapter):
             raise RuntimeError("未登录或 Token 无效")
 
     def _try_user_info(self) -> dict[str, Any] | None:
+        if not self._client.token:
+            return None
         try:
             payload = self._client.user_info()
         except Exception as exc:
             logger.info("[guangya] user_info failed: %s", exc)
             return None
+        if isinstance(payload, dict) and _clean_text(payload.get("sub")):
+            return payload
         if not _is_success(payload):
             return None
         data = _extract_data(payload)
@@ -1111,14 +1132,65 @@ class GuangyaAdapter(BaseCloudDriveAdapter):
             adapter=self,
         )
 
-    def send_sms(self) -> Dict[str, Any]:
+    def start_sms_login(self, phone: str = "") -> Dict[str, Any]:
+        """发起光鸭云盘手机号短信验证码登录会话（不依赖 init()/no_login，适配新建与重登）。"""
+        target_phone = _clean_text(phone or self.config.get("phone_number"))
+        if not target_phone:
+            raise RuntimeError("请先填写光鸭云盘绑定的手机号")
+        self.config["phone_number"] = target_phone
+        # 清空旧令牌，避免被误判为已登录或带上失效 Bearer 头
+        self._client.token = ""
+        self._client.refresh_token_value = ""
+        self._client.token_expires_at = None
+        self._client._update_auth_header()
+        init_result = self._client.login_sms_init(target_phone)
+        captcha_token = _clean_text(_deep_get(init_result, "captcha_token", "captchaToken"))
+        if not captcha_token:
+            challenge_url = _clean_text(_deep_get(init_result, "url", "captcha_url"))
+            detail = "需要先完成人机验证" + (f": {challenge_url}" if challenge_url else "")
+            raise RuntimeError(detail)
+        self._auth_state = {
+            "method": "sms",
+            "phone_number": target_phone,
+            "captcha_token": captcha_token,
+            "target": "ANY",
+        }
+        return {
+            "mobile": self._mask_mobile(target_phone),
+            "raw_phone": target_phone,
+            "show_name": self._account_name,
+            "cooldown_seconds": 60,
+            "editable_phone": True,
+            "hint": "输入光鸭云盘绑定手机号，点击获取短信验证码即可直接登录。",
+        }
+
+    def send_sms(self, phone: str = "") -> Dict[str, Any]:
+        override_phone = _clean_text(phone)
+        if override_phone and (
+            not self._auth_state
+            or self._auth_state.get("method") != "sms"
+            or _clean_text(self._auth_state.get("phone_number")) != override_phone
+        ):
+            self.start_sms_login(phone=override_phone)
         if not self._auth_state or self._auth_state.get("method") != "sms":
             raise RuntimeError("短信会话已失效，请重新检测账号")
         phone_number = _clean_text(self._auth_state.get("phone_number"))
         captcha_token = _clean_text(self._auth_state.get("captcha_token"))
         if not phone_number or not captcha_token:
             raise RuntimeError("短信会话缺少必要参数，请重新检测账号")
-        payload = self._client.login_sms_send(phone_number, captcha_token, target=_clean_text(self._auth_state.get("target")) or "ANY")
+        try:
+            payload = self._client.login_sms_send(phone_number, captcha_token, target=_clean_text(self._auth_state.get("target")) or "ANY")
+        except RuntimeError as exc:
+            if "captcha" in str(exc).lower():
+                init_res = self._client.login_sms_init(phone_number, captcha_token=captcha_token)
+                new_ct = _clean_text(_deep_get(init_res, "captcha_token", "captchaToken"))
+                if new_ct:
+                    self._auth_state["captcha_token"] = new_ct
+                    payload = self._client.login_sms_send(phone_number, new_ct, target=_clean_text(self._auth_state.get("target")) or "ANY")
+                else:
+                    raise
+            else:
+                raise
         verification_id = _clean_text(_deep_get(payload, "verification_id", "verificationId"))
         if not verification_id:
             raise RuntimeError(_extract_message(payload, "发送短信验证码失败"))
@@ -1141,6 +1213,7 @@ class GuangyaAdapter(BaseCloudDriveAdapter):
         access_token = _clean_text(signin_payload.get("access_token"))
         if not access_token:
             raise RuntimeError(_extract_message(signin_payload, "光鸭云盘登录失败"))
+        self.config["phone_number"] = phone_number
         self._sync_runtime_config()
         info = self._try_user_info() or {"nickname": self._account_name, "phoneNumber": phone_number}
         self.is_active = True
@@ -1190,7 +1263,7 @@ class GuangyaAdapter(BaseCloudDriveAdapter):
             "size": resolved_size,
             "headers": headers,
             "throttle_tier": _detect_guangya_throttle_tier(dl_url),
-            "direct_link": False,
+            "direct_link": True,
         }
 
     def resolve_download_by_path(self, file_path: str, user_agent: str = "") -> Dict[str, Any]:
@@ -1288,87 +1361,13 @@ class GuangyaAdapter(BaseCloudDriveAdapter):
         }
 
     def extract_url(self, url: str) -> Tuple[Optional[str], str, Any, List]:
-        raw = _clean_text(url)
-        if not raw:
-            return None, "", "0", []
-        normalized = unquote(raw.replace("？", "?").replace("＆", "&"))
-        compact = re.sub(r"\s+", "", normalized)
+        """解析光鸭云盘分享链接（委托单一真相源 extract_share_url_for_adapter）。"""
+        from app.services.resource_share_identity import extract_share_url_for_adapter
 
-        passcode = ""
-        for pat in (
-            r"[（(]提取码[：:]\s*([a-zA-Z0-9]{4,8})[)）]",
-            r"[（(]访问码[：:]\s*([a-zA-Z0-9]{4,8})[)）]",
-            r"提取码[：:]\s*([a-zA-Z0-9]{4,8})",
-            r"访问码[：:]\s*([a-zA-Z0-9]{4,8})",
-        ):
-            match = re.search(pat, compact, re.IGNORECASE)
-            if not match:
-                continue
-            passcode = _clean_text(match.group(1))
-            compact = compact.replace(match.group(0), "", 1)
-            break
-
-        extracted_url = ""
-        match = re.search(r"(https?://[^\s]*guangyapan\.com[^\s]*)", compact, re.IGNORECASE)
-        if match:
-            extracted_url = match.group(1)
-        elif "guangyapan.com" in compact.lower():
-            extracted_url = compact if compact.startswith("http") else f"https://{compact.lstrip('/')}"
-        else:
-            extracted_url = raw
-
-        parsed = urlparse(extracted_url)
-        query = parse_qs(parsed.query or "")
-        if not passcode:
-            for key in ("pwd", "code", "passcode", "accessCode"):
-                value = query.get(key) or []
-                if value and _clean_text(value[0]):
-                    passcode = _clean_text(value[0])
-                    break
-
-        share_id = ""
-        for key in ("shareId", "share_id", "id", "sid"):
-            value = query.get(key) or []
-            if value and _clean_text(value[0]):
-                share_id = _clean_text(value[0])
-                break
-        if not share_id:
-            path = parsed.path or ""
-            patterns = (
-                r"/share/([A-Za-z0-9_-]+)",
-                r"/s/([A-Za-z0-9_-]+)",
-                r"/link/([A-Za-z0-9_-]+)",
-                r"/download/([A-Za-z0-9_-]+)",
-            )
-            for pat in patterns:
-                match = re.search(pat, path, re.IGNORECASE)
-                if match:
-                    share_id = _clean_text(match.group(1))
-                    break
-
-        pdir_fid = "0"
-        for key in ("parentId", "parent_id", "pdir_fid", "fid", "fileId"):
-            value = query.get(key) or []
-            if value and _clean_text(value[0]):
-                pdir_fid = self._normalize_output_fid(value[0])
-                break
-        if pdir_fid == "0":
-            fragment = _clean_text(parsed.fragment)
-            fragment_query = parse_qs(urlparse(fragment).query or "")
-            for key in ("parentId", "parent_id", "pdir_fid", "fid", "fileId"):
-                value = fragment_query.get(key) or []
-                if value and _clean_text(value[0]):
-                    pdir_fid = self._normalize_output_fid(value[0])
-                    break
-        if pdir_fid == "0":
-            fragment = _clean_text(parsed.fragment)
-            for pat in (r"(?:^|/)list/share/([A-Za-z0-9_-]+)", r"(?:^|/)share/([A-Za-z0-9_-]+)"):
-                match = re.search(pat, fragment, re.IGNORECASE)
-                if match:
-                    pdir_fid = self._normalize_output_fid(match.group(1))
-                    break
-
-        return (share_id or None), passcode, pdir_fid, []
+        share_id, passcode, pdir_fid, paths = extract_share_url_for_adapter(
+            url, drive_type="guangya", default_pdir_fid="0"
+        )
+        return share_id, passcode, self._normalize_output_fid(pdir_fid), paths
 
     def get_stoken(self, pwd_id: str, passcode: str = "") -> Dict:
         if not pwd_id:

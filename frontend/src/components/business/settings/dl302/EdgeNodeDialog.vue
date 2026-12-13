@@ -26,9 +26,17 @@ import {
   createEdgeNode,
   createEdgePairing,
   deleteEdgeNode,
+  fetchEdgeNodes,
   rotateEdgeNodeSecret,
   updateEdgeNode,
 } from '@/api/edgeGateway'
+import { fetchOpenListDrivePluginStatus } from '@/api/openlistDrivePlugin'
+import {
+  buildEdgeInvalidateWebhookUrl,
+  buildStrmEdgeBootstrapSnippet,
+  isLoopbackHostOrUrl,
+  type StrmEdgeSnippetKind,
+} from '@/components/business/settings/dl302/edgeSnippetHelpers'
 import { useToast } from '@/composables/useToast'
 import { extractErrorMessage } from '@/lib/driveAuth'
 import type {
@@ -71,14 +79,23 @@ const pairForm = reactive({
   origin_url: '',
 })
 const pairResult = ref<EdgePairResult | null>(null)
-const showBootstrapSnippet = ref(false)
-const snippetKind = ref<'docker' | 'compose' | 'binary'>('docker')
+const showBootstrapSnippet = ref(true)
+const snippetKind = ref<StrmEdgeSnippetKind>('compose')
 const snippetOpts = reactive({
   nodeName: 'strmedge-edge-01',
-  webhookUrl: '',
+  image: 'strmedge:latest',
+  edgeHost: '',
+  proxyPort: 8097,
+  adminPort: 8098,
 })
 const nowMs = ref(Date.now())
 let countdownTimer: ReturnType<typeof setInterval> | null = null
+let handshakeTimer: ReturnType<typeof setInterval> | null = null
+let handshakeAbort: AbortController | null = null
+const prePairNodeIds = ref<Set<string>>(new Set())
+const handshakePolling = ref(false)
+const pairedNode = ref<EdgeGatewayNode | null>(null)
+const openlistPluginActive = ref(false)
 
 // Create / Edit state
 const nodeForm = reactive({
@@ -108,6 +125,11 @@ const DRIVE_WHITELIST_OPTIONS: Array<{ key: string; label: string }> = [
   { key: 'auto', label: 'Auto' },
 ]
 
+const visibleDriveWhitelistOptions = computed(() => {
+  if (!openlistPluginActive.value) return DRIVE_WHITELIST_OPTIONS
+  return [...DRIVE_WHITELIST_OPTIONS, { key: 'openlist', label: 'OpenList 边缘盘' }]
+})
+
 // Secret display state (set on manual create or rotate)
 const displayedSecret = ref<{
   nodeId: string
@@ -126,6 +148,18 @@ function stopCountdown() {
   }
 }
 
+function stopHandshakePolling() {
+  if (handshakeTimer) {
+    clearInterval(handshakeTimer)
+    handshakeTimer = null
+  }
+  if (handshakeAbort) {
+    handshakeAbort.abort()
+    handshakeAbort = null
+  }
+  handshakePolling.value = false
+}
+
 function startCountdown() {
   stopCountdown()
   nowMs.value = Date.now()
@@ -134,8 +168,57 @@ function startCountdown() {
   }, 1000)
 }
 
+function startHandshakePolling() {
+  stopHandshakePolling()
+  pairedNode.value = null
+  handshakePolling.value = true
+  let ticks = 0
+  const maxTicks = 36 // 5s * 36 = 3 minutes
+
+  const pollOnce = async () => {
+    if (!props.open || currentMode.value !== 'pairing' || !pairResult.value) {
+      stopHandshakePolling()
+      return
+    }
+    ticks += 1
+    if (ticks > maxTicks) {
+      stopHandshakePolling()
+      return
+    }
+    if (handshakeAbort) handshakeAbort.abort()
+    const ctrl = new AbortController()
+    handshakeAbort = ctrl
+    try {
+      const nodes = await fetchEdgeNodes({ signal: ctrl.signal })
+      const newlyPaired = nodes.find((n) => n && n.node_id && !prePairNodeIds.value.has(n.node_id))
+      if (newlyPaired) {
+        pairedNode.value = newlyPaired
+        stopHandshakePolling()
+        toast.success(`边缘节点「${newlyPaired.name || newlyPaired.node_id}」已自动连线成功！`)
+        emit('saved')
+      }
+    } catch {
+      // ignore aborted or transient poll error
+    }
+  }
+
+  handshakeTimer = setInterval(() => {
+    void pollOnce()
+  }, 5000)
+}
+
+async function refreshOpenListPluginVisibility() {
+  try {
+    const st = await fetchOpenListDrivePluginStatus()
+    openlistPluginActive.value = Boolean(st?.feature_enabled && st?.plugin_enabled)
+  } catch {
+    openlistPluginActive.value = false
+  }
+}
+
 onBeforeUnmount(() => {
   stopCountdown()
+  stopHandshakePolling()
 })
 
 watch(
@@ -144,18 +227,27 @@ watch(
     copiedKey.value = null
     if (!isOpen) {
       stopCountdown()
+      stopHandshakePolling()
       return
     }
     currentMode.value = nextMode
+    if (nextMode === 'create' || nextMode === 'edit') {
+      void refreshOpenListPluginVisibility()
+    }
     if (nextMode === 'pairing') {
       pairForm.scope = 'redirect_only'
-      pairForm.origin_url = ''
+      pairForm.origin_url = typeof window !== 'undefined' && window.location?.origin ? window.location.origin : ''
       pairResult.value = null
-      showBootstrapSnippet.value = false
-      snippetKind.value = 'docker'
+      pairedNode.value = null
+      showBootstrapSnippet.value = true
+      snippetKind.value = 'compose'
       snippetOpts.nodeName = 'strmedge-edge-01'
-      snippetOpts.webhookUrl = ''
+      snippetOpts.image = 'strmedge:latest'
+      snippetOpts.edgeHost = ''
+      snippetOpts.proxyPort = 8097
+      snippetOpts.adminPort = 8098
       stopCountdown()
+      stopHandshakePolling()
     } else if (nextMode === 'create') {
       nodeForm.name = ''
       nodeForm.scope = 'redirect_only'
@@ -201,63 +293,23 @@ const countdownText = computed(() => {
   return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`
 })
 
-function shellQuote(val: string): string {
-  return `'${val.replace(/'/g, `'\\''`)}'`
-}
+const originLoopbackWarning = computed(() => isLoopbackHostOrUrl(pairForm.origin_url))
+
+const edgeWebhookPreview = computed(() =>
+  buildEdgeInvalidateWebhookUrl(snippetOpts.edgeHost, snippetOpts.adminPort, 'http'),
+)
 
 const bootstrapSnippet = computed(() => {
   if (!pairResult.value) return ''
-  const token = pairResult.value.pairing_token
-  const nodeName = snippetOpts.nodeName.trim() || 'strmedge-edge-01'
-  const webhook = snippetOpts.webhookUrl.trim()
-
-  if (snippetKind.value === 'docker') {
-    const lines = [
-      'docker run -d --name strmedge --restart unless-stopped \\',
-      '  -p 8097:8097 -p 8098:8098 \\',
-      '  -v ./strmedge-data:/data \\',
-      '  -e STRMEDGE_DB=/data/strmedge.db \\',
-      `  -e STRMEDGE_NODE_NAME=${shellQuote(nodeName)} \\`,
-      `  -e STRMEDGE_PAIR_TOKEN=${shellQuote(token)} \\`,
-    ]
-    if (webhook) {
-      lines.push(`  -e STRMEDGE_WEBHOOK_URL=${shellQuote(webhook)} \\`)
-    }
-    lines.push('  ghcr.io/strmedge/strmedge:v1.1.0')
-    return lines.join('\n')
-  }
-
-  if (snippetKind.value === 'compose') {
-    const lines = [
-      'services:',
-      '  strmedge:',
-      '    image: ghcr.io/strmedge/strmedge:v1.1.0',
-      '    container_name: strmedge',
-      '    restart: unless-stopped',
-      '    ports:',
-      '      - "8097:8097"',
-      '      - "8098:8098"',
-      '    volumes:',
-      '      - ./strmedge-data:/data',
-      '    environment:',
-      '      STRMEDGE_DB: /data/strmedge.db',
-      `      STRMEDGE_NODE_NAME: ${JSON.stringify(nodeName)}`,
-      `      STRMEDGE_PAIR_TOKEN: ${JSON.stringify(token)}`,
-    ]
-    if (webhook) {
-      lines.push(`      STRMEDGE_WEBHOOK_URL: ${JSON.stringify(webhook)}`)
-    }
-    return lines.join('\n')
-  }
-
-  const envParts = [
-    `STRMEDGE_NODE_NAME=${shellQuote(nodeName)}`,
-    `STRMEDGE_PAIR_TOKEN=${shellQuote(token)}`,
-  ]
-  if (webhook) {
-    envParts.push(`STRMEDGE_WEBHOOK_URL=${shellQuote(webhook)}`)
-  }
-  return `${envParts.join(' ')} \\\n  ./strmedge -db ./data/strmedge.db`
+  return buildStrmEdgeBootstrapSnippet({
+    kind: snippetKind.value,
+    pairingToken: pairResult.value.pairing_token,
+    nodeName: snippetOpts.nodeName,
+    image: snippetOpts.image,
+    proxyPort: snippetOpts.proxyPort,
+    adminPort: snippetOpts.adminPort,
+    edgeHost: snippetOpts.edgeHost,
+  })
 })
 
 const dialogTitle = computed(() => {
@@ -296,14 +348,22 @@ async function copyText(value: string, key: string, label: string) {
 async function handleGeneratePairing() {
   submitting.value = true
   try {
+    try {
+      const existing = await fetchEdgeNodes()
+      prePairNodeIds.value = new Set(existing.map((n) => n.node_id))
+    } catch {
+      prePairNodeIds.value = new Set()
+    }
     const trimmedOrigin = pairForm.origin_url.trim()
     const res = await createEdgePairing({
       scope: pairForm.scope,
       origin_url: trimmedOrigin ? trimmedOrigin : null,
     })
     pairResult.value = res
+    showBootstrapSnippet.value = true
     startCountdown()
-    toast.success('已生成 10 分钟一次性配对码')
+    startHandshakePolling()
+    toast.success('已生成 10 分钟一次性配对码，正在监听节点自动握手')
   } catch (err) {
     toast.error(extractErrorMessage(err, '生成配对码失败'))
   } finally {
@@ -484,7 +544,7 @@ async function handleConfirmDelete() {
       :open="Boolean(props.open)"
       hide-header
       width="max-w-[600px]"
-      z-class="z-[80]"
+      z-class="z-[90]"
       :close-on-backdrop="false"
       :close-on-esc="!submitting"
       @close="emit('close')"
@@ -588,13 +648,20 @@ async function handleConfirmDelete() {
               </div>
 
               <div class="space-y-1">
-                <label class="field-label mb-0">主站访问基址（origin_url，可选）</label>
+                <label class="field-label mb-0">主控对外可达地址（origin_url，可选）</label>
                 <Input
                   v-model="pairForm.origin_url"
-                  placeholder="留空则由服务端按当前请求地址自动派生（如 https://nas.example.com:5116）"
+                  placeholder="例如 https://nas.example.com:5116 或 http://100.64.0.2:5116"
                 />
-                <p class="text-[11px] text-[hsl(var(--muted-foreground))]">
-                  若通过内网端口管理但边缘节点从公网/VPN 回连，建议显式填写边缘节点可达的 HTTPS 基址。
+                <p
+                  v-if="originLoopbackWarning"
+                  data-testid="edge-origin-loopback-warn"
+                  class="rounded-lg border border-amber-500/40 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-700 dark:text-amber-300"
+                >
+                  当前地址包含 127.0.0.1 / localhost，外部边缘机无法回连本机回环；请改为公网域名、Tailscale 或局域网 IP。
+                </p>
+                <p v-else class="text-[11px] text-[hsl(var(--muted-foreground))]">
+                  默认已预填当前浏览器访问基址；若边缘节点经公网或 VPN 回连，请填写边缘机可达的 HTTPS/IP 地址。
                 </p>
               </div>
 
@@ -685,21 +752,64 @@ async function handleConfirmDelete() {
                   <div v-if="showBootstrapSnippet" class="space-y-2.5 pt-1">
                     <div class="grid gap-2 sm:grid-cols-2">
                       <div class="space-y-1">
-                        <label class="text-[11px] text-[hsl(var(--muted-foreground))]">节点名称（STRMEDGE_NODE_NAME）</label>
-                        <Input v-model="snippetOpts.nodeName" class="h-8 text-xs" placeholder="strmedge-edge-01" />
+                        <label class="text-[11px] text-[hsl(var(--muted-foreground))]">节点备注名（STRMEDGE_NODE_NAME）</label>
+                        <Input v-model="snippetOpts.nodeName" class="h-8 text-xs" placeholder="例如：香港边缘-01" />
                       </div>
                       <div class="space-y-1">
-                        <label class="text-[11px] text-[hsl(var(--muted-foreground))]">失效 Webhook（可选，STRMEDGE_WEBHOOK_URL）</label>
+                        <label class="text-[11px] text-[hsl(var(--muted-foreground))]">边缘节点镜像名（可自建或填私有仓地址）</label>
                         <Input
-                          v-model="snippetOpts.webhookUrl"
-                          class="h-8 text-xs"
-                          placeholder="http://<节点IP>:8098/api/edge/invalidate"
+                          v-model="snippetOpts.image"
+                          data-testid="edge-image-input"
+                          class="h-8 text-xs font-mono"
+                          placeholder="strmedge:latest（或自建镜像地址）"
                         />
                       </div>
                     </div>
 
+                    <div class="grid gap-2 sm:grid-cols-3">
+                      <div class="space-y-1 sm:col-span-1">
+                        <label class="text-[11px] text-[hsl(var(--muted-foreground))]">边缘回调 IP / 域名（可选）</label>
+                        <Input
+                          v-model="snippetOpts.edgeHost"
+                          data-testid="edge-host-input"
+                          class="h-8 text-xs font-mono"
+                          placeholder="如 100.64.0.8"
+                        />
+                      </div>
+                      <div class="space-y-1">
+                        <label class="text-[11px] text-[hsl(var(--muted-foreground))]">反代端口（默认 8097）</label>
+                        <Input v-model.number="snippetOpts.proxyPort" type="number" min="1" max="65535" class="h-8 text-xs font-mono" />
+                      </div>
+                      <div class="space-y-1">
+                        <label class="text-[11px] text-[hsl(var(--muted-foreground))]">管理/回调端口（默认 8098）</label>
+                        <Input v-model.number="snippetOpts.adminPort" type="number" min="1" max="65535" class="h-8 text-xs font-mono" />
+                      </div>
+                    </div>
+
+                    <p
+                      v-if="edgeWebhookPreview.error"
+                      data-testid="edge-webhook-loopback-error"
+                      class="rounded-lg border border-rose-500/40 bg-rose-500/10 px-2.5 py-1.5 text-[11px] text-rose-700 dark:text-rose-300"
+                    >
+                      {{ edgeWebhookPreview.error }}
+                    </p>
+                    <p
+                      v-else-if="edgeWebhookPreview.webhookUrl"
+                      class="text-[11px] text-[hsl(var(--muted-foreground))]"
+                    >
+                      已自动拼装失效回调：<code class="font-mono text-[hsl(var(--foreground))]">{{ edgeWebhookPreview.webhookUrl }}</code>
+                    </p>
+
                     <div class="flex flex-wrap items-center justify-between gap-2">
                       <div class="inline-flex rounded-lg border border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.4)] p-0.5 text-[11px]">
+                        <button
+                          type="button"
+                          class="rounded-md px-2 py-0.5 transition cursor-pointer"
+                          :class="snippetKind === 'compose' ? 'bg-[hsl(var(--background))] font-semibold text-[hsl(var(--foreground))] shadow-xs' : 'text-[hsl(var(--muted-foreground))]'"
+                          @click="snippetKind = 'compose'"
+                        >
+                          docker-compose.yml
+                        </button>
                         <button
                           type="button"
                           class="rounded-md px-2 py-0.5 transition cursor-pointer"
@@ -711,18 +821,10 @@ async function handleConfirmDelete() {
                         <button
                           type="button"
                           class="rounded-md px-2 py-0.5 transition cursor-pointer"
-                          :class="snippetKind === 'compose' ? 'bg-[hsl(var(--background))] font-semibold text-[hsl(var(--foreground))] shadow-xs' : 'text-[hsl(var(--muted-foreground))]'"
-                          @click="snippetKind = 'compose'"
-                        >
-                          Compose
-                        </button>
-                        <button
-                          type="button"
-                          class="rounded-md px-2 py-0.5 transition cursor-pointer"
                           :class="snippetKind === 'binary' ? 'bg-[hsl(var(--background))] font-semibold text-[hsl(var(--foreground))] shadow-xs' : 'text-[hsl(var(--muted-foreground))]'"
                           @click="snippetKind = 'binary'"
                         >
-                          二进制首启
+                          二进制直接启动
                         </button>
                       </div>
 
@@ -737,11 +839,35 @@ async function handleConfirmDelete() {
                       </button>
                     </div>
 
-                    <pre class="max-h-40 overflow-auto rounded-lg border border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.35)] p-2.5 font-mono text-[11px] leading-relaxed text-[hsl(var(--foreground))]">{{ bootstrapSnippet }}</pre>
+                    <pre
+                      data-testid="edge-bootstrap-snippet"
+                      class="max-h-44 overflow-auto rounded-lg border border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.35)] p-2.5 font-mono text-[11px] leading-relaxed text-[hsl(var(--foreground))]"
+                    >{{ bootstrapSnippet }}</pre>
                     <p class="text-[11px] text-[hsl(var(--muted-foreground))]">
-                      <code class="font-mono">STRMEDGE_PAIR_TOKEN</code> 仅首启一次性消费（10 分钟有效），配对成功后自动持久化至边缘本地 SQLite，后续重启幂等跳过；建议首次启动后从编排环境变量中移除。
+                      配对码仅首启一次性消费，strmedge 握手成功后会自动换取长期节点密钥落盘，后续重启容器无需保留 <code class="font-mono">STRMEDGE_PAIR_TOKEN</code>。
                     </p>
                   </div>
+                </div>
+
+                <!-- 5s 握手自动变绿状态卡 -->
+                <div
+                  v-if="pairedNode"
+                  data-testid="edge-handshake-success"
+                  class="flex items-center justify-between gap-2 rounded-xl border border-emerald-500/45 bg-emerald-500/12 px-3 py-2.5 text-xs text-emerald-700 dark:text-emerald-300"
+                >
+                  <div class="flex items-center gap-2 font-semibold">
+                    <Check class="h-4 w-4 shrink-0" />
+                    <span>节点「{{ pairedNode.name || pairedNode.node_id }}」已自动连线成功！</span>
+                  </div>
+                  <Button size="sm" variant="outline" class="h-7 text-xs" @click="emit('close')">完成</Button>
+                </div>
+                <div
+                  v-else-if="handshakePolling"
+                  data-testid="edge-handshake-polling"
+                  class="flex items-center gap-2 rounded-xl border border-[hsl(var(--border)/0.75)] bg-[hsl(var(--background)/0.6)] px-3 py-2 text-[11px] text-[hsl(var(--muted-foreground))]"
+                >
+                  <Loader2 class="h-3.5 w-3.5 animate-spin text-[hsl(var(--primary))]" />
+                  <span>正在等待边缘节点完成首启握手（每 5 秒自动检测，最长 3 分钟）...</span>
                 </div>
               </div>
             </template>
@@ -899,7 +1025,7 @@ async function handleConfirmDelete() {
                     </div>
                     <div class="flex flex-wrap gap-1.5">
                       <button
-                        v-for="item in DRIVE_WHITELIST_OPTIONS"
+                        v-for="item in visibleDriveWhitelistOptions"
                         :key="item.key"
                         type="button"
                         class="rounded-full border px-2.5 py-1 text-[11px] transition cursor-pointer"

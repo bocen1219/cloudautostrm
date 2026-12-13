@@ -280,12 +280,15 @@ describe('v2.64.0 WP-3 Frontend Contracts', () => {
     expect(rawSfc).not.toContain('<Sheet')
   })
 
-  it('ShareAndAccountSection exposes only_after_season (S/E) and removes redundant 115 quick-replace checkbox', async () => {
-    const sfcPath = path.resolve(__dirname, '../../../drama/createTask/ShareAndAccountSection.vue')
-    const rawSfc = fs.readFileSync(sfcPath, 'utf8')
-    expect(rawSfc).toContain('only_after_season')
-    expect(rawSfc).toContain('only_after_episode')
-    expect(rawSfc).not.toContain('auto_update_115_shareurl')
+  it('SourceModeAndQualitySection exposes only_after_season (S/E) and ShareAndAccountSection removes redundant 115 quick-replace checkbox', async () => {
+    const shareSfcPath = path.resolve(__dirname, '../../../drama/createTask/ShareAndAccountSection.vue')
+    const rawShareSfc = fs.readFileSync(shareSfcPath, 'utf8')
+    expect(rawShareSfc).not.toContain('auto_update_115_shareurl')
+
+    const sourceModePath = path.resolve(__dirname, '../../../drama/createTask/SourceModeAndQualitySection.vue')
+    const rawSourceMode = fs.readFileSync(sourceModePath, 'utf8')
+    expect(rawSourceMode).toContain('only_after_season')
+    expect(rawSourceMode).toContain('only_after_episode')
 
     const formPath = path.resolve(__dirname, '../../../drama/createTask/useCreateTaskForm.ts')
     const rawForm = fs.readFileSync(formPath, 'utf8')

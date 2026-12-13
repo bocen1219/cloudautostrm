@@ -42,6 +42,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.core.net_safety import is_path_within, validate_strm_root_path
+from app.core.path_utils import ensure_world_readable_dir, ensure_world_readable_file
 from app.models.drive_account import DriveAccount
 from app.models.drive_account_lsdir_cache import DriveAccountLsdirCache
 
@@ -98,14 +99,15 @@ def _has_symlink_component(root: Path, target: Path) -> bool:
     return False
 
 
-def _atomic_write_text(path: Path, text: str) -> None:
-    """P1-R3 (M-15): 短隐藏随机临时文件 + O_NOFOLLOW/O_EXCL + `os.replace` 原子写入，杜绝 Linux 255B ENAMETOOLONG。"""
-    path.parent.mkdir(parents=True, exist_ok=True)
+def _atomic_write_text(path: Path, text: str, *, stop_at: Path | None = None) -> None:
+    """P1-R3 (M-15): 短隐藏随机临时文件 + O_NOFOLLOW/O_EXCL + `fchmod(0o644)` + `os.replace` 原子写入，杜绝 ENAMETOOLONG 与 umask 077 致 Emby Permission denied。"""
+    ensure_world_readable_dir(path.parent, stop_at=stop_at)
     tmp = path.with_name(f".strmtmp.{uuid.uuid4().hex[:12]}")
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
     try:
         fd = os.open(str(tmp), flags, 0o644)
         try:
+            ensure_world_readable_file(fd)
             fh = os.fdopen(fd, "w", encoding="utf-8")
         except BaseException:
             try:
@@ -591,7 +593,7 @@ class _SafeDirCache:
                 return None
 
             if ensure_exists and parent_rel not in self._created:
-                parent_resolved.mkdir(parents=True, exist_ok=True)
+                ensure_world_readable_dir(parent_resolved, stop_at=self.root)
                 # 建目录后再次复查末段与解析边界，防止并发软链替换
                 if parent_raw.is_symlink():
                     logger.warning("拦截建目录后出现软链的 STRM 父目录 dir=%s", parent_rel[:180])
@@ -661,11 +663,13 @@ def _execute_write_microbatch(
                         continue
                     try:
                         if final_target.read_text(encoding="utf-8", errors="replace") == item.desired:
+                            if os.name != "nt" and (st_after.st_mode & 0o004) == 0:
+                                ensure_world_readable_file(final_target)
                             outcomes.append(_ItemOutcome(item.safe_rel, parent_rel, item.desired, item.desired_hash, "unchanged"))
                             continue
                     except OSError as read_exc:
                         logger.debug("读取存量 STRM 文件失败将尝试覆写 path=%s err=%s", item.safe_rel[:180], read_exc)
-                _atomic_write_text(final_target, item.desired)
+                _atomic_write_text(final_target, item.desired, stop_at=dir_cache.root)
                 outcomes.append(
                     _ItemOutcome(item.safe_rel, parent_rel, item.desired, item.desired_hash, "updated" if st_after is not None else "added")
                 )
@@ -708,8 +712,11 @@ def _execute_write_microbatch(
             outcomes.append(_ItemOutcome(item.safe_rel, parent_rel, item.desired, item.desired_hash, "os_error"))
             continue
 
-        # 快路径：哈希匹配且目标普通文件已存在 -> 1 次 lstat 直接判 unchanged
+        # 快路径：哈希匹配且目标普通文件已存在 -> 1 次 lstat 直接判 unchanged（顺带零开销自愈历史 0600 权限）
         if exists_regular and item.prev_hash is not None and item.prev_hash == item.desired_hash:
+            if os.name != "nt" and not dry_run and (mode_bits & 0o004) == 0:
+                ensure_world_readable_dir(parent_dir, stop_at=dir_cache.root)
+                ensure_world_readable_file(target)
             outcomes.append(_ItemOutcome(item.safe_rel, parent_rel, item.desired, item.desired_hash, "unchanged"))
             continue
 
@@ -722,6 +729,9 @@ def _execute_write_microbatch(
                 existing_text = None
 
         if existing_text is not None and existing_text == item.desired:
+            if os.name != "nt" and not dry_run and (mode_bits & 0o004) == 0:
+                ensure_world_readable_dir(parent_dir, stop_at=dir_cache.root)
+                ensure_world_readable_file(target)
             outcomes.append(_ItemOutcome(item.safe_rel, parent_rel, item.desired, item.desired_hash, "unchanged"))
             continue
 
@@ -742,7 +752,7 @@ def _execute_write_microbatch(
                     outcomes.append(_ItemOutcome(item.safe_rel, parent_rel, item.desired, item.desired_hash, "skip_unsafe"))
                     continue
                 # M-15: 临时文件 + os.replace 原子落盘，既防写盘撕裂，又天然不跟随目标符号链接
-                _atomic_write_text(final_target, item.desired)
+                _atomic_write_text(final_target, item.desired, stop_at=dir_cache.root)
             except OSError as write_exc:
                 logger.warning(
                     "写入单个 STRM 文件失败已跳过（不影响整轮重建）path=%s err=%s",
@@ -817,7 +827,7 @@ def write_strm_files_streaming(
     validate_strm_root_path(root_dir)
     root = Path(root_dir).resolve()
     if not dry_run:
-        root.mkdir(parents=True, exist_ok=True)
+        ensure_world_readable_dir(root)
     norm_mode = strm._normalize_strm_mode(mode)
     manifest_path = root / f"{strm._MANIFEST_PREFIX}{norm_mode}.json"
     hashes_path = root / f"{strm._HASHES_PREFIX}{norm_mode}.json"

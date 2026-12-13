@@ -14,7 +14,7 @@ _RE_RES_480 = re.compile(r"(?<![A-Za-z0-9])480[pi](?![A-Za-z0-9])", re.I)
 
 _RE_DV = re.compile(r"(?:(?<![A-Za-z0-9])(?:dv|dovi|dolby[\s._\-]*vision)(?![A-Za-z0-9])|杜比视界)", re.I)
 _RE_HDR10_PLUS = re.compile(r"(?<![A-Za-z0-9])hdr10(?:\+|plus)(?![A-Za-z0-9])", re.I)
-_RE_HDR_VIVID = re.compile(r"(?:(?<![A-Za-z0-9])hdr[\s._\-]*vivid(?![A-Za-z0-9])|菁彩HDR|臻彩)", re.I)
+_RE_HDR_VIVID = re.compile(r"(?:(?<![A-Za-z0-9])hdr[\s._\-]*vivid(?![A-Za-z0-9])|菁彩HDR|臻彩(?:MAX|视听)?|帧享)", re.I)
 _RE_HDR10 = re.compile(r"(?<![A-Za-z0-9])hdr10(?![A-Za-z0-9+])", re.I)
 _RE_HDR_GENERIC = re.compile(r"(?<![A-Za-z0-9])hdr(?![A-Za-z0-9])", re.I)
 _RE_HLG = re.compile(r"(?<![A-Za-z0-9])hlg(?![A-Za-z0-9])", re.I)

@@ -26,29 +26,96 @@ export function extractRunweekFromTmdbDetail(detail: any): number[] {
   return Array.from(new Set<number>(normalized)).sort((a, b) => a - b)
 }
 
-/** 将提取码安全写入分享链接（兼容带 # hash 的 139/夸克链接及 ?link_id 裸查询链接） */
+const GLUED_PASSCODE_IN_URL_RE =
+  /(?:%20|\+)*(?:%EF%BC%88|%28|%E3%80%90|%5B|[（([【])?(?:%20|\+)*(?:%E8%AE%BF%E9%97%AE%E7%A0%81|%E6%8F%90%E5%8F%96%E7%A0%81|%E5%AF%86%E7%A0%81|%E5%8F%A3%E4%BB%A4|访问码|提取码|密码|口令)(?:%EF%BC%9A|%3A|%3D|%20|\+|[：:=\s])*([A-Za-z0-9]{4,8})(?:%20|\+)*(?:%EF%BC%89|%29|%E3%80%91|%5D|[)）\]】])?/i
+
+function detachGluedPasscodeFromUrl(url: string): { cleaned: string; pwd: string } {
+  const m = url.match(GLUED_PASSCODE_IN_URL_RE)
+  if (!m || m.index == null) return { cleaned: url, pwd: '' }
+  const cand = (m[1] || '').trim()
+  const cleaned = (url.slice(0, m.index) + url.slice(m.index + m[0].length))
+    .replace(/[?&]+$/, '')
+    .replace(/\?&+/, '?')
+    .replace(/&{2,}/g, '&')
+  const pwd = cand && !/^(?:19|20)\d{2}$/.test(cand) && !/^\d{3,4}p$/i.test(cand) ? cand : ''
+  return { cleaned, pwd }
+}
+
+/** 从网盘官方复制的整段分享文案中抽取纯净链接，并把周边或粘连在 URL 尾部的「提取码/访问码/密码/口令」自动合并入 ?pwd= */
+export function extractShareUrlFromPastedText(raw: string): string {
+  const text = String(raw || '').trim()
+  if (!text) return ''
+  if (/^(?:magnet:|ed2k:)/i.test(text)) return text
+  if (!/\s/.test(text) && /^https?:\/\//i.test(text)) {
+    const { cleaned, pwd } = detachGluedPasscodeFromUrl(text)
+    if (pwd) {
+      return /[?&#](?:pwd|password|passcode|passwd|accessCode|access_code|receive_code|sharepwd)=/i.test(cleaned)
+        ? cleaned
+        : mergeShareurlPasscode(cleaned, pwd)
+    }
+    return text
+  }
+  const urlMatch = text.match(/https?:\/\/[^\s"'<>《》「」【】（）()，,；;！!]+/i)
+  if (!urlMatch) return text
+  const stripped = detachGluedPasscodeFromUrl(urlMatch[0].replace(/[.,;!?）)】\]>"'，。；：:]+$/, ''))
+  let url = stripped.cleaned
+  const startIdx = urlMatch.index ?? 0
+  const tail = text.slice(startIdx + urlMatch[0].length)
+  const head = text.slice(0, startIdx)
+  let pwd = stripped.pwd
+  if (!pwd) {
+    for (const chunk of [tail, head]) {
+      const m = chunk.match(/(?:提取码|访问码|密码|口令|pwd|passcode|password)\s*[:：=]?\s*([A-Za-z0-9]{4,8})/i)
+      if (m?.[1]) {
+        const cand = m[1].trim()
+        if (!/^(?:19|20)\d{2}$/.test(cand) && !/^\d{3,4}p$/i.test(cand)) {
+          pwd = cand
+          break
+        }
+      }
+    }
+  }
+  if (pwd && !/[?&#](?:pwd|password|passcode|passwd|accessCode|access_code|receive_code|sharepwd)=/i.test(url)) {
+    url = mergeShareurlPasscode(url, pwd)
+  }
+  return url
+}
+
+/** 将提取码安全写入分享链接（兼容带 # hash 的 139/189/夸克链接，严禁覆写天翼 ?code= 分享码） */
 export function mergeShareurlPasscode(rawUrl: string, passcode: string): string {
   const url = String(rawUrl || '').trim()
   const code = String(passcode || '').trim()
   if (!url || !code) return url
-  const existing = url.match(/(?:[?&#](?:pwd|passwd|passcode|accessCode|access_code|code)=)([A-Za-z0-9]{2,16})/i)
+  const isCloud189 = /cloud\.189\.cn|content\.21cn\.com/i.test(url)
+  const pwdKeysRe = isCloud189
+    ? /(?:[?&#](?:pwd|password|passwd|passcode|accessCode|access_code|receive_code|sharepwd)=)([A-Za-z0-9]{2,16})/i
+    : /(?:[?&#](?:pwd|password|passwd|passcode|accessCode|access_code|receive_code|sharepwd|code)=)([A-Za-z0-9]{2,16})/i
+  const existing = url.match(pwdKeysRe)
   if (existing && existing[1].toLowerCase() === code.toLowerCase()) return url
   const hashIdx = url.indexOf('#')
   const beforeHash = hashIdx >= 0 ? url.slice(0, hashIdx) : url
   const hashPart = hashIdx >= 0 ? url.slice(hashIdx) : ''
-  const replaced = beforeHash.replace(
-    /([?&])(pwd|passwd|passcode|accessCode|access_code|code)=[^&#]*/i,
-    `$1pwd=${encodeURIComponent(code)}`,
-  )
+  const replaceRe = isCloud189
+    ? /([?&])(pwd|password|passwd|passcode|accessCode|access_code)=[^&#]*/i
+    : /([?&])(pwd|password|passwd|passcode|accessCode|access_code|code)=[^&#]*/i
+  const replaced = beforeHash.replace(replaceRe, `$1pwd=${encodeURIComponent(code)}`)
   if (replaced !== beforeHash) return `${replaced}${hashPart}`
   const sep = beforeHash.includes('?') ? '&' : '?'
   return `${beforeHash}${sep}pwd=${encodeURIComponent(code)}${hashPart}`
 }
 
-/** 剥除分享链接上的子目录定位（#/list/share/xxx、fid= 参数），得到分享根链接 */
+/** 剥除分享链接上的子目录定位（#/list/share/xxx、fid= 参数），保留天翼/移动必填 hash 路由 */
 export function stripShareurlSubdir(shareurl: string): string {
   const baseUrl = String(shareurl || '').trim()
   if (!baseUrl) return baseUrl
+  if (/^https?:\/\/(?:yun|caiyun|mcloud)\.139\.com/i.test(baseUrl) || /^https?:\/\/(?:[a-z0-9-]+\.)?cloud\.189\.cn\/[^\s#]*#\/(?:t|s)\//i.test(baseUrl)) {
+    const [head, frag = ''] = baseUrl.split('#', 2)
+    const cleanHead = head.replace(/([?&])fid=[^&#]*/gi, '$1').replace(/[?&]+$/, '').replace('?&', '?')
+    if (!frag) return cleanHead
+    const [fp, fq = ''] = frag.split('?', 2)
+    const kept = fq.split('&').filter((p) => p && !/^fid=/i.test(p))
+    return `${cleanHead}#${kept.length ? `${fp}?${kept.join('&')}` : fp}`
+  }
   try {
     const url = new URL(baseUrl.startsWith('http') ? baseUrl : `https://x.com/${baseUrl}`)
     url.searchParams.delete('fid')
@@ -93,7 +160,11 @@ export function computeEffectiveDriveOrderPills(
   magnetFallbackEnabled: boolean,
 ): EffectiveDriveOrderPill[] {
   const usable = (accounts || [])
-    .filter((a) => a && a.enabled !== false && String(a.account_role || 'standalone') !== 'sub_player')
+    .filter((a) => {
+      if (!a || a.enabled === false) return false
+      const r = String(a.account_role || 'standalone').trim().toLowerCase()
+      return r !== 'sub_player' && r !== 'cas_backup'
+    })
     .slice()
     .sort((a, b) => {
       const pa = Number(a.priority ?? 100) || 100

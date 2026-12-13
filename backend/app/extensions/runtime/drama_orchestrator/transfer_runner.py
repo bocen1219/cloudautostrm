@@ -657,6 +657,7 @@ class DramaTransferRunnerMixin:
                     final_name = target_name
                     self._line(f"重命名: {name} → {target_name}")
             if is_upgrade_replace and saved_fid:
+                new_file_size = int(self._coerce_quality_file_size(raw.get("size")) or 0)
                 old_deleted, saved_fid = self._handle_post_save_upgrade_replace(
                     saved_fid=saved_fid,
                     final_name=final_name,
@@ -665,6 +666,7 @@ class DramaTransferRunnerMixin:
                     new_quality_label=str(q_decision.quality.label if q_decision.quality else "unknown"),
                     replace_target=q_decision.replace_target,
                     planned_target_name=target_name,
+                    file_size=new_file_size,
                 )
                 if not handoff_rename and deferred_collision and old_deleted and saved_fid:
                     if self._rename_one(fid=saved_fid, origin=name, target=target_name):
@@ -672,8 +674,21 @@ class DramaTransferRunnerMixin:
                             saved_fid = self._last_renamed_fid
                         final_name = target_name
                         self._line(f"重命名: {name} → {target_name}")
+                        self._finalize_pending_upgrade_strm_sync(
+                            final_fid=saved_fid,
+                            final_name=final_name,
+                            dest_relative_path=dest_relative_path,
+                            file_size=new_file_size,
+                        )
                     else:
                         self._cleanup_upgrade_strm_after_rename_failure()
+                elif old_deleted and saved_fid:
+                    self._finalize_pending_upgrade_strm_sync(
+                        final_fid=saved_fid,
+                        final_name=final_name,
+                        dest_relative_path=dest_relative_path,
+                        file_size=new_file_size,
+                    )
             # v2.66.0: 重命名落地后回写最终文件名与规范 (season, ep) 至 transferred_history
             self._record_final_history_entry(
                 origin_name=name,

@@ -1942,6 +1942,7 @@ export interface TaskTransferPlanItem {
   hdr_tag?: string | null
   replace_old_name?: string | null
   replace_old_quality?: string | null
+  same_stem_preserve_progress?: boolean
 }
 
 export interface TaskTransferPlanWaitingItem {
@@ -1973,6 +1974,7 @@ export interface TaskTransferPlanSkippedItem {
 export interface TaskTransferPlanResult {
   ok: boolean
   dry_run: boolean
+  zero_link_preview?: boolean
   task_id: number
   taskname: string
   shareurl: string

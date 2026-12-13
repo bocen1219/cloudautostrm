@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
 import {
+  Check,
+  ClipboardCopy,
   Download,
   FileArchive,
   Info,
@@ -38,6 +40,10 @@ import { useToast } from '@/composables/useToast'
 import { AUDIT_READ, USER_WRITE } from '@/constants/permissions'
 import { extractErrorMessage } from '@/lib/driveAuth'
 import { formatBytes } from '@/lib/capacity'
+import {
+  copyTroubleshootingSummary,
+  recentFailureCount,
+} from '@/lib/troubleshootingSnapshot'
 import { useAuthStore } from '@/stores/auth'
 
 const { toast } = useToast()
@@ -50,6 +56,8 @@ const refreshing = ref(false)
 const lastUpdatedAt = ref('')
 const toggling = ref(false)
 const downloading = ref(false)
+const copyingSummary = ref(false)
+const copiedSummary = ref(false)
 const clearing = ref(false)
 const confirmClearOpen = ref(false)
 const status = ref<DiagnosticStatus | null>(null)
@@ -166,6 +174,28 @@ async function handleToggle(nextVal: boolean) {
   }
 }
 
+async function handleCopyLightweightSummary() {
+  if (copyingSummary.value) return
+  copyingSummary.value = true
+  try {
+    const ok = await copyTroubleshootingSummary({
+      maxRecent: 20,
+      unhandled5xx24h: status.value?.unhandled_5xx_24h,
+    })
+    if (ok) {
+      copiedSummary.value = true
+      toast.success('已复制轻量排障摘要（已脱敏，不含账号、令牌或文件名）')
+      window.setTimeout(() => {
+        copiedSummary.value = false
+      }, 1800)
+    } else {
+      toast.error('复制失败，请检查浏览器剪贴板权限')
+    }
+  } finally {
+    copyingSummary.value = false
+  }
+}
+
 async function handleDownloadBundle() {
   if (!canWriteUser.value || downloading.value) return
   downloading.value = true
@@ -255,7 +285,7 @@ onMounted(() => {
           </div>
         </div>
 
-        <div class="grid gap-3 text-xs sm:grid-cols-2">
+        <div class="grid gap-3 text-xs sm:grid-cols-3">
           <div class="rounded-lg border border-[hsl(var(--border)/0.7)] bg-[hsl(var(--background)/0.6)] px-3 py-2">
             <span class="text-[hsl(var(--muted-foreground))]">当前日志级别：</span>
             <code class="rounded bg-[hsl(var(--muted))] px-1.5 py-0.5 font-mono text-[11px] font-semibold text-[hsl(var(--foreground))]">
@@ -264,6 +294,16 @@ onMounted(() => {
             <span class="ml-1.5 text-[hsl(var(--muted-foreground))]">
               （关闭后恢复 {{ status?.restore_level || 'INFO' }}）
             </span>
+          </div>
+          <div class="rounded-lg border border-[hsl(var(--border)/0.7)] bg-[hsl(var(--background)/0.6)] px-3 py-2">
+            <span class="text-[hsl(var(--muted-foreground))]">近 24h 未捕获 5xx：</span>
+            <code
+              class="rounded bg-[hsl(var(--muted))] px-1.5 py-0.5 font-mono text-[11px] font-semibold"
+              :class="(status?.unhandled_5xx_24h ?? 0) > 0 ? 'text-rose-600 dark:text-rose-400' : 'text-emerald-600 dark:text-emerald-400'"
+            >
+              {{ status?.unhandled_5xx_24h ?? 0 }}
+            </code>
+            <span class="ml-1.5 text-[hsl(var(--muted-foreground))]">（排除 409/503 繁忙）</span>
           </div>
           <div class="rounded-lg border border-[hsl(var(--border)/0.7)] bg-[hsl(var(--background)/0.6)] px-3 py-2 truncate">
             <span class="text-[hsl(var(--muted-foreground))]">落盘目录：</span>
@@ -603,6 +643,15 @@ onMounted(() => {
           </div>
         </div>
       </div>
+      <div
+        v-if="dl2Playback.source !== 'unreachable' && dl2Playback.dataplane && Object.keys(dl2Playback.dataplane).length > 0"
+        class="mt-2.5 flex flex-wrap items-center gap-x-4 gap-y-1 rounded-xl border border-[hsl(var(--border)/0.65)] bg-[hsl(var(--muted)/0.18)] px-3 py-2 text-[11px] text-[hsl(var(--muted-foreground))]"
+      >
+        <span>高速引擎延迟 P50：<strong class="font-mono text-[hsl(var(--foreground))]">{{ Number(dl2Playback.dataplane.p50_ms ?? 0).toFixed(2) }} ms</strong></span>
+        <span>累计请求：<strong class="font-mono text-[hsl(var(--foreground))]">{{ dl2Playback.dataplane.total_requests ?? 0 }}</strong></span>
+        <span v-if="dl2Playback.dataplane.rss_bytes">内存占用：<strong class="font-mono text-[hsl(var(--foreground))]">{{ (Number(dl2Playback.dataplane.rss_bytes) / 1048576).toFixed(1) }} MB</strong></span>
+        <span v-if="dl2Playback.dataplane.goroutines">活跃协程：<strong class="font-mono text-[hsl(var(--foreground))]">{{ dl2Playback.dataplane.goroutines }}</strong></span>
+      </div>
     </SettingCard>
 
     <!-- 卡片 2.9：外部边缘网关实时遥测（支持双进程 :8000 / :8001 自动聚合） -->
@@ -699,6 +748,23 @@ onMounted(() => {
             <Loader2 v-if="downloading" class="mr-1.5 h-4 w-4 animate-spin" />
             <Download v-else class="mr-1.5 h-4 w-4" />
             {{ downloading ? '正在打包下载...' : '一键收集并下载诊断包' }}
+          </Button>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            :disabled="copyingSummary"
+            @click="handleCopyLightweightSummary"
+          >
+            <Check v-if="copiedSummary" class="mr-1.5 h-4 w-4 text-emerald-500" />
+            <ClipboardCopy v-else class="mr-1.5 h-4 w-4" />
+            {{ copiedSummary ? '已复制脱敏摘要' : '一键复制轻量排障摘要' }}
+            <span
+              v-if="recentFailureCount > 0"
+              class="ml-1.5 rounded-full bg-rose-500/15 px-1.5 py-0.2 font-mono text-[10px] font-semibold text-rose-600 dark:text-rose-400"
+            >
+              {{ recentFailureCount }}
+            </span>
           </Button>
           <Button
             type="button"

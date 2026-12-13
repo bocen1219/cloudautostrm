@@ -225,30 +225,35 @@ async function handleFlushPendingQuality() {
     class="group flex flex-col gap-2 px-4 py-2.5 transition-colors hover:bg-[hsl(var(--accent)/0.45)] md:grid md:grid-cols-[minmax(190px,1.5fr)_minmax(160px,1.2fr)_minmax(150px,1fr)_minmax(125px,0.85fr)_auto] md:items-center md:gap-3"
     :class="[!task.enabled ? 'opacity-65' : '', batchMode && selected ? 'bg-[hsl(var(--primary)/0.07)]' : '']"
   >
-    <!-- 1. 任务名与状态 -->
-    <div class="min-w-0 flex items-center gap-2">
-      <input
-        v-if="batchMode"
-        type="checkbox"
-        class="h-4 w-4 shrink-0 rounded accent-[hsl(var(--primary))] cursor-pointer"
-        :checked="Boolean(selected)"
-        @click.stop="emit('toggle-select', task, $event)"
-      />
-      <span
-        class="h-2 w-2 shrink-0 rounded-full"
-        :class="!task.enabled ? 'bg-slate-400' : task.shareurl_ban ? 'bg-red-500' : 'bg-emerald-500'"
-        :title="!task.enabled ? '已暂停' : task.shareurl_ban ? `失效：${task.shareurl_ban}` : '运行中'"
-      />
-      <button
-        type="button"
-        class="min-w-0 truncate text-left text-sm font-medium text-[hsl(var(--foreground))]"
-        :class="canWriteTask ? 'hover:text-[hsl(var(--primary))] cursor-pointer' : 'cursor-default'"
-        :title="task.taskname"
-        @click="canWriteTask && emit('edit', task)"
+    <!-- 1. 任务名与状态（上下双行：首行全宽完整显示片名，次行收拢状态与洗版徽章，避免片名被挤残） -->
+    <div class="min-w-0 flex flex-col gap-1">
+      <div class="min-w-0 flex items-center gap-2">
+        <input
+          v-if="batchMode"
+          type="checkbox"
+          class="h-4 w-4 shrink-0 rounded accent-[hsl(var(--primary))] cursor-pointer"
+          :checked="Boolean(selected)"
+          @click.stop="emit('toggle-select', task, $event)"
+        />
+        <span
+          class="h-2 w-2 shrink-0 rounded-full"
+          :class="!task.enabled ? 'bg-slate-400' : task.shareurl_ban ? 'bg-red-500' : 'bg-emerald-500'"
+          :title="!task.enabled ? '已暂停' : task.shareurl_ban ? `失效：${task.shareurl_ban}` : '运行中'"
+        />
+        <button
+          type="button"
+          class="min-w-0 flex-1 truncate text-left text-sm font-medium text-[hsl(var(--foreground))]"
+          :class="canWriteTask ? 'hover:text-[hsl(var(--primary))] cursor-pointer' : 'cursor-default'"
+          :title="task.taskname"
+          @click="canWriteTask && emit('edit', task)"
+        >
+          {{ task.taskname }}
+        </button>
+      </div>
+      <div
+        v-if="pendingWaitCount > 0 || upgradedCount > 0 || hqUnavailableHint || (task.shareurl_ban && canWriteTask) || airStatusLabel || isDynamicSearchTask || backupCount > 0"
+        class="flex flex-wrap items-center gap-1 pl-4"
       >
-        {{ task.taskname }}
-      </button>
-      <div class="flex shrink-0 flex-wrap items-center gap-1">
         <span
           v-if="pendingWaitCount > 0"
           class="inline-flex items-center gap-0.5 rounded-full bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-600 dark:text-amber-300"

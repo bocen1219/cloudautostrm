@@ -1,8 +1,62 @@
 <script setup lang="ts">
+import { computed, ref } from 'vue'
 import { Button } from '@/components/ui/button'
 import { SettingCard } from '@/components/ui/setting-card'
-import { Save, BookOpen, ChevronDown, Sparkles, CheckCircle2, AlertTriangle, Info } from 'lucide-vue-next'
+import { Save, BookOpen, ChevronDown, ChevronRight, Sparkles, CheckCircle2, AlertTriangle, Info, Route } from 'lucide-vue-next'
+import { useDriveTopologyMode } from '@/composables/useDriveTopologyMode'
 import { useDl302Context } from './useDl302State'
+
+const PAN123_TRANSPORT_OPTIONS: ReadonlyArray<{
+  value: 'redirect' | 'wan_proxy' | 'proxy'
+  label: string
+  badge: string
+  desc: string
+}> = [
+  {
+    value: 'wan_proxy',
+    label: '仅外网服务端中转（默认推荐）',
+    badge: '异地抗 403',
+    desc: '内网保持 302 直连（账号配独立代理时自动穿透），外网走服务端单跳流代（自动补齐来源校验与服务端出口 IP，有效规避异地播放 403 或加载失败）',
+  },
+  {
+    value: 'redirect',
+    label: '302 直连',
+    badge: '零带宽',
+    desc: '客户端直连 123 CDN，零服务器带宽；仅同城 / 纯内网 / 开放平台按需手动切换',
+  },
+  {
+    value: 'proxy',
+    label: '全局服务端中转',
+    badge: '强兼容',
+    desc: '内外网统一走服务端单跳流代并复用片头缓存，彻底规避 123 防盗链与跨 IP 403',
+  },
+]
+
+const GUANGYA_TRANSPORT_OPTIONS: ReadonlyArray<{
+  value: 'auto' | 'redirect' | 'proxy'
+  label: string
+  badge: string
+  desc: string
+}> = [
+  {
+    value: 'auto',
+    label: '智能分流（默认推荐）',
+    badge: '302 + 防限速',
+    desc: '未限速直链直接真 302 跳转（零服务器流量），检测到 ms=1024 限速或配置独立代理时自动切 8 MiB 流代绕限速',
+  },
+  {
+    value: 'redirect',
+    label: '始终真 302 直连',
+    badge: '小带宽 VPS 省流',
+    desc: '无论是否带 ms=1024 标记均直接 302 跳转至光鸭 CDN，不经宿主机流量，适合 30M 小带宽 VPS 与禁止代理的 WebDAV 子账号',
+  },
+  {
+    value: 'proxy',
+    label: '全局 8 MiB 流式反代',
+    badge: '强制绕限速',
+    desc: '统一经服务端 8 MiB 分片窗口 + 片头内存快缓流式透传，适合宽带充裕宿主机突破单连接限速',
+  },
+]
 
 const {
   props,
@@ -20,12 +74,177 @@ const {
   savingDl302,
   saveDl302,
 } = useDl302Context()
+
+const topology = useDriveTopologyMode()
+const pan123ExpandedManual = ref(false)
+const guangyaExpandedManual = ref(false)
+const quarkExpandedManual = ref(false)
+
+const pan123Expanded = computed(
+  () => !topology.isReady.value || topology.has123Account.value || form.pan123_transport !== 'wan_proxy' || pan123ExpandedManual.value,
+)
+
+const guangyaExpanded = computed(
+  () => !topology.isReady.value || Boolean(topology.hasGuangyaAccount?.value) || form.guangya_transport !== 'auto' || guangyaExpandedManual.value,
+)
+
+const hasNonDefaultQuarkConfig = computed(
+  () =>
+    form.quark_play_mode !== 'download' ||
+    form.quark_download_api !== 'auto' ||
+    form.quark_intranet_transport !== 'auto' ||
+    form.quark_lan_default_quality !== '4k' ||
+    form.quark_wan_default_quality !== 'super' ||
+    form.quark_streaming_fallback !== 'fallback_raw' ||
+    form.quark_m3u8_policy !== 'auto',
+)
+
+const quarkExpanded = computed(
+  () => !topology.isReady.value || topology.hasQuarkAccount.value || hasNonDefaultQuarkConfig.value || quarkExpandedManual.value,
+)
 </script>
 
 <template>
-  <!-- 子区 2：夸克转码策略（全宽 12 栅格分栏，一屏直达） -->
-  <div v-show="props.mode !== 'policy' || policySubTab === 'quark'" class="space-y-6">
+  <!-- 子区 2：网盘专属策略（统一承接 123 播放传输策略与夸克转码/防限速策略，按已接入网盘动态展开） -->
+  <div v-show="props.mode !== 'policy' || policySubTab === 'quark'" class="space-y-5">
+    <!-- 卡片 1：123 云盘播放传输策略 -->
     <SettingCard
+      v-if="pan123Expanded"
+      data-testid="drive-policy-123-card"
+      title="123 云盘播放传输策略"
+      description="对 /dl2/123/、:8097 透明反代与 /dav/ 统一生效；按网络环境选择直连或服务端单跳流代"
+      :icon="Route"
+    >
+      <div class="grid gap-2.5 sm:grid-cols-3">
+        <button
+          v-for="opt in PAN123_TRANSPORT_OPTIONS"
+          :key="opt.value"
+          type="button"
+          :disabled="!canWrite"
+          class="flex flex-col items-start gap-1.5 rounded-xl border p-3 text-left transition-colors cursor-pointer disabled:cursor-not-allowed"
+          :class="
+            form.pan123_transport === opt.value
+              ? 'border-[hsl(var(--primary))] bg-[hsl(var(--primary))]/10 ring-1 ring-[hsl(var(--primary)/0.3)]'
+              : 'border-[hsl(var(--border))] bg-[hsl(var(--card))]/70 hover:bg-[hsl(var(--muted))]/50'
+          "
+          @click="form.pan123_transport = opt.value"
+        >
+          <div class="flex w-full flex-wrap items-center justify-between gap-1">
+            <span class="text-xs font-semibold text-[hsl(var(--foreground))]">{{ opt.label }}</span>
+            <span
+              class="rounded px-1.5 py-0.5 text-[10px] font-medium"
+              :class="
+                form.pan123_transport === opt.value
+                  ? 'bg-[hsl(var(--primary))]/20 text-[hsl(var(--primary))]'
+                  : 'bg-[hsl(var(--muted))] text-[hsl(var(--muted-foreground))]'
+              "
+            >
+              {{ opt.badge }}
+            </span>
+          </div>
+          <p class="text-[11px] leading-relaxed text-[hsl(var(--muted-foreground))]">{{ opt.desc }}</p>
+        </button>
+      </div>
+      <template #footer>
+        <Button size="sm" :disabled="!canWrite || !configLoaded || savingDl302" @click="saveDl302">
+          <Save class="mr-1 h-4 w-4" />
+          {{ savingDl302 ? '保存中...' : '保存 123 传输策略' }}
+        </Button>
+      </template>
+    </SettingCard>
+
+    <div
+      v-else
+      data-testid="drive-policy-123-collapsed"
+      class="rounded-2xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] overflow-hidden"
+    >
+      <button
+        type="button"
+        class="flex w-full items-center justify-between gap-2 px-4 py-3 text-left text-xs transition hover:bg-[hsl(var(--muted)/0.35)] cursor-pointer"
+        @click="pan123ExpandedManual = true"
+      >
+        <div class="flex flex-wrap items-center gap-2">
+          <Route class="h-4 w-4 text-[hsl(var(--primary))]" />
+          <span class="font-semibold text-[hsl(var(--foreground))]">123 云盘播放传输策略</span>
+          <span class="text-[11px] text-[hsl(var(--muted-foreground))]">
+            默认：仅外网服务端中转（当前未接入 123 账号，点击按需展开）
+          </span>
+        </div>
+        <ChevronRight class="h-4 w-4 shrink-0 text-[hsl(var(--muted-foreground))]" />
+      </button>
+    </div>
+
+    <!-- 卡片 1.5：光鸭云盘播放传输策略 -->
+    <SettingCard
+      v-if="guangyaExpanded"
+      data-testid="drive-policy-guangya-card"
+      title="光鸭云盘播放传输策略"
+      description="对 /dl2/guangya/、:8097 透明反代与 /dav/ 统一生效；光鸭直链免 Cookie，小带宽 VPS 可选真 302 省流"
+      :icon="Route"
+    >
+      <div class="grid gap-2.5 sm:grid-cols-3">
+        <button
+          v-for="opt in GUANGYA_TRANSPORT_OPTIONS"
+          :key="opt.value"
+          type="button"
+          :disabled="!canWrite"
+          class="flex flex-col items-start gap-1.5 rounded-xl border p-3 text-left transition-colors cursor-pointer disabled:cursor-not-allowed"
+          :class="
+            form.guangya_transport === opt.value
+              ? 'border-[hsl(var(--primary))] bg-[hsl(var(--primary))]/10 ring-1 ring-[hsl(var(--primary)/0.3)]'
+              : 'border-[hsl(var(--border))] bg-[hsl(var(--card))]/70 hover:bg-[hsl(var(--muted))]/50'
+          "
+          @click="form.guangya_transport = opt.value"
+        >
+          <div class="flex w-full flex-wrap items-center justify-between gap-1">
+            <span class="text-xs font-semibold text-[hsl(var(--foreground))]">{{ opt.label }}</span>
+            <span
+              class="rounded px-1.5 py-0.5 text-[10px] font-medium"
+              :class="
+                form.guangya_transport === opt.value
+                  ? 'bg-[hsl(var(--primary))]/20 text-[hsl(var(--primary))]'
+                  : 'bg-[hsl(var(--muted))] text-[hsl(var(--muted-foreground))]'
+              "
+            >
+              {{ opt.badge }}
+            </span>
+          </div>
+          <p class="text-[11px] leading-relaxed text-[hsl(var(--muted-foreground))]">{{ opt.desc }}</p>
+        </button>
+      </div>
+      <template #footer>
+        <Button size="sm" :disabled="!canWrite || !configLoaded || savingDl302" @click="saveDl302">
+          <Save class="mr-1 h-4 w-4" />
+          {{ savingDl302 ? '保存中...' : '保存光鸭传输策略' }}
+        </Button>
+      </template>
+    </SettingCard>
+
+    <div
+      v-else
+      data-testid="drive-policy-guangya-collapsed"
+      class="rounded-2xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] overflow-hidden"
+    >
+      <button
+        type="button"
+        class="flex w-full items-center justify-between gap-2 px-4 py-3 text-left text-xs transition hover:bg-[hsl(var(--muted)/0.35)] cursor-pointer"
+        @click="guangyaExpandedManual = true"
+      >
+        <div class="flex flex-wrap items-center gap-2">
+          <Route class="h-4 w-4 text-[hsl(var(--primary))]" />
+          <span class="font-semibold text-[hsl(var(--foreground))]">光鸭云盘播放传输策略</span>
+          <span class="text-[11px] text-[hsl(var(--muted-foreground))]">
+            默认：智能分流（未限速真 302 / ms=1024 自动流代；当前未接入光鸭账号，点击按需展开）
+          </span>
+        </div>
+        <ChevronRight class="h-4 w-4 shrink-0 text-[hsl(var(--muted-foreground))]" />
+      </button>
+    </div>
+
+    <!-- 卡片 2：夸克播放策略 -->
+    <SettingCard
+      v-if="quarkExpanded"
+      data-testid="drive-policy-quark-card"
       title="夸克播放策略（全场景转码 302 防限速 / TV API）"
       description="按使用场景一键套用，或微调 3 大板块参数；每个选项均附适用场景与优缺点说明"
       :icon="Sparkles"
@@ -280,5 +499,26 @@ const {
         </Button>
       </template>
     </SettingCard>
+
+    <div
+      v-else
+      data-testid="drive-policy-quark-collapsed"
+      class="rounded-2xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] overflow-hidden"
+    >
+      <button
+        type="button"
+        class="flex w-full items-center justify-between gap-2 px-4 py-3 text-left text-xs transition hover:bg-[hsl(var(--muted)/0.35)] cursor-pointer"
+        @click="quarkExpandedManual = true"
+      >
+        <div class="flex flex-wrap items-center gap-2">
+          <Sparkles class="h-4 w-4 text-[hsl(var(--primary))]" />
+          <span class="font-semibold text-[hsl(var(--foreground))]">夸克播放策略（全场景转码 302 防限速 / TV API）</span>
+          <span class="text-[11px] text-[hsl(var(--muted-foreground))]">
+            当前未接入夸克 / UC 账号，点击按需展开
+          </span>
+        </div>
+        <ChevronRight class="h-4 w-4 shrink-0 text-[hsl(var(--muted-foreground))]" />
+      </button>
+    </div>
   </div>
 </template>

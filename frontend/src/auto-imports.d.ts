@@ -58,8 +58,10 @@ declare global {
   const readonly: typeof import('vue')['readonly']
   const ref: typeof import('vue')['ref']
   const registerSettingsDirtyChecker: typeof import('./composables/useSettingsDirtyGuard')['registerSettingsDirtyChecker']
+  const resetHomeLayoutForTests: typeof import('./composables/useHomeLayout')['resetHomeLayoutForTests']
   const resetUiPreferencesForTests: typeof import('./composables/useUiPreferences')['resetUiPreferencesForTests']
   const resolveComponent: typeof import('vue')['resolveComponent']
+  const sanitizeHomeLayout: typeof import('./composables/useHomeLayout')['sanitizeHomeLayout']
   const setActivePinia: typeof import('pinia')['setActivePinia']
   const setMapStoreSuffix: typeof import('pinia')['setMapStoreSuffix']
   const shallowReactive: typeof import('vue')['shallowReactive']
@@ -187,8 +189,10 @@ declare module 'vue' {
     readonly readonly: UnwrapRef<typeof import('vue')['readonly']>
     readonly ref: UnwrapRef<typeof import('vue')['ref']>
     readonly registerSettingsDirtyChecker: UnwrapRef<typeof import('./composables/useSettingsDirtyGuard')['registerSettingsDirtyChecker']>
+    readonly resetHomeLayoutForTests: UnwrapRef<typeof import('./composables/useHomeLayout')['resetHomeLayoutForTests']>
     readonly resetUiPreferencesForTests: UnwrapRef<typeof import('./composables/useUiPreferences')['resetUiPreferencesForTests']>
     readonly resolveComponent: UnwrapRef<typeof import('vue')['resolveComponent']>
+    readonly sanitizeHomeLayout: UnwrapRef<typeof import('./composables/useHomeLayout')['sanitizeHomeLayout']>
     readonly setActivePinia: UnwrapRef<typeof import('pinia')['setActivePinia']>
     readonly setMapStoreSuffix: UnwrapRef<typeof import('pinia')['setMapStoreSuffix']>
     readonly shallowReactive: UnwrapRef<typeof import('vue')['shallowReactive']>

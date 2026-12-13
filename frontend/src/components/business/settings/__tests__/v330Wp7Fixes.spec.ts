@@ -48,6 +48,12 @@ describe('v3.3.0 WP-7 & 4 real-device fixes', () => {
     expect(src).toContain('TV 扫码（获取 TV 令牌）')
     expect(src).toContain('一键 TV 扫码')
     expect(src).not.toContain('备胎')
+    // v3.2.0 实机瘦身护栏：默认折叠高级选项与案例、隐藏播放子号目录、极客调优二层收口、无版本标签与开发黑话
+    expect(src).toContain('sub-player-dirs-omitted-hint')
+    expect(src).toContain('weight-guide-toggle')
+    expect(src).toContain('geek-tuning-toggle')
+    expect(src).not.toContain('同网盘多账号主 / 子号分流角色（v3.1.0）')
+    expect(src).not.toContain('检测到已有同网盘账号，已自动展开')
   })
 
   it('PlaybackTelemetryTab splits proxy latency into 首包 + 传流 and keeps 302 as single ms', () => {

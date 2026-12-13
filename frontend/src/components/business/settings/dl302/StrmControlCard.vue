@@ -7,7 +7,6 @@ import {
   BookOpen,
   CheckCircle2,
   ChevronDown,
-  ChevronRight,
   ChevronUp,
   FolderOutput,
   Globe,
@@ -53,7 +52,6 @@ const {
   handleGenerateStrm,
 } = useDl302Context()
 
-const advancedOpen = ref(false)
 const savingAll = ref(false)
 let autoExpandedOnce = false
 
@@ -185,10 +183,6 @@ const strmAutoBadge = computed(() => {
 const saveButtonLabel = computed(() => {
   if (savingAll.value || savingStrm.value) return '保存中...'
   return willTriggerRewriteOnSave.value ? '保存并重写 .strm' : '保存配置'
-})
-
-const advancedSummaryLabel = computed(() => {
-  return form.strm_source_priority === 'cas_first' ? 'CAS 优先' : '视频优先'
 })
 
 const prefixDisplayShort = computed(() => {
@@ -340,12 +334,15 @@ function goMediaTargets() {
         </code>
       </div>
 
-      <!-- 清晰换行模式说明框 -->
-      <div class="rounded-xl border border-[hsl(var(--border)/0.65)] bg-[hsl(var(--background)/0.6)] px-3 py-2 text-[11px] leading-relaxed text-[hsl(var(--muted-foreground))] space-y-1">
+      <!-- 清晰换行模式说明框（存量 auto 已由下方升级提示卡完整说明，避免双框重复） -->
+      <div
+        v-if="!(savedStrmStrategy === 'auto' && strmStrategy === 'auto')"
+        class="rounded-xl border border-[hsl(var(--border)/0.65)] bg-[hsl(var(--background)/0.6)] px-3 py-2 text-[11px] leading-relaxed text-[hsl(var(--muted-foreground))] space-y-1"
+      >
         <p class="text-[hsl(var(--foreground)/0.9)]">
           <strong>当前方式（{{ strategyMeta.label }}）：</strong>{{ strategyMeta.note }}
         </p>
-        <p>{{ strategyMeta.detail }}</p>
+        <p v-if="strategyMeta.detail">{{ strategyMeta.detail }}</p>
       </div>
 
       <!-- 存量 auto 老用户温和升级提示条 -->
@@ -461,50 +458,33 @@ function goMediaTargets() {
         </button>
       </div>
 
-      <!-- 低频折叠：进阶联动选项（CAS 源优先级） -->
-      <div class="rounded-xl border border-[hsl(var(--border)/0.75)] bg-[hsl(var(--muted)/0.16)] overflow-hidden">
-        <button
-          type="button"
-          class="flex w-full items-center justify-between gap-2 px-3 py-2 text-left text-[11.5px] text-[hsl(var(--muted-foreground))] transition hover:bg-[hsl(var(--muted)/0.35)] hover:text-[hsl(var(--foreground))] cursor-pointer"
-          @click="advancedOpen = !advancedOpen"
-        >
-          <div class="flex flex-wrap items-center gap-2">
-            <span class="font-medium text-[hsl(var(--foreground))]">进阶联动选项（CAS 源优先级）</span>
-            <span class="rounded-full bg-[hsl(var(--muted))] px-2 py-0.5 text-[10.5px] text-[hsl(var(--muted-foreground))]">
-              {{ advancedSummaryLabel }}
-            </span>
-          </div>
-          <ChevronDown v-if="advancedOpen" class="h-3.5 w-3.5 shrink-0" />
-          <ChevronRight v-else class="h-3.5 w-3.5 shrink-0" />
-        </button>
-
-        <div v-if="advancedOpen" class="border-t border-[hsl(var(--border)/0.65)] px-3 py-3 space-y-3">
-          <div>
-            <label class="mb-1.5 block text-xs font-medium text-[hsl(var(--foreground))]">源优先级</label>
-            <div class="mp-tabs inline-flex w-full sm:max-w-xs">
-              <button
-                type="button"
-                class="mp-tab flex-1 justify-center py-1.5 text-xs"
-                :class="form.strm_source_priority === 'video_first' ? 'mp-tab--active' : ''"
-                :disabled="!canWrite"
-                @click="form.strm_source_priority = 'video_first'"
-              >
-                视频优先
-              </button>
-              <button
-                type="button"
-                class="mp-tab flex-1 justify-center py-1.5 text-xs"
-                :class="form.strm_source_priority === 'cas_first' ? 'mp-tab--active' : ''"
-                :disabled="!canWrite"
-                @click="form.strm_source_priority = 'cas_first'"
-              >
-                CAS 优先
-              </button>
-            </div>
-            <p class="mt-1 text-[11px] leading-relaxed text-[hsl(var(--muted-foreground))]">
-              同路径同时存在普通视频与 <code>.cas</code> 灾备清单时优先使用的播放源。
-            </p>
-          </div>
+      <!-- CAS 源优先级：仅 1 项配置，直接平铺于展开区，不再套二级折叠 -->
+      <div class="flex flex-wrap items-center justify-between gap-2.5 rounded-xl border border-[hsl(var(--border)/0.75)] bg-[hsl(var(--muted)/0.16)] px-3 py-2.5">
+        <div class="min-w-0">
+          <div class="text-xs font-medium text-[hsl(var(--foreground))]">CAS 源优先级</div>
+          <p class="mt-0.5 text-[11px] text-[hsl(var(--muted-foreground))]">
+            同路径同时存在普通视频与 <code>.cas</code> 灾备清单时优先使用的播放源
+          </p>
+        </div>
+        <div class="mp-tabs inline-flex shrink-0">
+          <button
+            type="button"
+            class="mp-tab px-3 py-1 text-xs"
+            :class="form.strm_source_priority === 'video_first' ? 'mp-tab--active' : ''"
+            :disabled="!canWrite"
+            @click="form.strm_source_priority = 'video_first'"
+          >
+            视频优先
+          </button>
+          <button
+            type="button"
+            class="mp-tab px-3 py-1 text-xs"
+            :class="form.strm_source_priority === 'cas_first' ? 'mp-tab--active' : ''"
+            :disabled="!canWrite"
+            @click="form.strm_source_priority = 'cas_first'"
+          >
+            CAS 优先
+          </button>
         </div>
       </div>
 

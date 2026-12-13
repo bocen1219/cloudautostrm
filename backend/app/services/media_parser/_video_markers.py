@@ -30,7 +30,7 @@ RE_MULTI_EP_ONLY = re.compile(
     r"(?<![A-Za-z0-9])(?:[Ee][Pp]?|EP)(\d{1,4})(?:[\s._\-]*[Ee][Pp]?|[\s]*[-~～–][\s]*[Ee]?[Pp]?)(\d{1,4})(?![\d])"
 )
 RE_MULTI_EP_CN = re.compile(r"第\s*(\d{1,4})\s*[-~～–至到]\s*(\d{1,4})\s*[集话話]")
-RE_SE = re.compile(r"(?<![A-Za-z0-9])[Ss](\d{1,2})[\s._\-]*[Ee](\d{1,6})(?![\d])")
+RE_SE = re.compile(r"(?<![A-Za-z0-9])[Ss](\d{1,2})[\s._\-]*[Ee][Pp]?(\d{1,6})(?![\d])")
 RE_SE_ALT = re.compile(r"(?<![\d])(\d{1,2})x(\d{1,6})(?![\d])")
 RE_COMPACT_S_DASH_E = re.compile(r"(?<![A-Za-z0-9])[Ss](\d{1,2})[\-_](\d{1,4})(?!\d)")
 RE_COMPACT_CN_S_E = re.compile(r"第\s*([0-9一二两三四五六七八九十百]{1,4})\s*季[\s._\-]*0*(\d{1,4})(?=$|[\s._\-])")
@@ -127,13 +127,21 @@ def extract_dates_and_strip(
                 if m_ch.start(1) >= m_tech.end():
                     ver_spans.append(m_ch.span(1))
 
-    # M-1: 无期号/版本词、非综艺路径且后方紧随明确电影发行年（如 `EVA 1.11 (2007) 1080p.BluRay`）时，
-    # 位于年份之前的 `1.11`/`2.22`/`3.33` 属于电影版本编号而非综艺月日，纳入保护区防误判为综艺
-    m_movie_yr = None if (has_version_or_part or is_variety_path or RE_VARIETY_PERIOD.search(work)) else _RE_MOVIE_RELEASE_YEAR.search(work)
-    if m_movie_yr is not None:
-        for m_sp in RE_SPACE_DATE_MMDD.finditer(work):
-            if m_sp.end() <= m_movie_yr.start():
-                ver_spans.append(m_sp.span())
+    # M-1: 无期号/版本词、非综艺路径且后方紧随明确电影发行年（如 `EVA 1.11 (2007) 1080p.BluRay`）或
+    # 文件名开头无前导片名 token 的小数片名（如 `2.22.2017.1080p.BluRay.x264`）时，纳入保护区防误判为综艺月日
+    if not has_version_or_part and not is_variety_path and not RE_VARIETY_PERIOD.search(work):
+        m_lead_dec = re.match(
+            r"^\s*(\d\.\d{2})(?=[\s._\-]+(?:(?:19|20)\d{2}(?!\d)|(?:2160p|1080[pi]|720p|4K|8K|BluRay|Blu-?Ray|BDRip|REMUX|WEB[-.\s]?DL|WEBRip|UHD|IMAX|x26[45]|HEVC)))",
+            work,
+            re.I,
+        )
+        if m_lead_dec is not None:
+            ver_spans.append(m_lead_dec.span(1))
+        m_movie_yr = _RE_MOVIE_RELEASE_YEAR.search(work)
+        if m_movie_yr is not None:
+            for m_sp in RE_SPACE_DATE_MMDD.finditer(work):
+                if m_sp.end() <= m_movie_yr.start():
+                    ver_spans.append(m_sp.span())
 
     def _in_ver(pos: int, end: int) -> bool:
         return any(s <= pos and end <= e for s, e in ver_spans)
@@ -303,7 +311,13 @@ def collect_episode_markers(
                     )
                 )
                 yi_ok = sep_tok != "一" or (not is_yi_q and (has_parent_context or len(tail) >= 2))
-                if yi_ok and 1 <= ev <= 999 and ev not in RES_NUMBERS and not is_unit and not is_yr:
+                # 守卫：无父目录上下文且形如 `007.No.Time.to.Die.2021` / `500.Days.of.Summer.2009` / `12.Angry.Men.1957` 的英文数字开头电影名
+                is_en_movie_title = (
+                    not has_parent_context
+                    and bool(re.search(r"(?:^|[\s._\-])(?:19|20)\d{2}(?:$|[\s._\-])", tail))
+                    and bool(re.match(r"^[A-Za-z][A-Za-z'\-]+(?:[\s._\-]+[A-Za-z][A-Za-z'\-]+)+", tail))
+                )
+                if yi_ok and not is_en_movie_title and 1 <= ev <= 999 and ev not in RES_NUMBERS and not is_unit and not is_yr:
                     if not re.match(r"^\d", tail) or (
                         sep_tok != "一" and re.match(r"^(?:2160p|1080p|720p|4k|uhd|hdr|dv|sdr|hevc|x265|x264)", tail, re.I)
                     ):

@@ -519,6 +519,14 @@ onMounted(() => {
     </div>
 
     <div
+      v-if="!loading && form.enabled"
+      data-testid="drama-wash-cross-format-note"
+      class="rounded-xl border border-emerald-500/25 bg-emerald-500/[0.06] px-3.5 py-2 text-[11px] leading-relaxed text-emerald-900 dark:text-emerald-200"
+    >
+      跨封装与版本槽位保护已就绪：同集换源异命名与 <code>.mp4 ↔ .mkv</code> 跨格式洗版将原地更新 <code>.strm</code> 保留播放器观看进度，并自动清理旧版媒体信息缓存；特别篇（S00）、不同剪辑版、分盘（CD1/CD2）与衍生加更版严格隔离不误洗。
+    </div>
+
+    <div
       v-if="!loading && upgradeQualityTokenTasks.length"
       data-testid="drama-wash-quality-token-tip"
       class="rounded-xl border border-sky-500/30 bg-sky-500/[0.07] px-3.5 py-2 text-[11px] leading-relaxed text-sky-900 dark:text-sky-200"

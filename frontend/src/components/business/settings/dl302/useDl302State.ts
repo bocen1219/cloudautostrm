@@ -12,7 +12,6 @@ import {
   History,
   Wrench,
   Sparkles,
-  Network,
 } from 'lucide-vue-next'
 import {
   cancelStrmPrefixAuditJob,
@@ -123,8 +122,8 @@ export function useDl302State(props: Dl302SectionProps) {
 
   const showQuarkCompareTable = ref(false)
 
-  type PolicySubTabKey = 'routes' | 'quark' | 'webdav' | 'cas' | 'proxy' | 'edge'
-  const POLICY_SUB_KEYS: readonly string[] = ['routes', 'quark', 'webdav', 'cas', 'proxy', 'edge']
+  type PolicySubTabKey = 'routes' | 'quark' | 'webdav' | 'cas' | 'proxy'
+  const POLICY_SUB_KEYS: readonly string[] = ['routes', 'quark', 'webdav', 'cas', 'proxy']
   const policySubTab = ref<PolicySubTabKey>('routes')
 
   const POLICY_SUB_TABS: ReadonlyArray<{
@@ -134,11 +133,10 @@ export function useDl302State(props: Dl302SectionProps) {
     advanced?: boolean
   }> = [
     { key: 'routes', label: '302 路由与加速', icon: Zap },
-    { key: 'quark', label: '夸克转码策略', icon: Sparkles },
+    { key: 'quark', label: '网盘专属策略', icon: Sparkles },
     { key: 'webdav', label: '外网 WebDAV', icon: Globe },
     { key: 'cas', label: 'CAS 秒传', icon: Database, advanced: true },
     { key: 'proxy', label: '播放器反代', icon: Server, advanced: true },
-    { key: 'edge', label: '外部边缘网关', icon: Network, advanced: true },
   ]
 
   async function selectPolicySubTab(sub: PolicySubTabKey) {
@@ -563,10 +561,16 @@ export function useDl302State(props: Dl302SectionProps) {
     }
     if (props.mode === 'policy') {
       handleTabSelect('dl302')
+      if (sub === 'edge') {
+        void router.replace({ path: '/settings', query: { section: 'plugins', builtin: 'edge_gateway' } })
+        return
+      }
       if (sub === 'accel') {
         policySubTab.value = 'routes'
         void loadAccelStats()
         void loadFirstPlayConfig()
+      } else if (sub === 'drives' || sub === 'drive_policies') {
+        policySubTab.value = 'quark'
       } else if (POLICY_SUB_KEYS.includes(sub)) {
         policySubTab.value = sub as PolicySubTabKey
         if (sub === 'cas') void loadCasEngine()
@@ -669,6 +673,7 @@ export function useDl302State(props: Dl302SectionProps) {
     quark_download_api: 'auto' as 'auto' | 'tv' | 'web',
     quark_intranet_transport: 'auto' as 'auto' | 'redirect' | 'proxy',
     pan123_transport: 'wan_proxy' as 'redirect' | 'proxy' | 'wan_proxy',
+    guangya_transport: 'auto' as 'auto' | 'redirect' | 'proxy',
     quark_play_mode: 'download' as 'all_streaming' | 'wan_streaming' | 'download',
     quark_wan_streaming_enabled: false,
     quark_lan_default_quality: '4k' as '4k' | 'super' | 'high' | 'low',
@@ -747,7 +752,7 @@ export function useDl302State(props: Dl302SectionProps) {
     { driveType: 'aliyun', route: '/dl2/aliyun', mode: '302 直连', label: '阿里云盘 (aliyun)', note: '优先 OpenAPI getDownloadUrl，回退 v2 直链' },
     { driveType: 'quark', route: '/dl2/quark', mode: 'TV真302/反代', label: '夸克网盘 (quark)', note: '有 TV 凭据优先走高速真 302（支持外网多码率），缺失时回退网页流式反代' },
     { driveType: 'uc', route: '/dl2/uc', mode: '流式反代', label: 'UC 网盘 (uc)', note: '长连接池 Range 流式反代 + 片头 2MB/片尾 1MB 内存快缓' },
-    { driveType: 'guangya', route: '/dl2/guangya', mode: '流式反代', label: '光鸭云盘 (guangya)', note: '长连接池 Range 流式反代 + 片头 2MB/片尾 1MB 内存快缓' },
+    { driveType: 'guangya', route: '/dl2/guangya', mode: '302 直连', label: '光鸭云盘 (guangya)', note: '支持免 Cookie 真 302 直连（小带宽 VPS 省流）与 8 MiB 流代绕 ms=1024 限速' },
   ] as const
 
   const dl2Stats = ref<Dl2StatsResult | null>(null)
@@ -1121,6 +1126,7 @@ export function useDl302State(props: Dl302SectionProps) {
       dl2_sticky_scope: form.dl2_sticky_scope,
       dl2_jit_timeout_sec: Number(form.dl2_jit_timeout_sec || 10),
       pan123_transport: form.pan123_transport,
+      guangya_transport: form.guangya_transport,
       quark_download_api: form.quark_download_api,
       quark_intranet_transport: form.quark_intranet_transport,
       quark_play_mode: form.quark_play_mode,
@@ -1279,6 +1285,10 @@ export function useDl302State(props: Dl302SectionProps) {
       data.pan123_transport === 'redirect' || data.pan123_transport === 'proxy' || data.pan123_transport === 'wan_proxy'
         ? data.pan123_transport
         : 'wan_proxy'
+    form.guangya_transport =
+      data.guangya_transport === 'redirect' || data.guangya_transport === 'proxy' || data.guangya_transport === 'auto'
+        ? data.guangya_transport
+        : 'auto'
     form.quark_wan_streaming_enabled = Boolean(data.quark_wan_streaming_enabled)
     form.quark_play_mode =
       data.quark_play_mode === 'all_streaming' || data.quark_play_mode === 'wan_streaming' || data.quark_play_mode === 'download'
@@ -1675,13 +1685,14 @@ export function useDl302State(props: Dl302SectionProps) {
         auto_balance: Boolean(form.auto_balance),
         dl2_strm_drives: [...form.dl2_strm_drives],
         dl2_route_strategy: form.dl2_route_strategy,
-        dl2_prefer_cached_account: Boolean(form.dl2_prefer_cached_account),
+        dl2_prefer_cached_account: true,
         dl2_default_master_policy: form.dl2_default_master_policy,
         dl2_sticky_scope: form.dl2_sticky_scope,
         dl2_jit_timeout_sec: Math.min(30, Math.max(3, Math.round(Number(form.dl2_jit_timeout_sec) || 10))),
         quark_download_api: form.quark_download_api,
         quark_intranet_transport: form.quark_intranet_transport,
         pan123_transport: form.pan123_transport,
+        guangya_transport: form.guangya_transport,
         quark_play_mode: form.quark_play_mode,
         quark_wan_streaming_enabled: form.quark_play_mode !== 'download',
         quark_lan_default_quality: form.quark_lan_default_quality,

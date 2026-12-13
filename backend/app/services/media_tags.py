@@ -342,6 +342,7 @@ def clean_rendered_filename(name: str, *, ext: str = "") -> str:
         return ""
     s = re.sub(r'[\\/:*?"<>|\r\n\t]+', " ", s)
     s = re.sub(r"[\(（]\s*[\)）]|\[\s*\]", "", s)
+    s = re.sub(r"\.+\s*-\s+", " - ", s)
     s = re.sub(r"\s*\.\s*", ".", s)
     s = re.sub(r"\.{2,}", ".", s)
     s = re.sub(r"\s*-\s*(?=\.)", "", s)

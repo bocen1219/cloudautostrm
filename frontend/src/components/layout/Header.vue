@@ -752,9 +752,9 @@ onBeforeUnmount(() => {
                 class="flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left text-xs font-medium text-[hsl(var(--foreground)/0.85)] transition hover:bg-[hsl(var(--accent))] hover:text-[hsl(var(--foreground))]"
                 @click="closeAllMenus"
               >
-                <Send :size="14" class="text-sky-500 dark:text-[var(--apple-gold)]" />
-                <span class="flex-1 truncate">Telegram 交流群</span>
-                <span v-if="telegramGroupHandle" class="font-mono text-[10px] text-[hsl(var(--muted-foreground))]">
+                <Send :size="14" class="shrink-0 text-sky-500 dark:text-[var(--apple-gold)]" />
+                <span class="shrink-0 whitespace-nowrap">Telegram 群</span>
+                <span v-if="telegramGroupHandle" class="ml-auto truncate font-mono text-[10px] text-[hsl(var(--muted-foreground))]">
                   {{ telegramGroupHandle }}
                 </span>
               </a>

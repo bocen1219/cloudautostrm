@@ -86,6 +86,7 @@ _DECLARATIVE_DL302_KEYS: tuple[str, ...] = (
     "quark_download_api",
     "quark_intranet_transport",
     "pan123_transport",
+    "guangya_transport",
     "quark_play_mode",
     "quark_wan_streaming_enabled",
     "quark_lan_default_quality",
@@ -136,7 +137,11 @@ _DECLARATIVE_ALLOWED_SYSTEM_CONFIG_KEYS: frozenset[str] = frozenset(
         "ai_provider",
         "emby_webhook",
         "outbound_proxy",
-        "drive_protocol_overrides", "openlist.fallback_mappings", "drama_source_reputation",
+        "drive_protocol_overrides",
+        "openlist.fallback_mappings",
+        "drama_source_reputation",
+        "builtin_extensions_config",
+        "learned_title_aliases",
     }
 )
 
@@ -703,87 +708,24 @@ def import_declarative_config(
     }
     skipped_system_config_keys: list[str] = []
     accel_config_changed = False
+    builtin_ext_changed = False
 
-    # 0. SystemConfig 键值对（白名单校验 + 递归保留已加密/明文旧密钥，禁止 "***"/"****" 覆写原密钥）
+    # 0. SystemConfig 键值对（白名单校验 + 递归保留已加密/明文旧密钥，拆至薄模块过棘轮）
     if isinstance(config.get("system_configs"), dict):
-        existing_sc = {r.config_key: r for r in db.scalars(select(SystemConfig)).all()}
-        for k, v in config["system_configs"].items():
-            key = str(k or "").strip()[:64]
-            if not key:
-                continue
-            if key not in _DECLARATIVE_ALLOWED_SYSTEM_CONFIG_KEYS:
-                if ignore_non_whitelisted_system_configs:
-                    skipped_system_config_keys.append(key)
-                    continue
-                raise ValueError(f"安全限制：不允许通过声明式配置导入修改未知或受保护系统配置键：{key}")
-            if v is None or is_masked_secret_placeholder(v):
-                continue
-            val_str = json.dumps(v, ensure_ascii=False) if isinstance(v, (dict, list)) else str(v)
-            if is_masked_secret_placeholder(val_str):
-                continue
-            try:
-                incoming_obj = json.loads(val_str)
-            except (TypeError, ValueError):
-                incoming_obj = None
-            if key in ("drama_quality_policy", "playback_first_play_config", "playback_accel_config", "drive_protocol_overrides", "drama_source_reputation"):
-                if not isinstance(incoming_obj, dict):
-                    raise ValueError(f"system_configs.{key} 必须为 JSON 对象")
-                incoming_obj = _normalize_special_system_config(key, incoming_obj)
-                val_str = json.dumps(incoming_obj, ensure_ascii=False)
-            elif key == "monitor_organize.redundant_account_dirs":
-                from app.services.monitor_organize.redundant import validate_account_redundant_settings
-                if not isinstance(incoming_obj, dict):
-                    raise ValueError("system_configs.monitor_organize.redundant_account_dirs 必须为 JSON 对象")
-                raw_custom_enabled = incoming_obj.get("custom_enabled", False)
-                if not isinstance(raw_custom_enabled, bool):
-                    raise ValueError("system_configs.monitor_organize.redundant_account_dirs.custom_enabled 必须为布尔值")
-                incoming_obj = validate_account_redundant_settings(
-                    db, custom_enabled=raw_custom_enabled,
-                    accounts=incoming_obj.get("accounts") if "accounts" in incoming_obj else {}, check_conflicts=True,
-                )
-                val_str = json.dumps(incoming_obj, ensure_ascii=False)
-            if key in existing_sc:
-                old_raw = existing_sc[key].config_json or ""
-                final_val = val_str
-                if isinstance(incoming_obj, (dict, list)):
-                    was_encrypted = is_encrypted(old_raw)
-                    old_plain = decrypt_secret(old_raw) if was_encrypted else old_raw
-                    try:
-                        old_obj = json.loads(old_plain) if old_plain else ({} if isinstance(incoming_obj, dict) else [])
-                    except (TypeError, ValueError):
-                        old_obj = {} if isinstance(incoming_obj, dict) else []
-                    _validate_declarative_system_config_node(key, incoming_obj, old_obj, db=db)
-                    if isinstance(incoming_obj, dict) and isinstance(old_obj, dict):
-                        merged_obj = merge_preserved_secrets(incoming_obj, old_obj)
-                        merged_json = json.dumps(merged_obj, ensure_ascii=False)
-                        if merged_obj == old_obj:
-                            diff["system_configs"]["unchanged"] += 1
-                            continue
-                        final_val = encrypt_secret(merged_json) if was_encrypted else merged_json
-                else:
-                    if val_str.strip().lower().startswith(("http://", "https://", "socks5://", "socks5h://")):
-                        _validate_declarative_url_value(val_str, field_label=f"system_configs.{key}")
-                if existing_sc[key].config_json != final_val:
-                    diff["system_configs"]["update"] += 1
-                    if key == "playback_accel_config":
-                        accel_config_changed = True
-                    if not dry_run:
-                        existing_sc[key].config_json = final_val
-                else:
-                    diff["system_configs"]["unchanged"] += 1
-            else:
-                if isinstance(incoming_obj, (dict, list)):
-                    _validate_declarative_system_config_node(key, incoming_obj, None, db=db)
-                elif val_str.strip().lower().startswith(("http://", "https://", "socks5://", "socks5h://")):
-                    _validate_declarative_url_value(val_str, field_label=f"system_configs.{key}")
-                diff["system_configs"]["create"] += 1
-                if key == "playback_accel_config":
-                    accel_config_changed = True
-                if not dry_run:
-                    db.add(SystemConfig(config_key=key, config_json=val_str))
-            if not dry_run and key == "drive_protocol_overrides" and isinstance(incoming_obj, dict):
-                from app.services.lsdir_engine.profiles import set_runtime_drive_protocol_overrides
-                set_runtime_drive_protocol_overrides(incoming_obj)
+        from app.services.backup_restore_parts.system_config_validators import import_declarative_system_configs
+
+        accel_config_changed, builtin_ext_changed = import_declarative_system_configs(
+            db,
+            config["system_configs"],
+            allowed_keys=_DECLARATIVE_ALLOWED_SYSTEM_CONFIG_KEYS,
+            dry_run=dry_run,
+            ignore_non_whitelisted=ignore_non_whitelisted_system_configs,
+            diff_entry=diff["system_configs"],
+            skipped_keys=skipped_system_config_keys,
+            normalize_special_fn=_normalize_special_system_config,
+            validate_node_fn=_validate_declarative_system_config_node,
+            validate_url_fn=_validate_declarative_url_value,
+        )
 
     # 0.5 v2.50.0 (M-19) / v2.60.3 / v3.2.0: OpenList + DL302 / STRM / proxy_targets 全局配置
     if isinstance(config.get("openlist_settings"), dict):
@@ -791,74 +733,18 @@ def import_declarative_config(
         import_openlist_declarative_section(db, config["openlist_settings"], dry_run=dry_run, diff_entry=diff["openlist_settings"])
     dl302_changed, dl302_proxy_changed = False, False
     if isinstance(config.get("dl302_settings"), dict):
-        from app.services.dl302_settings import PAN123_TRANSPORTS, get_or_create_dl302_setting, load_dl302_config, update_dl302_setting, validate_proxy_targets
+        from app.services.backup_restore_parts.system_config_validators import import_declarative_dl302_settings
 
-        cur_dl = load_dl302_config(get_or_create_dl302_setting(db))
-        incoming_dl: dict[str, object] = {}
-        for dk in _DECLARATIVE_DL302_KEYS:
-            if dk not in config["dl302_settings"]:
-                continue
-            val = config["dl302_settings"][dk]
-            if dk in _DECLARATIVE_DL302_BOOL_KEYS:
-                if not isinstance(val, bool):
-                    raise ValueError(f"dl302_settings.{dk} 必须是布尔值 (true/false)")
-            if dk == "copy_download_mode":
-                if not isinstance(val, str) or val.strip() not in {"0", "1"}:
-                    raise ValueError("dl302_settings.copy_download_mode 仅支持 '0' 或 '1'")
-                val = val.strip()
-            if dk == "pan123_transport" and val is not None:
-                if not isinstance(val, str) or val.strip().lower() not in PAN123_TRANSPORTS:
-                    raise ValueError("dl302_settings.pan123_transport 仅支持 'redirect'、'proxy' 或 'wan_proxy'")
-                val = val.strip().lower()
-            if dk == "dl2_url_token":
-                if val is None or is_masked_secret_placeholder(val):
-                    continue
-            if dk == "proxy_url" and isinstance(val, str) and is_masked_secret_placeholder(val):
-                continue
-            if dk == "proxy_targets":
-                if not isinstance(val, list):
-                    raise ValueError("dl302_settings.proxy_targets 必须是数组")
-                from app.core.errors import ApiError
-
-                existing_targets = cur_dl.get("proxy_targets") if isinstance(cur_dl.get("proxy_targets"), list) else []
-                existing_by_id = {
-                    str(t.get("id") or "").strip(): t for t in existing_targets if isinstance(t, dict) and str(t.get("id") or "").strip()
-                }
-                existing_by_name = {
-                    str(t.get("name") or "").strip(): t for t in existing_targets if isinstance(t, dict) and str(t.get("name") or "").strip()
-                }
-                prepared_targets: list[dict[str, Any]] = []
-                for item_t in val:
-                    if not isinstance(item_t, dict):
-                        raise ValueError("dl302_settings.proxy_targets 每项必须是 JSON 对象")
-                    t_copy = dict(item_t)
-                    raw_turl = str(t_copy.get("target_url") or t_copy.get("url") or "").strip()
-                    if raw_turl and ("***" in raw_turl):
-                        tid = str(t_copy.get("id") or "").strip()
-                        tname = str(t_copy.get("name") or "").strip()
-                        prev = existing_by_id.get(tid) or existing_by_name.get(tname)
-                        if isinstance(prev, dict) and str(prev.get("target_url") or "").strip():
-                            t_copy["target_url"] = str(prev["target_url"]).strip()
-                    prepared_targets.append(t_copy)
-                try:
-                    serialized_targets = validate_proxy_targets(prepared_targets)
-                except ApiError as exc:
-                    raise ValueError(exc.message) from exc
-                val = json.loads(serialized_targets or "[]")
-            if dk in {"strm_prefix_url", "proxy_url"} and isinstance(val, str) and val.strip():
-                _validate_declarative_url_value(val, field_label=f"dl302_settings.{dk}")
-            if dk == "strm_root_dir" and isinstance(val, str) and val.strip():
-                validate_strm_root_path(val)
-            if cur_dl.get(dk) != val:
-                incoming_dl[dk] = val
-        if incoming_dl:
-            diff["dl302_settings"]["update"] = len(incoming_dl)
-            dl302_changed = True
-            dl302_proxy_changed = any(k in incoming_dl for k in ("proxy_targets", "intranet_cidrs", "strm_root_dir"))
-            if not dry_run:
-                update_dl302_setting(db, payload=incoming_dl)
-        else:
-            diff["dl302_settings"]["unchanged"] = 1
+        dl302_changed, dl302_proxy_changed = import_declarative_dl302_settings(
+            db,
+            config["dl302_settings"],
+            allowed_keys=_DECLARATIVE_DL302_KEYS,
+            bool_keys=_DECLARATIVE_DL302_BOOL_KEYS,
+            dry_run=dry_run,
+            diff_entry=diff["dl302_settings"],
+            validate_url_fn=_validate_declarative_url_value,
+            validate_strm_root_fn=validate_strm_root_path,
+        )
 
     # 1. 配额中心配置
     if isinstance(config.get("quota_scheduler"), dict):
@@ -1345,6 +1231,25 @@ def import_declarative_config(
                 notify_playback_sync(reload_reverse_proxy=dl302_proxy_changed, clear_dl2_cache=True)
             except Exception as exc:
                 logger.debug("config_import post-hook playback sync skipped err=%s", exc)
+        if builtin_ext_changed:
+            try:
+                from app.extensions.runtime.task_scheduler import task_scheduler_manager
+                from app.services.builtin_extensions import (
+                    apply_builtin_extension_schedules,
+                    is_builtin_module_enabled,
+                )
+
+                apply_builtin_extension_schedules(
+                    task_scheduler_manager,
+                    library_health_enabled=is_builtin_module_enabled(db, "library_health"),
+                )
+                from app.services.openlist_drive_plugin import notify_openlist_plugin_state_changed
+
+                notify_openlist_plugin_state_changed(
+                    enabled=is_builtin_module_enabled(db, "openlist_drive"),
+                )
+            except Exception as exc:
+                logger.debug("config_import post-hook builtin_extensions schedule sync skipped err=%s", exc)
         try:
             from app.services import offline_downloads
             from app.services.dl302_strm_parts.audit import invalidate_strm_prefix_audit_cache
@@ -1733,6 +1638,29 @@ def _inspect_dl302_sqlite_snapshot(db_bytes: bytes) -> dict[str, Any]:
     return summary
 
 
+def _run_full_database_restore_post_hooks() -> None:
+    """整库恢复完成后统一失效播放面、离线、STRM 审计、学习别名缓存并热同步官方扩展调度。"""
+    try:
+        from app.services.playback_sync import notify_playback_sync
+
+        notify_playback_sync(clear_dl2_cache=True, invalidate_accounts=True, return_detail=True)
+    except Exception as sync_exc:
+        logger.debug("full_database restore post-hook playback sync skipped err=%s", sync_exc)
+    try:
+        from app.extensions.runtime.task_scheduler import task_scheduler_manager
+        from app.services import offline_downloads
+        from app.services.builtin_extensions import apply_builtin_extension_schedules
+        from app.services.dl302_strm_parts.audit import invalidate_strm_prefix_audit_cache
+        from app.services.monitor_organize.learned_aliases import invalidate_learned_aliases_cache
+
+        offline_downloads.mark_pending_offline_tasks_dirty()
+        invalidate_strm_prefix_audit_cache()
+        invalidate_learned_aliases_cache()
+        apply_builtin_extension_schedules(task_scheduler_manager)
+    except Exception as state_exc:
+        logger.debug("full_database restore post-hook state invalidation skipped err=%s", state_exc)
+
+
 def restore_backup_snapshot(
     db: Session,
     filename: str,
@@ -2012,24 +1940,7 @@ def restore_backup_snapshot(
                 if cleared_cnt > 0:
                     restored_items.append(f"cas_store_cleared({cleared_cnt})")
 
-        try:
-            from app.services.playback_sync import notify_playback_sync
-
-            notify_playback_sync(
-                clear_dl2_cache=True,
-                invalidate_accounts=True,
-                return_detail=True,
-            )
-        except Exception as sync_exc:
-            logger.debug("full_database restore post-hook playback sync skipped err=%s", sync_exc)
-        try:
-            from app.services import offline_downloads
-            from app.services.dl302_strm_parts.audit import invalidate_strm_prefix_audit_cache
-
-            offline_downloads.mark_pending_offline_tasks_dirty()
-            invalidate_strm_prefix_audit_cache()
-        except Exception as state_exc:
-            logger.debug("full_database restore post-hook state invalidation skipped err=%s", state_exc)
+        _run_full_database_restore_post_hooks()
 
         operation_logs.write_operation_log(
             None if main_sqlite_restored else db,

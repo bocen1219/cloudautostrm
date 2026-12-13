@@ -27,6 +27,7 @@ from app.core.net_safety import (
 from app.core.permissions import TASK_READ, TASK_RUN, TASK_WRITE
 from app.db.session import get_db
 from app.extensions.adapters.adapter_factory import AdapterFactory
+from app.services.drive_account_roles import ensure_account_allows_ingest
 from app.models.category_rule import CategoryRule
 from app.models.drive_account import DriveAccount
 from app.models.monitor_file_record import MonitorFileRecord
@@ -295,6 +296,7 @@ def create_source(
     current: CurrentUser = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
+    if (payload.source_type or "account") != "local": ensure_account_allows_ingest(db, account_name=payload.account_name, scene="监控整理源")
     source = MonitorSource(**payload.model_dump())
     db.add(source)
     db.flush()
@@ -342,6 +344,8 @@ def update_source(
         data["account_name"] = ""  # 本地源与网盘账号无关
     elif source_type in ("account", "offline") and "account_name" in data and not str(data.get("account_name") or "").strip():
         raise bad_request("MONITOR_SOURCE_ACCOUNT", "网盘/离线源必须填写 account_name")
+    elif source_type in ("account", "offline"):
+        ensure_account_allows_ingest(db, account_name=str(data.get("account_name") or source.account_name or ""), scene="监控整理源")
     for key, value in data.items():
         setattr(source, key, value)
     _audit(db, current, request, action="monitor_organize.source.update", target_type="monitor_source", target_id=str(source_id))
@@ -1386,7 +1390,7 @@ def identify_test(payload: IdentifyTestIn, db: Session = Depends(get_db), curren
         reason=data.get("reason") or "",
         folder_name=data.get("folder_name") or "",
         file_name=data.get("file_name") or "",
-        candidates=data.get("candidates") or [],
+        candidates=data.get("candidates") or [], learned_alias_hit=bool(data.get("learned_alias_hit")),
         cache=IdentifyCacheMetaOut(
             hit=bool(cache_meta.get("hit", result.cache_hit)),
             source=cache_meta.get("source", result.cache_source),

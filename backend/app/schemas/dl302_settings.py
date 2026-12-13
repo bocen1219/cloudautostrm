@@ -78,6 +78,7 @@ class DL302SupportedAccountOut(BaseModel):
     drive_name: str
     enabled: bool = False
     is_default: bool = False
+    account_role: str = "standalone"
     dl2_weight: int = 100
     runtime_status: str | None = None
     nickname: str | None = None
@@ -168,6 +169,7 @@ class DL302ConfigOut(BaseModel):
     quark_download_api: Literal["auto", "tv", "web"] = "auto"
     quark_intranet_transport: Literal["auto", "redirect", "proxy"] = "auto"
     pan123_transport: Literal["redirect", "proxy", "wan_proxy"] = "wan_proxy"
+    guangya_transport: Literal["auto", "redirect", "proxy"] = "auto"
     quark_play_mode: Literal["all_streaming", "wan_streaming", "download"] = "download"
     quark_wan_streaming_enabled: bool = False
     quark_lan_default_quality: Literal["4k", "super", "high", "low"] = "4k"
@@ -210,6 +212,7 @@ class DL302ConfigUpdateIn(BaseModel):
     quark_download_api: Literal["auto", "tv", "web"] | None = Field(default=None)
     quark_intranet_transport: Literal["auto", "redirect", "proxy"] | None = Field(default=None)
     pan123_transport: Literal["redirect", "proxy", "wan_proxy"] | None = Field(default=None)
+    guangya_transport: Literal["auto", "redirect", "proxy"] | None = Field(default=None)
     quark_play_mode: Literal["all_streaming", "wan_streaming", "download"] | None = Field(default=None)
     quark_wan_streaming_enabled: bool | None = Field(default=None)
     quark_lan_default_quality: Literal["4k", "super", "high", "low"] | None = Field(default=None)

@@ -57,17 +57,18 @@ _SPECIAL_KEYWORDS: tuple[str, ...] = (
     "衍生",
 )
 
-_REGULAR_HINTS_RE = re.compile(r"(?:第\s*\d{1,3}\s*[期集话話回](?:\s*[上中下])?|正片|完整版)")
+_CN_NUM_CHARS = r"[0-9一二两三四五六七八九十百零〇]{1,6}"
+_REGULAR_HINTS_RE = re.compile(rf"(?:第\s*{_CN_NUM_CHARS}\s*[期集话話回](?:\s*[上中下])?|正片|完整版)")
 
 _RE_SE = re.compile(r"(?<![A-Za-z0-9])S(?P<season>\d{1,2})E(?P<episode>\d{1,4})(?![A-Za-z0-9])", re.I)
 _RE_DATE_SEP = re.compile(r"(?<!\d)(?P<y>19\d{2}|20\d{2})[-._年/](?P<m>\d{1,2})[-._月/](?P<d>\d{1,2})日?(?!\d)")
 _RE_DATE_COMPACT = re.compile(r"(?<!\d)(?P<y>19\d{2}|20\d{2})(?P<m>0[1-9]|1[0-2])(?P<d>0[1-9]|[12]\d|3[01])(?!\d)")
-_RE_CN_SEASON = re.compile(r"第\s*[0-9一二三四五六七八九十百]+\s*季")
-_RE_PERIOD_NO = re.compile(r"第\s*(?P<num>\d{1,3})\s*[期集话話回]")
+_RE_CN_SEASON = re.compile(r"第\s*[0-9一二两三四五六七八九十百零〇]+\s*季")
+_RE_PERIOD_NO = re.compile(rf"第\s*(?P<num>{_CN_NUM_CHARS})\s*[期集话話回]")
 _RE_PART_EXPLICIT = re.compile(
-    r"(?:先导片?|第\s*\d{1,3}\s*[期集话話回]|加更|彩蛋|特辑|正片|[\s._\-（(\[【])\s*([上中下])(?:集|篇|部|半)?(?:$|[\s._\-:：,，、—–|（(\[【）)\]】]|(?=\d{3,4}p))",
+    rf"(?:先导片?|第\s*{_CN_NUM_CHARS}\s*[期集话話回]|加更|彩蛋|特辑|正片|[\s._\-（(\[【])\s*([上中下])(?:集|篇|部|半)?(?:$|[\s._\-:：,，、—–|（(\[【）)\]】]|(?=\d{{3,4}}p))",
 )
-_RE_PART_TAIL = re.compile(r"(?:先导片|第\d{1,3}[期集]|加更|彩蛋)([上中下])(?:$|[\s._\-:：,，、—–|（(\[【])")
+_RE_PART_TAIL = re.compile(rf"(?:先导片|第\s*{_CN_NUM_CHARS}\s*[期集话話回]|加更|彩蛋)([上中下])(?:$|[\s._\-:：,，、—–|（(\[【])")
 _RE_QUALITY_TOKEN = re.compile(
     r"(?<![A-Za-z0-9])("
     r"2160p|4k|uhd|1080p|720p|480p|"
@@ -236,7 +237,9 @@ def parse_filename_for_tmdb_match(
     period_no: int | None = None
     m_p = _RE_PERIOD_NO.search(stem)
     if m_p:
-        period_no = int(m_p.group("num"))
+        from app.services.media_parser.normalizers import parse_cn_number
+
+        period_no = parse_cn_number(m_p.group("num"))
 
     part = _extract_part(stem)
     is_special = any(kw in stem for kw in _SPECIAL_KEYWORDS)
@@ -298,7 +301,12 @@ class TmdbEpisodeIndex:
                 air_str = str(ep_raw.get("air_date") or "").strip()
                 air_dt = _parse_iso_date(air_str)
                 m_p = _RE_PERIOD_NO.search(ep_name)
-                ep_period = int(m_p.group("num")) if m_p else None
+                if m_p:
+                    from app.services.media_parser.normalizers import parse_cn_number
+
+                    ep_period = parse_cn_number(m_p.group("num"))
+                else:
+                    ep_period = None
                 entry = TmdbEpisodeEntry(
                     season_number=sn,
                     episode_number=eno,
@@ -396,10 +404,10 @@ def _score_candidate(
     elif sig.is_regular_hint and ep.season_number == 0 and any(kw in ep.name for kw in _SPECIAL_KEYWORDS):
         score -= 0.08
 
-    # 5. 期号辅助信号（第N期）
+    # 5. 期号辅助信号（第N期；无日期文件名凭精确期号作为主信号防漏召回）
     if sig.period_no is not None:
         if ep.period_no is not None and ep.period_no == sig.period_no:
-            score += 0.10
+            score += 0.50 if sig.air_date is None else 0.10
             reasons.append(f"期号一致(第{sig.period_no}期)")
         elif ep.period_no is not None and ep.period_no != sig.period_no:
             score -= 0.15
@@ -468,6 +476,11 @@ def match_file_to_tmdb_episode(
             for ep in index.all_episodes:
                 if ep.air_date is not None and abs((ep.air_date - sig.air_date).days) <= max_win:
                     _add_cand(ep)
+
+    if not candidates and sig.period_no is not None:
+        for ep in index.all_episodes:
+            if ep.period_no is not None and ep.period_no == sig.period_no:
+                _add_cand(ep)
 
     if not candidates and sig.clean_title:
         # 无日期候选时，按标题相似度在全部 Episode 中召回 Top 20

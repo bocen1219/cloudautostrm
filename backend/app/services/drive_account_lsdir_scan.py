@@ -1977,15 +1977,10 @@ def _load_scan_account_context(*, account_id: int, source: str, scan_label: str)
         if account is None:
             logger.warning("drive account lsdir %s aborted: account not found account_id=%s source=%s", scan_label, account_id, source)
             return None
-        if str(getattr(account, "runtime_status", "") or "") != "active":
-            logger.info(
-                "drive account lsdir %s skipped: inactive account_id=%s account_name=%s source=%s runtime_status=%s",
-                scan_label,
-                account_id,
-                account.name,
-                source,
-                getattr(account, "runtime_status", None),
-            )
+        from app.services.openlist_drive_plugin import is_openlist_account_dormant  # OL-INV-4：插件关闭时 openlist 账号静默休眠零扫盘
+        dormant = is_openlist_account_dormant(account.drive_type, db=db)
+        if dormant or str(getattr(account, "runtime_status", "") or "") != "active":
+            logger.info("drive account lsdir %s skipped: inactive account_id=%s account_name=%s source=%s runtime_status=%s dormant=%s", scan_label, account_id, account.name, source, getattr(account, "runtime_status", None), dormant)
             return None
         runtime_config = AdapterRegistry.parse_config_json(account.drive_type, account.config_json, account.cookie)
         runtime_cookie = AdapterRegistry.serialize_config(account.drive_type, runtime_config)
@@ -2341,7 +2336,8 @@ def _wait_for_account_rate_limit(
 def _resolve_dir_fid(adapter, dir_path: str, *, raise_on_error: bool = False) -> str | None:
     normalized_path = _normalize_parent_path(dir_path)
     if normalized_path == "/":
-        return "0"
+        from app.services.lsdir_engine.profiles import get_drive_scan_profile
+        return str(get_drive_scan_profile(str(getattr(adapter, "DRIVE_TYPE", "") or "")).root_fid or "0")
     try:
         fid_list = adapter.get_fids([normalized_path]) or []
     except Exception as exc:

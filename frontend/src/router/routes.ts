@@ -41,6 +41,10 @@ export const appRoutes: RouteRecordRaw[] = [
         redirect: '/organize/files',
       },
       {
+        path: 'organize',
+        redirect: '/organize/records',
+      },
+      {
         // v2.41.6: 工作流编排已从前端下线，旧书签平滑跳转至「整理 → 监控与整理目录」
         path: 'workflows',
         redirect: '/organize/directories',

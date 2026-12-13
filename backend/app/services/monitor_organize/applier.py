@@ -37,11 +37,15 @@ class ApplyOutcome:
     status: str = "skipped"  # applied / skipped / failed / redundant / needs_confirm / unsupported
     dest_path: str = ""
     dest_fid: str | None = None
+    applied_file_fid: str = ""
     error: str = ""
     message: str = ""
     old_redundant_path: str = ""
     old_redundant_fid: str | None = None
     old_origin_name: str = ""
+    old_actual_name: str = ""
+    old_dest_path: str = ""
+    replaced_old_fid: str = ""
     old_size: int = 0
 
 
@@ -724,6 +728,8 @@ def execute_item(
     wash_rules: dict[str, Any] | None = None,
     existing_origin_name: str | None = None,
     source_root: str = "",
+    allow_hdr_variants_coexist: bool = False,
+    lookup_origin_name_fn: Any = None,
 ) -> ApplyOutcome:
     """执行单个计划项：确保目标目录 → 冲突判定 → rename → move。
 
@@ -811,86 +817,22 @@ def execute_item(
     existing = {_entry_name(e) for e in entries if not _entry_is_dir(e) and _entry_name(e)}
     staged_replace_backups: list[tuple[str, str]] = []
     upgraded_old_backup: dict[str, Any] | None = None
+    cross_format_target: dict[str, Any] | None = None
     upgrade_cmp_detail = ""
     if final_name in existing:
         if conflict_policy == "upgrade" and redundant_root:
-            from app.services.monitor_organize import wash_rules as wash_rules_mod
+            from app.services.monitor_organize import cross_format_wash as cfw
 
-            matched_entries = [
-                entry
-                for entry in entries
-                if not _entry_is_dir(entry)
-                and _entry_name(entry) == final_name
-                and (entry.get("fid") or entry.get("fs_id") or entry.get("file_id") or entry.get("id"))
-            ]
-            old_entries = [
-                entry
-                for entry in matched_entries
-                if str(entry.get("fid") or entry.get("fs_id") or entry.get("file_id") or entry.get("id")) != str(fid)
-            ]
-            if not old_entries:
-                if matched_entries:
-                    return ApplyOutcome(
-                        status="applied",
-                        dest_path=dest_path,
-                        dest_fid=dir_fid,
-                        message=f"源文件已在目标位置且同名，无需重复洗版：{dest_path}",
-                    )
-            else:
-                primary_old = old_entries[0]
-                old_fid = str(primary_old.get("fid") or primary_old.get("fs_id") or primary_old.get("file_id") or primary_old.get("id"))
-                old_size = _entry_size(primary_old)
-                old_label_name = str(existing_origin_name or "").strip() or final_name
-                should_upgrade, upgrade_cmp_detail = wash_rules_mod.compare_for_upgrade(
-                    incoming_name=origin_name,
-                    incoming_size=source_size,
-                    existing_name=old_label_name,
-                    existing_size=old_size,
-                    rules=wash_rules,
-                )
-                if not should_upgrade:
-                    red_out = _move_to_redundant(
-                        adapter,
-                        fid=fid,
-                        origin_name=origin_name,
-                        final_name=final_name,
-                        rel_dir=rel_dir,
-                        redundant_root=redundant_root,
-                        layout=redundant_layout,
-                        task_name=redundant_task_name,
-                        dir_cache=cache,
-                        retries=retries,
-                    )
-                    if red_out.status == "redundant":
-                        red_out.message = f"智能洗版保留库内旧版（{upgrade_cmp_detail}），新文件已移入冗余区：{red_out.dest_path}"
-                    return red_out
-                # 新文件更优：先把旧目标安全移入冗余区，新文件确认落盘后再保留；若新文件失败则自动还原旧版
-                old_red = _move_to_redundant(
-                    adapter,
-                    fid=old_fid,
-                    origin_name=final_name,
-                    final_name=final_name,
-                    rel_dir=rel_dir,
-                    redundant_root=redundant_root,
-                    layout=redundant_layout,
-                    task_name=redundant_task_name,
-                    dir_cache=cache,
-                    retries=retries,
-                )
-                if old_red.status != "redundant":
-                    return ApplyOutcome(
-                        status="skipped",
-                        dest_path=dest_path,
-                        message=f"智能洗版移走旧版失败（已保留原状）：{old_red.message}",
-                    )
-                upgraded_old_backup = {
-                    "red_fid": str(old_red.dest_fid or old_fid),
-                    "red_path": old_red.dest_path,
-                    "orig_name": final_name,
-                    "orig_label": old_label_name,
-                    "orig_dir_fid": dir_fid,
-                    "size": old_size,
-                }
+            early_out, upgraded_old_backup, upgrade_cmp_detail = cfw.prepare_same_name_upgrade(
+                adapter, fid=str(fid), origin_name=origin_name, final_name=final_name, dest_path=dest_path,
+                dir_fid=dir_fid, entries=entries, source_size=source_size, existing_origin_name=existing_origin_name,
+                wash_rules=wash_rules, rel_dir=rel_dir, redundant_root=redundant_root,
+                redundant_layout=redundant_layout, redundant_task_name=str(redundant_task_name or ""),
+                cache=cache, retries=retries, entry_name_fn=_entry_name, entry_is_dir_fn=_entry_is_dir,
+                entry_size_fn=_entry_size, move_to_redundant_fn=_move_to_redundant, outcome_cls=ApplyOutcome,
+            )
+            if early_out is not None:
+                return early_out
         elif conflict_policy == "redundant" and redundant_root:
             check_keys = [str(k).strip().lower() for k in (dedupe_by or ["target_name", "size"])]
             if "size" in check_keys and source_size is not None and int(source_size) > 0:
@@ -988,6 +930,20 @@ def execute_item(
                     if not _delete_fids(adapter, old_fids):
                         return ApplyOutcome(status="skipped", dest_path=dest_path, message="冲突策略 replace 删除旧目标文件失败或适配器不支持 delete，已跳过")
 
+    elif conflict_policy == "upgrade" and redundant_root:
+        from app.services.monitor_organize import cross_format_wash as cfw
+
+        cf_early, cross_format_target, upgrade_cmp_detail = cfw.prepare_cross_format_upgrade(
+            adapter, fid=str(fid), origin_name=origin_name, final_name=final_name, target_dir=target_dir,
+            in_place=in_place, entries=entries, source_size=source_size, wash_rules=wash_rules, rel_dir=rel_dir,
+            redundant_root=redundant_root, redundant_layout=redundant_layout, redundant_task_name=str(redundant_task_name or ""),
+            cache=cache, retries=retries, allow_hdr_variants_coexist=allow_hdr_variants_coexist,
+            lookup_origin_name_fn=lookup_origin_name_fn, norm_join_fn=norm_join, entry_name_fn=_entry_name,
+            entry_is_dir_fn=_entry_is_dir, entry_size_fn=_entry_size, move_to_redundant_fn=_move_to_redundant,
+        )
+        if cf_early is not None:
+            return cf_early
+
     def _restore_staged_replace_backups() -> tuple[bool, str]:
         rollback_errors: list[str] = []
         for bak_fid, orig_old_name in staged_replace_backups:
@@ -995,38 +951,13 @@ def execute_item(
                 rb_resp = _call_with_retry(adapter.rename, bak_fid, orig_old_name, retries=1)
                 rb_code = rb_resp.get("code") if isinstance(rb_resp, dict) else None
                 if rb_code not in (None, 0):
-                    msg = (rb_resp or {}).get("message") if isinstance(rb_resp, dict) else ""
-                    rollback_errors.append(f"replace 占位恢复返回非 0（code={rb_code} {msg}）")
-                    logger.warning("replace 失败后恢复旧目标返回非 0 fid=%s name=%s code=%s", bak_fid, orig_old_name, rb_code)
+                    rollback_errors.append(f"replace 占位恢复返回非 0（code={rb_code}）")
             except Exception as rb_old_exc:
                 rollback_errors.append(f"replace 占位恢复异常（{rb_old_exc}）")
-                logger.warning("replace 失败后恢复旧目标失败 fid=%s name=%s err=%s", bak_fid, orig_old_name, rb_old_exc)
         if upgraded_old_backup is not None:
-            try:
-                rb_fid = str(upgraded_old_backup["red_fid"])
-                rb_name = str(upgraded_old_backup["orig_name"])
-                r_ren = _call_with_retry(adapter.rename, rb_fid, rb_name, retries=1)
-                ren_code = r_ren.get("code") if isinstance(r_ren, dict) else None
-                if ren_code not in (None, 0):
-                    rmsg = (r_ren or {}).get("message") if isinstance(r_ren, dict) else ""
-                    rollback_errors.append(f"旧版改回原名失败（code={ren_code} {rmsg}）")
-                    logger.warning("upgrade 失败后恢复旧版改名返回非 0 red_path=%s code=%s", upgraded_old_backup.get("red_path"), ren_code)
-                else:
-                    r_data = r_ren.get("data") if isinstance(r_ren, dict) else None
-                    rb_move_fid = _derive_renamed_fid(rb_fid, rb_name, r_data)
-                    r_mv = _call_with_retry(adapter.move_files, [rb_move_fid], upgraded_old_backup["orig_dir_fid"], retries=1)
-                    mv_code = r_mv.get("code") if isinstance(r_mv, dict) else None
-                    if mv_code not in (None, 0):
-                        mmsg = (r_mv or {}).get("message") if isinstance(r_mv, dict) else ""
-                        rollback_errors.append(f"旧版移回原目录失败（code={mv_code} {mmsg}）")
-                        logger.warning("upgrade 失败后恢复旧版移回返回非 0 red_path=%s code=%s", upgraded_old_backup.get("red_path"), mv_code)
-            except Exception as rb_upg_exc:
-                rollback_errors.append(f"旧版恢复异常（{rb_upg_exc}）")
-                logger.warning(
-                    "upgrade 失败后恢复旧版失败 red_path=%s err=%s",
-                    upgraded_old_backup.get("red_path"),
-                    rb_upg_exc,
-                )
+            from app.services.monitor_organize import cross_format_wash as cfw
+
+            rollback_errors.extend(cfw.restore_upgrade_backup_best_effort(adapter, upgraded_old_backup=upgraded_old_backup, call_with_retry_fn=_call_with_retry, derive_renamed_fid_fn=_derive_renamed_fid))
         return (len(rollback_errors) == 0), "；".join(rollback_errors)
 
     # 先改名再移动：网盘 fid 不变，但本地/百度等路径型适配器改完名路径会变，优先用返回的新 fid 并在缺失时自动推导
@@ -1052,25 +983,32 @@ def execute_item(
     if in_place:
         if staged_replace_backups:
             safe_bak_fids = _filter_safe_backup_fids(
-                staged_replace_backups,
-                dest_path=dest_path,
-                move_fid=move_fid,
-                source_fid=str(fid),
+                staged_replace_backups, dest_path=dest_path, move_fid=move_fid, source_fid=str(fid),
             )
             if safe_bak_fids and not _delete_fids(adapter, safe_bak_fids):
                 logger.warning("replace 原地落盘后清理旧占位文件未完全成功 dest=%s", dest_path)
+        if cross_format_target is not None and redundant_root:
+            from app.services.monitor_organize import cross_format_wash as cfw
+
+            return cfw.finalize_cross_format_post_land(
+                adapter, old_entry=cross_format_target["entry"], old_actual_name=cross_format_target["actual_name"],
+                old_label_name=cross_format_target["label_name"], old_dest_path=cross_format_target["old_dest_path"],
+                old_size=cross_format_target["size"], final_name=final_name, dest_path=dest_path, dir_fid=dir_fid,
+                applied_file_fid=move_fid, upgrade_cmp_detail=upgrade_cmp_detail, entries=entries, rel_dir=rel_dir,
+                redundant_root=redundant_root, redundant_layout=redundant_layout, redundant_task_name=str(redundant_task_name or ""),
+                cache=cache, retries=retries, entry_name_fn=_entry_name, entry_is_dir_fn=_entry_is_dir,
+                call_with_retry_fn=_call_with_retry, move_to_redundant_fn=_move_to_redundant, outcome_cls=ApplyOutcome,
+            )
         if upgraded_old_backup is not None:
             return ApplyOutcome(
-                status="applied",
-                dest_path=dest_path,
-                dest_fid=dir_fid,
+                status="applied", dest_path=dest_path, dest_fid=dir_fid, applied_file_fid=move_fid,
                 message=f"智能洗版原地升级成功（{upgrade_cmp_detail}），旧版已移入冗余区：{upgraded_old_backup['red_path']}",
-                old_redundant_path=str(upgraded_old_backup["red_path"] or ""),
-                old_redundant_fid=str(upgraded_old_backup["red_fid"] or ""),
-                old_origin_name=str(upgraded_old_backup["orig_label"] or final_name),
+                old_redundant_path=str(upgraded_old_backup["red_path"] or ""), old_redundant_fid=str(upgraded_old_backup["red_fid"] or ""),
+                old_origin_name=str(upgraded_old_backup["orig_label"] or final_name), old_actual_name=str(upgraded_old_backup["orig_name"] or final_name),
+                old_dest_path=str(upgraded_old_backup.get("old_dest_path") or dest_path), replaced_old_fid=str(upgraded_old_backup.get("replaced_old_fid") or ""),
                 old_size=int(upgraded_old_backup["size"] or 0),
             )
-        return ApplyOutcome(status="applied", dest_path=dest_path, dest_fid=dir_fid, message=f"已原地改名为 {final_name}")
+        return ApplyOutcome(status="applied", dest_path=dest_path, dest_fid=dir_fid, applied_file_fid=move_fid, message=f"已原地改名为 {final_name}")
 
     def _rollback_rename_best_effort() -> tuple[bool, str]:
         errs: list[str] = []
@@ -1124,29 +1062,38 @@ def execute_item(
         suffix = f"；回滚警告：{rb_err}" if not rb_ok else ""
         return ApplyOutcome(status="failed", dest_path=dest_path, error=f"{verify_err}{suffix}")
 
+    applied_fid = norm_join(dir_fid, final_name) if _is_path_fid(move_fid) and _is_path_fid(dir_fid) else (dest_path if _is_path_fid(move_fid) else move_fid)
     if staged_replace_backups:
         safe_bak_fids = _filter_safe_backup_fids(
-            staged_replace_backups,
-            dest_path=dest_path,
-            move_fid=move_fid,
-            source_fid=str(fid),
+            staged_replace_backups, dest_path=dest_path, move_fid=move_fid, source_fid=str(fid),
         )
         if safe_bak_fids and not _delete_fids(adapter, safe_bak_fids):
             logger.warning("replace 确认落盘后清理旧目标占位文件失败 dest=%s", dest_path)
 
+    if cross_format_target is not None and redundant_root:
+        from app.services.monitor_organize import cross_format_wash as cfw
+
+        return cfw.finalize_cross_format_post_land(
+            adapter, old_entry=cross_format_target["entry"], old_actual_name=cross_format_target["actual_name"],
+            old_label_name=cross_format_target["label_name"], old_dest_path=cross_format_target["old_dest_path"],
+            old_size=cross_format_target["size"], final_name=final_name, dest_path=dest_path, dir_fid=dir_fid,
+            applied_file_fid=applied_fid, upgrade_cmp_detail=upgrade_cmp_detail, entries=entries, rel_dir=rel_dir,
+            redundant_root=redundant_root, redundant_layout=redundant_layout, redundant_task_name=str(redundant_task_name or ""),
+            cache=cache, retries=retries, entry_name_fn=_entry_name, entry_is_dir_fn=_entry_is_dir,
+            call_with_retry_fn=_call_with_retry, move_to_redundant_fn=_move_to_redundant, outcome_cls=ApplyOutcome,
+        )
+
     if upgraded_old_backup is not None:
         return ApplyOutcome(
-            status="applied",
-            dest_path=dest_path,
-            dest_fid=dir_fid,
+            status="applied", dest_path=dest_path, dest_fid=dir_fid, applied_file_fid=applied_fid,
             message=f"智能洗版升级成功（{upgrade_cmp_detail}），旧版已移入冗余区：{upgraded_old_backup['red_path']}",
-            old_redundant_path=str(upgraded_old_backup["red_path"] or ""),
-            old_redundant_fid=str(upgraded_old_backup["red_fid"] or ""),
-            old_origin_name=str(upgraded_old_backup["orig_label"] or final_name),
+            old_redundant_path=str(upgraded_old_backup["red_path"] or ""), old_redundant_fid=str(upgraded_old_backup["red_fid"] or ""),
+            old_origin_name=str(upgraded_old_backup["orig_label"] or final_name), old_actual_name=str(upgraded_old_backup["orig_name"] or final_name),
+            old_dest_path=str(upgraded_old_backup.get("old_dest_path") or dest_path), replaced_old_fid=str(upgraded_old_backup.get("replaced_old_fid") or ""),
             old_size=int(upgraded_old_backup["size"] or 0),
         )
 
-    return ApplyOutcome(status="applied", dest_path=dest_path, dest_fid=dir_fid, message=f"已移动到 {dest_path}")
+    return ApplyOutcome(status="applied", dest_path=dest_path, dest_fid=dir_fid, applied_file_fid=applied_fid, message=f"已移动到 {dest_path}")
 
 
 def verify_move_landed(

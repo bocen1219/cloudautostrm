@@ -74,6 +74,7 @@ def evaluate_drama_schedule_skip_reason(task_data: dict[str, Any], *, line: Call
 
     extra = task_data.get("extra") or {}
     allow_once = bool(extra.get("allow_once")) or bool(task_data.get("force_bypass_quality_wait"))
+    bypass_runweek = bool(task_data.get("bypass_runweek"))
     runweek_mode = str(extra.get("runweek_mode") or "manual").strip().lower()
     runweek = extra.get("runweek") or []
     enddate = _parse_enddate(task_data.get("enddate"))
@@ -93,6 +94,9 @@ def evaluate_drama_schedule_skip_reason(task_data: dict[str, Any], *, line: Call
         return "已超过截止日期"
     if allow_once:
         _emit("运行一次: 忽略按星期运行限制")
+        return None
+    if bypass_runweek:
+        _emit("手动单次运行: 忽略按星期运行限制")
         return None
     if runweek_mode == "auto":
         tmdb_id = int(task_data.get("tmdb_id") or 0)
@@ -226,6 +230,7 @@ class DramaPlanItem:
     quality_fallback: bool = False
     replace_target: Any = None
     quality_label: str = ""
+    file_size: int = 0
 
 
 

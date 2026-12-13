@@ -7,6 +7,7 @@ import os
 import re
 from typing import Sequence
 
+from app.services.media_parser._dirty_dict import DIRTY_CJK_NOISE_TOKENS
 from app.services.media_parser._tech_tags import extract_arc_key
 from app.services.media_parser._edition_and_disc import (
     KNOWN_NUMERIC_SHORT_TITLES,
@@ -64,16 +65,23 @@ _RE_RELEASE_GROUP_DIR = re.compile(
     r"hdtv|remux|2160p|1080p|720p|aac|ac3|ddp\d?(?:\.\d)?|dts(?:-hd)?|truehd|flac)-[A-Za-z0-9@._]+(?=$|[\s._])",
     re.I,
 )
-_RE_PACK_DIR_KW = re.compile(r"COMPLETE|SEASON\s*\d+\s*COMPLETE|全集|全\s*\d+\s*集|完结|整季|合集", re.I)
-_DIR_TECH_NOISE = frozenset(
-    {
-        "4k", "8k", "uhd", "hdr", "hdr10", "hdr10+", "dv", "dovi", "dolby", "vision", "atmos", "sdr", "hlg",
-        "bluray", "blu-ray", "blu", "ray", "bd", "bdrip", "brrip", "webrip", "web", "web-dl", "webdl", "dl", "hdtv", "remux",
-        "hevc", "avc", "x264", "x265", "h264", "h265", "av1", "10bit", "8bit", "60fps", "aac", "ac3", "eac3", "ddp", "ddpa", "dd", "dd+",
-        "dts", "dts-hd", "hd", "ma", "truehd", "flac", "mp3", "opus", "chs", "cht", "big5", "sub", "subs", "complete", "hq", "imax", "edr",
-        "中字", "中文字幕", "中英字幕", "简繁", "简繁日", "字幕", "内封", "内嵌", "国语", "粤语", "双语",
-        "国粤双语", "高清", "超清", "蓝光", "无水印", "高码率", "杜比视界", "臻彩", "臻彩max", "未删减",
-    }
+_RE_PACK_DIR_KW = re.compile(
+    r"[\(（\[【]\s*(?:全\s*\d{1,4}\s*[集话話期]|\d{1,4}\s*[集话話期]\s*全|全集|完结)\s*[\)）\]】]"
+    r"|COMPLETE|SEASON\s*\d+\s*COMPLETE|全集|全\s*\d+\s*集|\d{1,4}\s*[集话話期]\s*全|完结|整季|合集",
+    re.I,
+)
+_DIR_TECH_NOISE = (
+    frozenset(
+        {
+            "4k", "8k", "uhd", "hdr", "hdr10", "hdr10+", "dv", "dovi", "dolby", "vision", "atmos", "sdr", "hlg",
+            "bluray", "blu-ray", "blu", "ray", "bd", "bdrip", "brrip", "webrip", "web", "web-dl", "webdl", "dl", "hdtv", "remux",
+            "hevc", "avc", "x264", "x265", "h264", "h265", "av1", "10bit", "8bit", "60fps", "aac", "ac3", "eac3", "ddp", "ddpa", "dd", "dd+",
+            "dts", "dts-hd", "hd", "ma", "truehd", "flac", "mp3", "opus", "chs", "cht", "big5", "sub", "subs", "complete", "hq", "imax", "edr",
+            "中字", "中文字幕", "中英字幕", "简繁", "简繁日", "字幕", "内封", "内嵌", "国语", "粤语", "双语",
+            "国粤双语", "高清", "超清", "蓝光", "无水印", "高码率", "杜比视界", "臻彩", "臻彩max", "未删减",
+        }
+    )
+    | DIRTY_CJK_NOISE_TOKENS
 )
 _DIR_TECH_RE = re.compile(r"^(?:\d{3,4}[pi]|\d{1,2}bit|\d{2,3}fps|dd[p+]?\d(?:\.\d)?|h\.?26[45])$", re.I)
 
@@ -227,10 +235,14 @@ def parse_dir_segment(seg: str, *, extra_skip: frozenset[str] = frozenset()) -> 
     else:
         yr_matches = list(_RE_YEAR_IN_DIR.finditer(f" {raw} "))
         if yr_matches:
-            # 若目录名如 `1923 (2022)` 或 `1917 2019` 含多个 4 位年份，取最后一个作发行年
-            yv = int(yr_matches[-1].group(1))
-            if 1900 <= yv <= 2099:
-                year = yv
+            # 纯四位年份片名目录（如 `1917` / `2001` / `2012` / `2046`）本身是片名，不是发行年
+            if len(yr_matches) == 1 and re.fullmatch(r"(?:19|20)\d{2}", raw):
+                year = None
+            else:
+                # 若目录名如 `1923 (2022)` 或 `1917 2019` 含多个 4 位年份，取最后一个作发行年
+                yv = int(yr_matches[-1].group(1))
+                if 1900 <= yv <= 2099:
+                    year = yv
 
     if is_pure_season:
         return DirSegmentInfo(

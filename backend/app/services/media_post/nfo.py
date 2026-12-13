@@ -15,6 +15,7 @@ from __future__ import annotations
 import logging
 import os
 from pathlib import Path
+import re
 import threading
 from typing import Any, Iterable
 from xml.sax.saxutils import escape
@@ -285,7 +286,13 @@ def _resolve_variety_nfo_meta(item: Any, *, episode: int | None) -> dict[str, An
             merged["is_variety_tagged"] = True
 
     period_no = merged["period_no"]
-    if period_no is None and episode is not None and 100 <= episode < 10000 and (merged["part"] or merged["version_tag"]):
+    if (
+        period_no is None
+        and merged["date_period"] is None
+        and episode is not None
+        and 100 <= episode < 10000
+        and (merged["part"] or merged["version_tag"])
+    ):
         period_no = episode // 100
         merged["period_no"] = period_no
 
@@ -297,6 +304,144 @@ def _resolve_variety_nfo_meta(item: Any, *, episode: int | None) -> dict[str, An
     return merged
 
 
+_VARIETY_EP_PERIOD_RE = re.compile(r"第\s*(\d{1,3}|[一二三四五六七八九十百零两]+)\s*期(?:\s*[（(\[]?\s*(上|下|中)\s*[）)\]]?)?")
+_VARIETY_EP_PART_RE = re.compile(r"(?:[（(\[]\s*(上|下|中)\s*[）)\]]|第\s*(?:\d{1,3}|[一二三四五六七八九十百零两]+)\s*期\s*(上|下|中))")
+
+
+def _parse_cn_or_int_period(token: str) -> int | None:
+    s = str(token or "").strip()
+    if not s:
+        return None
+    if s.isdigit():
+        return int(s)
+    from app.services.media_parser.normalizers import parse_cn_number
+
+    val = parse_cn_number(s)
+    return int(val) if isinstance(val, int) and val > 0 else None
+
+
+def _extract_ep_name_period_part(ep_name: str) -> tuple[int | None, str]:
+    text = str(ep_name or "").strip()
+    if not text:
+        return None, ""
+    pno: int | None = None
+    part = ""
+    m = _VARIETY_EP_PERIOD_RE.search(text)
+    if m:
+        pno = _parse_cn_or_int_period(m.group(1))
+        part = str(m.group(2) or "").strip()
+    if not part:
+        mp = _VARIETY_EP_PART_RE.search(text)
+        if mp:
+            part = str(mp.group(1) or mp.group(2) or "").strip()
+    return pno, part
+
+
+def _is_conflicting_variety_ep_name(ep_name: str, *, period_no: int | None, part: str) -> bool:
+    ep_pno, ep_part = _extract_ep_name_period_part(ep_name)
+    if isinstance(period_no, int) and period_no > 0 and ep_pno is not None and ep_pno != period_no:
+        return True
+    if part and ep_part and ep_part != part:
+        return True
+    return False
+
+
+def _strip_redundant_variety_prefix(ep_name: str, *, period_no: int | None, part: str) -> str:
+    text = str(ep_name or "").strip()
+    if not text or not (isinstance(period_no, int) and period_no > 0):
+        return text
+    m = _VARIETY_EP_PERIOD_RE.match(text)
+    if not m:
+        return text
+    ep_pno = _parse_cn_or_int_period(m.group(1))
+    ep_part = str(m.group(2) or "").strip()
+    if ep_pno == period_no and (not ep_part or not part or ep_part == part):
+        rest = text[m.end() :].lstrip(" ：:·-—_./")
+        return rest
+    return text
+
+
+def _find_variety_tmdb_episode(
+    details: dict[str, Any],
+    *,
+    season: int | None,
+    original_season: int | None,
+    episode: int | None,
+    vmeta: dict[str, Any],
+) -> dict[str, Any] | None:
+    """按综艺期号/日期/上下分段优先精确匹配 TMDB 分集，杜绝把 TMDB 按上下拆集的 E8(第5期下) 误配给 第8期。"""
+    period_no = vmeta.get("period_no")
+    date_period = vmeta.get("date_period")
+    part = str(vmeta.get("part") or "").strip()
+    tmdb_episode = _as_int(vmeta.get("tmdb_episode"))
+
+    target_seasons: list[int | None] = [season]
+    if season == 0:
+        fb_season = original_season if (original_season is not None and original_season > 0) else 1
+        if fb_season not in target_seasons:
+            target_seasons.append(fb_season)
+
+    seasons_full = details.get("seasons_full") if isinstance(details.get("seasons_full"), list) else []
+    ep_pool: list[dict[str, Any]] = []
+    for s_num in target_seasons:
+        for s_row in seasons_full:
+            if not isinstance(s_row, dict):
+                continue
+            if s_num is not None and _as_int(s_row.get("season_number")) != s_num:
+                continue
+            eps = s_row.get("episodes") if isinstance(s_row.get("episodes"), list) else []
+            for er in eps:
+                if isinstance(er, dict):
+                    ep_pool.append(er)
+
+    # 1) 按期号 + 上下分段精确匹配 TMDB 分集标题
+    if isinstance(period_no, int) and period_no > 0 and ep_pool:
+        best_ep: dict[str, Any] | None = None
+        best_score = 0
+        for er in ep_pool:
+            ep_pno, ep_part = _extract_ep_name_period_part(str(er.get("name") or ""))
+            if ep_pno != period_no:
+                continue
+            if part and ep_part and ep_part != part:
+                continue
+            score = 3 if (ep_part == part) else (2 if not ep_part else 1)
+            if score > best_score:
+                best_score = score
+                best_ep = er
+        if best_ep is not None:
+            return best_ep
+
+    # 2) 按日期期号匹配 TMDB 分集 air_date
+    if isinstance(date_period, int) and date_period > 0 and ep_pool:
+        if date_period >= 10000000:
+            iso_date = f"{date_period // 10000:04d}-{(date_period // 100) % 100:02d}-{date_period % 100:02d}"
+            date_hits = [er for er in ep_pool if str(er.get("air_date") or "").strip() == iso_date]
+        else:
+            md_suffix = f"-{date_period // 100:02d}-{date_period % 100:02d}"
+            date_hits = [er for er in ep_pool if str(er.get("air_date") or "").strip().endswith(md_suffix)]
+        if date_hits:
+            for er in date_hits:
+                _, ep_part = _extract_ep_name_period_part(str(er.get("name") or ""))
+                if part and ep_part == part:
+                    return er
+            for er in date_hits:
+                _, ep_part = _extract_ep_name_period_part(str(er.get("name") or ""))
+                if not (part and ep_part and ep_part != part):
+                    return er
+
+    # 3) 兜底按集号查 TMDB，但严拒期号/上下冲突的分集
+    for s_num in target_seasons:
+        for ep_num in (tmdb_episode, episode):
+            if ep_num is None:
+                continue
+            cand = _episode_details(details, s_num, ep_num)
+            if cand is None:
+                continue
+            if not _is_conflicting_variety_ep_name(str(cand.get("name") or ""), period_no=period_no, part=part):
+                return cand
+    return None
+
+
 def _build_variety_episode_title(meta: dict[str, Any], ep_name: str | None, fallback_title: str | None) -> str | None:
     period_no = meta.get("period_no")
     date_period = meta.get("date_period")
@@ -306,7 +451,7 @@ def _build_variety_episode_title(meta: dict[str, Any], ep_name: str | None, fall
 
     if version_tag == "先导片" or period_no == 0:
         head = f"先导片（{part}）" if part else "先导片"
-        if clean_ep_name and clean_ep_name != head:
+        if clean_ep_name and clean_ep_name != head and not _is_conflicting_variety_ep_name(clean_ep_name, period_no=0, part=part):
             return f"{head} · {clean_ep_name}"
         return head
 
@@ -328,8 +473,10 @@ def _build_variety_episode_title(meta: dict[str, Any], ep_name: str | None, fall
         return version_tag
 
     if head:
-        if clean_ep_name and head not in clean_ep_name:
-            return f"{head} · {clean_ep_name}"
+        if clean_ep_name and not _is_conflicting_variety_ep_name(clean_ep_name, period_no=period_no, part=part):
+            stripped = _strip_redundant_variety_prefix(clean_ep_name, period_no=period_no, part=part)
+            if stripped and head not in stripped:
+                return f"{head} · {stripped}"
         return head
     return clean_ep_name or fallback_title
 
@@ -338,19 +485,21 @@ def render_episode_nfo(item: Any, details: dict[str, Any]) -> bytes:
     season = _as_int(getattr(item, "season", None))
     episode = _as_int(getattr(item, "episode", None))
     vmeta = _resolve_variety_nfo_meta(item, episode=episode)
-    tmdb_episode = _as_int(vmeta.get("tmdb_episode"))
     is_variety_nfo = bool(vmeta.get("is_variety_tagged"))
-
-    # 综艺槽位（如 S01E0340.第3期.加更版）或 Season 00 特别篇（S00E0340）：
-    # 必须拿真实期号 3 去查 TMDB，而 <season>/<episode> 仍写最终落盘值（如 0 / 340）
-    ep = _episode_details(details, season, tmdb_episode)
-    if ep is None and tmdb_episode != episode:
-        ep = _episode_details(details, season, episode)
     original_season = _as_int(getattr(item, "original_season", None))
-    if ep is None and season == 0:
-        fallback_season = original_season if (original_season is not None and original_season > 0) else 1
-        ep = _episode_details(details, fallback_season, tmdb_episode)
-        if ep is None and tmdb_episode != episode:
+
+    if is_variety_nfo:
+        ep = _find_variety_tmdb_episode(
+            details,
+            season=season,
+            original_season=original_season,
+            episode=episode,
+            vmeta=vmeta,
+        )
+    else:
+        ep = _episode_details(details, season, episode)
+        if ep is None and season == 0:
+            fallback_season = original_season if (original_season is not None and original_season > 0) else 1
             ep = _episode_details(details, fallback_season, episode)
 
     episode_runtime = details.get("episode_run_time") if isinstance(details.get("episode_run_time"), list) else []
@@ -552,8 +701,11 @@ def _download_image(url: str, dest: Path, *, overwrite: bool = False, timeout: i
                 return "failed"
             if dest.is_symlink():
                 return "failed"
-            dest.parent.mkdir(parents=True, exist_ok=True)
+            from app.core.path_utils import ensure_world_readable_dir, ensure_world_readable_file
+
+            ensure_world_readable_dir(dest.parent)
             dest.write_bytes(data)
+            ensure_world_readable_file(dest)
             return "downloaded"
 
         return "failed"
@@ -747,8 +899,11 @@ def _write_if_changed(path: Path, payload: bytes) -> str:
                     return "unchanged"
             except OSError as exc:
                 logger.debug("nfo read existing bytes failed path=%s: %s", path, exc)
-        path.parent.mkdir(parents=True, exist_ok=True)
+        from app.core.path_utils import ensure_world_readable_dir, ensure_world_readable_file
+
+        ensure_world_readable_dir(path.parent)
         path.write_bytes(payload)
+        ensure_world_readable_file(path)
         return "written"
     except OSError as exc:
         logger.warning("写 NFO 失败 path=%s: %s", path, exc)
@@ -905,7 +1060,9 @@ def write_nfo_for_items(
         root = Path(root_text)
 
         try:
-            root.mkdir(parents=True, exist_ok=True)
+            from app.core.path_utils import ensure_world_readable_dir
+
+            ensure_world_readable_dir(root)
         except OSError as exc:
             log.append(f"NFO 跳过：STRM 输出目录不可用（{root_text}）：{exc}")
             return {"ok": False, **stats, "message": f"STRM 输出目录不可用：{exc}"}

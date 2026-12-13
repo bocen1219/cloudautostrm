@@ -181,6 +181,7 @@ export interface DiagnosticStatus {
   outbound_probes?: OutboundProbesStats
   edge_gateway?: EdgeGatewayTelemetry
   drive_runtime?: DriveRuntimeStats
+  unhandled_5xx_24h?: number
   dl2_playback?: {
     source: 'playback_process' | 'local' | 'unreachable' | string
     enabled?: boolean
@@ -204,9 +205,20 @@ export interface DiagnosticStatus {
       running: boolean
       metrics?: {
         hijack_302_hits: number
-        hijack_fallbacks: number
+        hijack_fallbacks?: number
         playbackinfo_rewrites: number
+        proxy_errors?: number
       }
+    }
+    dataplane?: {
+      p50_ms?: number
+      p95_ms?: number
+      total_requests?: number
+      rss_bytes?: number
+      goroutines?: number
+      cache_hits?: number
+      cache_misses?: number
+      cache_hit_rate?: number
     }
     error?: string
   }

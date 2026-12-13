@@ -668,6 +668,107 @@ def rapid_upload_file(
     }
 
 
+def fetch_family_list(adapter: Any) -> list[dict[str, Any]]:
+    """v3.2.0: 通过 sessionKey -> getAccessTokenBySsKey -> api.cloud.189.cn MD5 签名拉取天翼家庭云列表。"""
+    app_key = "600100422"
+    host_url = str(getattr(adapter, "HOST_URL", CLOUD_HOST) or CLOUD_HOST).rstrip("/")
+    api_url = str(getattr(adapter, "API_URL", "https://api.cloud.189.cn") or "https://api.cloud.189.cn").rstrip("/")
+    brief = adapter._request_json(
+        "GET",
+        f"{host_url}/api/portal/v2/getUserBriefInfo.action",
+        params={"noCache": str(time.time())},
+        headers={"Accept": "application/json;charset=UTF-8"},
+        timeout=15,
+    )
+    session_key = str((brief or {}).get("sessionKey") or "").strip() if isinstance(brief, dict) else ""
+    if not session_key:
+        raise RuntimeError("未能获取天翼会话密钥（sessionKey），请重新登录")
+    ts1 = str(int(time.time() * 1000))
+    sig1 = hashlib.md5(f"AppKey={app_key}&Timestamp={ts1}&sessionKey={session_key}".encode("utf-8")).hexdigest()
+    at_resp = adapter._request_json(
+        "GET",
+        f"{host_url}/api/open/oauth2/getAccessTokenBySsKey.action",
+        params={"sessionKey": session_key},
+        headers={
+            "AppKey": app_key,
+            "Timestamp": ts1,
+            "Signature": sig1,
+            "Sign-Type": "1",
+            "Accept": "application/json;charset=UTF-8",
+        },
+        timeout=15,
+    )
+    access_token = str((at_resp or {}).get("accessToken") or "").strip() if isinstance(at_resp, dict) else ""
+    if not access_token:
+        raise RuntimeError(str((at_resp or {}).get("res_message") or "获取天翼开放平台 accessToken 失败"))
+    ts2 = str(int(time.time() * 1000))
+    sig2 = hashlib.md5(f"AccessToken={access_token}&Timestamp={ts2}".encode("utf-8")).hexdigest()
+    data = adapter._request_json(
+        "GET",
+        f"{api_url}/open/family/manage/getFamilyList.action",
+        headers={
+            "AccessToken": access_token,
+            "Timestamp": ts2,
+            "Signature": sig2,
+            "Sign-Type": "1",
+            "Accept": "application/json;charset=UTF-8",
+        },
+        timeout=15,
+    )
+    if not isinstance(data, dict) or adapter._has_api_error(data):
+        raise RuntimeError(str((data or {}).get("res_message") or (data or {}).get("errorMsg") or "获取天翼家庭云列表失败"))
+    raw_list = data.get("familyInfoResp") or data.get("familyList") or []
+    out: list[dict[str, Any]] = []
+    for item in raw_list if isinstance(raw_list, list) else []:
+        if not isinstance(item, dict):
+            continue
+        fid = str(item.get("familyId") or item.get("id") or "").strip()
+        if not fid:
+            continue
+        out.append(
+            {
+                "family_id": fid,
+                "remark_name": str(item.get("remarkName") or item.get("familyName") or f"家庭云 {fid}").strip(),
+                "type": int(item.get("type") or 0),
+                "user_role": int(item.get("userRole") or 0),
+            }
+        )
+    return out
+
+
+def is_cloud189_file_present_open(adapter: Any, file_id: str) -> bool:
+    """v3.2.0: 天翼删除后存在性复核走 /api/open/file/getFileInfo.action（旧 /v2/getFileInfo.action 对已删项仍返 200 致假报错）。"""
+    url = f"{adapter.HOST_URL}/api/open/file/getFileInfo.action"
+    try:
+        resp = adapter._session.get(
+            url,
+            params={"fileId": str(file_id), "noCache": str(time.time())},
+            headers={"Accept": "application/json;charset=UTF-8"},
+            timeout=15,
+        )
+    except Exception as exc:
+        logger.debug("[cloud189] open getFileInfo verify error fid=%s: %s", file_id, exc)
+        return bool(adapter._get_file_info(file_id))
+    if resp.status_code in (400, 404):
+        try:
+            j_err = resp.json()
+        except ValueError:
+            j_err = {}
+        res_code = str((j_err or {}).get("res_code") or "").strip().lower()
+        res_msg = str((j_err or {}).get("res_message") or "").strip().lower()
+        if res_code == "filenotfound" or "not found" in res_msg or resp.status_code == 404:
+            return False
+    if resp.status_code != 200:
+        return bool(adapter._get_file_info(file_id))
+    try:
+        j = resp.json()
+    except ValueError:
+        return bool(adapter._get_file_info(file_id))
+    if not isinstance(j, dict) or adapter._has_api_error(j):
+        return False
+    return bool(j.get("id") or j.get("fileId"))
+
+
 __all__ = [
     "Cloud189UploadError",
     "Cloud189UploadCancelled",
@@ -679,4 +780,5 @@ __all__ = [
     "parse_upload_headers",
     "upload_stream",
     "rapid_upload_file",
+    "fetch_family_list",
 ]

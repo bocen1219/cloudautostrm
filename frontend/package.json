@@ -1,12 +1,13 @@
 {
   "name": "cloudautostrm",
   "private": true,
-  "version": "3.0.0",
+  "version": "3.2.0",
   "type": "module",
   "scripts": {
     "dev": "vite",
     "test": "vitest run",
     "build": "vue-tsc -b && vite build",
+    "gen:openapi": "openapi-typescript ./openapi.json -o ./src/types/openapi.gen.ts",
     "preview": "vite preview"
   },
   "dependencies": {
@@ -31,6 +32,7 @@
     "@types/node": "^24.13.2",
     "@vitejs/plugin-vue": "^6.0.7",
     "@vue/tsconfig": "^0.9.1",
+    "openapi-typescript": "7.13.0",
     "typescript": "~5.7.0",
     "unplugin-auto-import": "^19.0.0",
     "unplugin-vue-components": "^28.0.0",

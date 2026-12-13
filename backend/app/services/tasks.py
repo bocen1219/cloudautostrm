@@ -208,11 +208,47 @@ def _sanitize_task_extra_filters(extra: dict[str, Any]) -> dict[str, Any]:
     return cleaned
 
 
+def _validate_task_accounts_ingest_allowed(
+    db: Session,
+    *,
+    task_type: str,
+    account_name: str | None = None,
+    preferred_accounts: Any = None,
+) -> None:
+    """追剧/离线任务禁止选中播放子号或纯秒传灾备盘账号。"""
+    names: list[str] = []
+    if isinstance(account_name, str) and account_name.strip():
+        names.append(account_name.strip())
+    if isinstance(preferred_accounts, (list, tuple)):
+        for item in preferred_accounts:
+            s = str(item or "").strip()
+            if s and s not in names:
+                names.append(s)
+    if not names:
+        return
+    from app.models.drive_account import DriveAccount
+    from app.services.drive_account_roles import get_account_role
+
+    rows = db.execute(select(DriveAccount).where(DriveAccount.name.in_(names))).scalars().all()
+    for acc in rows:
+        role = get_account_role(acc)
+        if role == "cas_backup":
+            raise bad_request("VALIDATION_ERROR", f"账号「{acc.name}」已设为纯秒传灾备盘，禁止被追剧任务选中")
+        if role == "sub_player" and task_type in ("drama", "offline"):
+            raise bad_request("VALIDATION_ERROR", f"账号「{acc.name}」为播放分流子号，禁止被追剧任务选中")
+
+
 def create_task(db: Session, **payload) -> Task:
     _validate_task_regex_field("pattern", payload.get("pattern"))
     _validate_task_regex_field("update_subdir", payload.get("update_subdir"))
     task_type = str(payload.get("task_type") or "drama").strip().lower() or "drama"
     force = bool(payload.pop("force", False))
+    _validate_task_accounts_ingest_allowed(
+        db,
+        task_type=task_type,
+        account_name=payload.get("account_name"),
+        preferred_accounts=(payload.get("extra") or {}).get("preferred_accounts") if isinstance(payload.get("extra"), dict) else None,
+    )
     shareurls = _normalize_shareurls(payload.get("shareurls"))
     if shareurls:
         if task_type != "drama" and len(shareurls) > 1:
@@ -336,6 +372,13 @@ def update_task(db: Session, task_id: int, **payload) -> Task:
     task.shareurl_ban = None
     old_shareurl = str(getattr(task, "shareurl", "") or "").strip()
     old_savepath = str(getattr(task, "savepath", "") or "").strip().rstrip("/")
+    eff_task_type = str(payload.get("task_type") or getattr(task, "task_type", "") or "drama").strip().lower() or "drama"
+    _validate_task_accounts_ingest_allowed(
+        db,
+        task_type=eff_task_type,
+        account_name=payload.get("account_name") if "account_name" in payload else None,
+        preferred_accounts=(payload.get("extra") or {}).get("preferred_accounts") if isinstance(payload.get("extra"), dict) else None,
+    )
     clearable_fields = {'pattern', 'replace', 'enddate', 'sort_index', 'startfid', 'account_name', 'update_subdir', 'tmdb_id', 'tmdb_media_type'}
     for key in [
         'task_type',
@@ -516,5 +559,5 @@ def delete_task(db: Session, task_id: int) -> None:
 def run_task(db: Session, task_id: int):
     task = get_task(db, task_id)
     executor = TaskExecutor(db)
-    execution = executor.run_task(task)
+    execution = executor.run_task(task, bypass_runweek=True)
     return execution

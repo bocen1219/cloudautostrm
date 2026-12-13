@@ -10,7 +10,6 @@ from typing import Any
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 logger = logging.getLogger(__name__)
-
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
@@ -30,6 +29,7 @@ from app.models.task import Task
 from app.models.task_execution import TaskExecution
 from app.services.drive_account_auth_sessions import create_auth_session, delete_auth_session, get_auth_session
 from app.services.dashboard_drama import build_drama_overview
+from app.services.lsdir_engine.profiles import get_drive_scan_profile
 from app.services.drive_account_probe_scheduler import (
     get_or_create_drive_account_probe_scheduler_setting,
     update_drive_account_probe_scheduler_setting,
@@ -321,7 +321,7 @@ def _rewrite_shareurl_with_fid(shareurl: str, fid: str | None) -> str:
     target_fid = str(fid or "").strip()
     if not raw:
         return raw
-    if "yun.139.com" in raw or "caiyun.139.com" in raw:
+    if any(h in raw.lower() for h in ("yun.139.com", "caiyun.139.com", "mcloud.139.com")) or ("cloud.189.cn" in raw.lower() and ("#/t/" in raw or "#/s/" in raw)):
         parsed = urlsplit(raw)
         if parsed.fragment:
             frag_path, frag_query = (parsed.fragment.split("?", 1) + [""])[:2]
@@ -636,7 +636,7 @@ class TelegramBotActions:
         self.db.close()
         execution = TaskExecutor(self.db).run_task(
             task,
-            repair_banned_after=True,
+            repair_banned_after=True, bypass_runweek=True,
             audit_actor=audit.SystemActor("Telegram 机器人"),
             audit_source=audit.SOURCE_MANUAL,
         )
@@ -1287,7 +1287,7 @@ class TelegramBotActions:
 
         paths: list[dict[str, str]] = []
         if raw_dir_path in ("/", "0"):
-            pdir_fid = "0"
+            pdir_fid = str(get_drive_scan_profile(drive_type).root_fid or "0")
         elif is_fid_mode:
             pdir_fid = raw_dir_path
         else:

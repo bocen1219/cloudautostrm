@@ -109,9 +109,36 @@ def _is_excluded_library_path(full_path: str | None, *, custom_redundant_root: s
     return False
 
 
-def is_transfer_junk(filename: str, *, allow_archives: bool = False) -> bool:
-    """R2-108: 按视频+字幕扩展名白名单过滤非媒体文件（压缩包、文档、说明、临时文件等）。"""
+def is_archive_file(filename: str) -> bool:
     base = posixpath.basename(str(filename or "").strip()).lower()
+    if not base:
+        return False
+    if base.endswith((".tar.gz", ".tar.bz2", ".tar.xz")):
+        return True
+    return os.path.splitext(base)[1].lower() in _ARCHIVE_EXTS
+
+
+_PROMO_VIDEO_MAX_BYTES = 15 * 1024 * 1024
+_PROMO_AD_VIDEO_RE = re.compile(
+    r"(?:"
+    r"更多(?:电视|剧集|影视|电影|高清|资源|精彩)"
+    r"|请访问|下载地址|最新网址|地址发布|扫码进群|关注公众号|微信搜|防失联|广告合作|在线观看"
+    r"|(?:https?://|www\.)[a-z0-9\-]+(?:\.[a-z0-9\-]+)+"
+    r")",
+    re.IGNORECASE,
+)
+_PROMO_EPISODE_GUARD_RE = re.compile(
+    r"(?:(?<![A-Za-z0-9])[Ss]\d{1,2}\s*[.\-_ ]?\s*[Ee][Pp]?\d{1,4}(?!\d)"
+    r"|(?<![A-Za-z0-9])[Ee][Pp]\d{1,4}(?!\d)"
+    r"|第\s*[0-9一二两三四五六七八九十百零〇]{1,6}\s*[集期话話])",
+    re.IGNORECASE,
+)
+
+
+def is_transfer_junk(filename: str, *, allow_archives: bool = False, file_size: int | None = None) -> bool:
+    """R2-108 + v3.2.0: 按视频+字幕扩展名白名单过滤非媒体文件，并拦截小体积引流广告短片。"""
+    raw_base = posixpath.basename(str(filename or "").strip())
+    base = raw_base.lower()
     if not base:
         return False
     if base.endswith((".tar.gz", ".tar.bz2", ".tar.xz")):
@@ -122,6 +149,24 @@ def is_transfer_junk(filename: str, *, allow_archives: bool = False) -> bool:
         return True
     if ext in _ARCHIVE_EXTS:
         return not allow_archives
+    if ext in _VIDEO_EXTS:
+        size_int: int | None = None
+        if file_size is not None and not isinstance(file_size, bool):
+            try:
+                size_int = int(file_size)
+            except (TypeError, ValueError):
+                size_int = None
+        # 小体积引流广告视频守卫（如 636KB 的「【更多电视剧集下载请访问 www.DDHDTV.com】.mkv」）：
+        # 绝不误杀 >= 15 MiB 的正片或携带显式集号（SxxExx/EPxx/第N集）的视频文件。
+        if (size_int is None or size_int < _PROMO_VIDEO_MAX_BYTES) and _PROMO_AD_VIDEO_RE.search(raw_base):
+            if not _PROMO_EPISODE_GUARD_RE.search(raw_base):
+                if size_int is not None and size_int > 0:
+                    return True
+                stem_leftover = _PROMO_AD_VIDEO_RE.sub("", os.path.splitext(raw_base)[0])
+                stem_leftover = re.sub(r"[\s._\-\[\]()（）【】《》!！?？:：,，/|｜]+", "", stem_leftover)
+                if len(stem_leftover) <= 4:
+                    return True
+        return False
     if ext in _MEDIA_WHITELIST_EXTS:
         return False
     return True
@@ -147,23 +192,86 @@ _VERSION_TAGS = (
 )
 
 _PART_RE = re.compile(
-    r"(?:(?<=[\s._\-第集期话（(\[【])|[0-9])([上中下])"
+    r"(?:(?<=[\s._\-第集期话（(\[【])|[0-9一二两三四五六七八九十百零〇])([上中下])"
     r"(?=$|[\s._\-\(\[（【）)\]】]|版|期|集|篇|部|\.[a-zA-Z0-9]{2,5}$)"
 )
 _DATE_FULL_RE = re.compile(r"(?<!\d)(20\d{2})[.\-_年/]?([01]\d)[.\-_月/]?([0-3]\d)(?!\d)")
-_DATE_SHORT_RE = re.compile(r"(?<!\d)([01]?\d)[.\-月]([0-3]?\d)(?:日|期)?(?=$|[\s._\-上中下])")
-_SE_RE = re.compile(r"[Ss](\d{1,2})\s*[.\-_ ]?\s*[Ee](\d{1,4})(?!\d)")
-_EP_ONLY_RE = re.compile(r"(?:(?<![A-Za-z0-9])[Ee][Pp]?(\d{1,4})(?!\d)|第\s*(\d{1,4})\s*[集期话部篇])")
+_DATE_SHORT_RE = re.compile(
+    r"(?<![A-Za-z0-9第])([01]?\d)([.\-月])([0-3]?\d)(日|期)?(?=$|[\s._\-上中下])"
+)
+_AUDIO_CHANNEL_LAYOUTS = frozenset({"1.0", "2.0", "2.1", "3.1", "4.0", "4.1", "5.1", "6.1", "7.1", "9.1"})
+
+
+def _extract_short_date_period(stem: str, *, media_type: str = "") -> str | None:
+    """提取综艺短月日期号（如 05.01 / 5月1日 / 10-22），严防 DDP5.1 / TrueHD.7.1 / AAC.2.0 与电影声道误判。"""
+    if str(media_type or "").strip().lower() == "movie":
+        return None
+    from app.services.media_parser._video_markers import (
+        RE_VERSION_DECIMAL,
+        _RE_AUDIO_CHANNEL_AFTER_CODEC,
+        _RE_AUDIO_CHANNEL_SUFFIX,
+        _RE_TECH_ZONE_ANCHOR,
+        _RE_TRAILING_CHANNEL,
+        is_valid_mmdd,
+    )
+
+    protected_spans: list[tuple[int, int]] = [m.span() for m in RE_VERSION_DECIMAL.finditer(stem)]
+    for m_ac in _RE_AUDIO_CHANNEL_AFTER_CODEC.finditer(stem):
+        protected_spans.append(m_ac.span(1))
+    for m_as in _RE_AUDIO_CHANNEL_SUFFIX.finditer(stem):
+        protected_spans.append(m_as.span(1))
+    m_tech = _RE_TECH_ZONE_ANCHOR.search(stem)
+    if m_tech is not None:
+        for m_ch in _RE_TRAILING_CHANNEL.finditer(stem):
+            if m_ch.start(1) >= m_tech.end():
+                protected_spans.append(m_ch.span(1))
+
+    for m_ds in _DATE_SHORT_RE.finditer(stem):
+        s_pos, e_pos = m_ds.start(), m_ds.end()
+        if any(ps <= s_pos and e_pos <= pe for ps, pe in protected_spans):
+            continue
+        raw_mo, sep, raw_dy, suffix_unit = m_ds.group(1), m_ds.group(2), m_ds.group(3), m_ds.group(4) or ""
+        # 点号分隔且无显式「月/日/期」标记时，拦截 5.1 / 7.1 / 2.0 等声道布局与单位数小数
+        if sep == "." and not suffix_unit:
+            if f"{raw_mo}.{raw_dy}" in _AUDIO_CHANNEL_LAYOUTS:
+                continue
+            if len(raw_mo) == 1 and len(raw_dy) == 1:
+                continue
+        mo, dy = int(raw_mo), int(raw_dy)
+        if is_valid_mmdd(mo, dy):
+            return f"{mo:02d}{dy:02d}"
+    return None
+_SE_RE = re.compile(r"[Ss](\d{1,2})\s*[.\-_ ]?\s*[Ee][Pp]?(\d{1,4})(?!\d)")
+_SE_SLOT_DATE_RE = re.compile(r"[Ss](\d{1,2})\s*[.\-_ ]?\s*[Ee][Pp]?(\d{5,6})(?!\d)")
+_CN_PERIOD_RE = re.compile(r"第\s*([0-9一二两三四五六七八九十百零〇]{1,6})\s*期")
+_EP_ONLY_RE = re.compile(
+    r"(?:(?<![A-Za-z0-9])[Ee][Pp]?(\d{1,4})(?!\d)|第\s*([0-9一二两三四五六七八九十百零〇]{1,6})\s*[集期话話部篇])"
+)
+_TITLE_BARE_EP_TECH_RE = re.compile(
+    r"^(?P<head>.+?)[\s._\-]+0*(?P<ep>\d{2,3})[\s._\-]+"
+    r"(?:2160p|1080[pi]|720p|480p|4k|8k|uhd|web[\s._\-]?dl|webrip|bluray|blu-?ray|remux|"
+    r"h\.?26[45]|x26[45]|hevc|avc|av1|hdr(?:10\+?)?|dv|dolby|aac|ddp|flac|dts|60fps|10bit)"
+    r"(?=$|[\s._\-\[\]()（）【】])",
+    re.IGNORECASE,
+)
+_DIR_SEASON_HINT_RE = re.compile(r"(?:season[\s._\-]*0*(\d{1,2})|(?<![A-Za-z0-9])s0*(\d{1,2})(?![A-Za-z0-9])|第\s*(\d{1,2})\s*季)", re.IGNORECASE)
+_BARE_EP_HEAD_TECH_GUARD_RE = re.compile(
+    r"(?<![A-Za-z0-9])(?:2160p|1080[pi]|720p|480p|4k|8k|uhd|web[\s._\-]?dl|webrip|bluray|blu-?ray|remux|"
+    r"h\.?26[45]|x26[45]|hevc|avc|av1|hdr(?:10\+?)?|dovi|dolby|60fps|120fps|10bit)(?![A-Za-z0-9])",
+    re.IGNORECASE,
+)
+_BARE_EP_CODEC_HEAD_RE = re.compile(r"(?:^|[\s._\-])[hx]$", re.IGNORECASE)
+_BARE_EP_RES_GUARD = frozenset({480, 576, 720, 1080})
 
 
 def _norm_title(text: str | None) -> str:
     raw = str(text or "").strip().lower()
     if not raw:
         return ""
-    # 去掉括号内年份/补充标记及标点空格
+    # 去掉括号内年份/补充标记及标点空格（同时剥离方括号与截断残留单边括号）
     raw = re.sub(r"[（(]\s*(?:19|20)\d{2}\s*[）)]", "", raw)
     raw = re.sub(r"[（(][^）)]{0,24}[）)]", "", raw)
-    raw = re.sub(r"[\s._\-·:：,，!！?？/\\]+", "", raw)
+    raw = re.sub(r"[\s._\-·:：,，!！?？/\\\[\]【】《》\(\)（）]+", "", raw)
     return raw
 
 
@@ -242,14 +350,16 @@ def _extract_movie_title_tokens(filename: str, *, full_path: str = "") -> tuple[
     if year:
         idx = prefix.find(year)
         if idx > 0:
-            prefix = prefix[:idx]
+            prefix = prefix[:idx].rstrip(" ._-[（(【")
     prefix = re.split(
-        r"(?i)(?:2160p|1080p|720p|4k|uhd|hdr|dv|bluray|remux|web[\-.]?dl|webrip|h\.?26[45]|x26[45]|hevc|aac|dts|atmos)",
+        r"(?i)(?:2160p|1080p|720p|4k|uhd|hdr|dv|dovi|bluray|remux|web[\-.]?dl|webrip|h\.?26[45]|x26[45]|hevc|aac|dts|atmos)",
         prefix,
         maxsplit=1,
     )[0]
     _add_candidate(prefix)
-    # 若同时包含中文与英文，分别提取中文段和英文段作为独立候选
+    # 若同时包含中文与英文，分别提取独立中文段（防将英文续集号如 Ne.Zha.2 误拼到中文片名后）与英文段
+    for cjk_seg in re.findall(r"[\u4e00-\u9fff][\u4e00-\u9fff0-9]*", prefix):
+        _add_candidate(cjk_seg)
     cjk_part = "".join(re.findall(r"[\u4e00-\u9fff0-9]+", prefix))
     if cjk_part and _CJK_RE.search(cjk_part):
         _add_candidate(cjk_part)
@@ -372,7 +482,13 @@ def _collect_local_nfo_movie_keys(db: Session, *, strm_root_dirs: Iterable[str] 
     return keys
 
 
-def extract_episode_signature(filename: str, *, full_path: str = "") -> dict[str, Any]:
+def extract_episode_signature(
+    filename: str,
+    *,
+    full_path: str = "",
+    task_tmdb_title: str = "",
+    media_type: str = "",
+) -> dict[str, Any]:
     """从单个文件名提取 (season, episode, period, part, version, keys) 及电影标题/年份元数据。
 
     返回 keys: tuple[tuple[str, ...], ...]，可用于集合精确匹配。
@@ -386,16 +502,47 @@ def extract_episode_signature(filename: str, *, full_path: str = "") -> dict[str
     period: str | None = None
 
     m_se = _SE_RE.search(stem)
+    m_cn_period = _CN_PERIOD_RE.search(stem)
+    cn_period_num: int | None = None
+    if m_cn_period:
+        from app.services.media_parser.normalizers import parse_cn_number
+
+        parsed_cn_p = parse_cn_number(m_cn_period.group(1))
+        if parsed_cn_p is not None and 1 <= int(parsed_cn_p) <= 999:
+            cn_period_num = int(parsed_cn_p)
+
     if m_se:
         season = int(m_se.group(1))
-        episode = int(m_se.group(2))
+        se_ep = int(m_se.group(2))
+        # 综艺 per_file / slot 库文件名（如 `后会友期.S01E15.第4期.上.mp4`、`S01E0420.第4期.沉浸版.上.mp4`）：
+        # Emby 展示序号 SxxEyy 与显式中文期号「第N期」并存且不等时，以真实期号为主建键，避免漏判重与跨期误撞
+        episode = cn_period_num if (cn_period_num is not None and cn_period_num != se_ep) else se_ep
     else:
-        m_ep = _EP_ONLY_RE.search(stem)
-        if m_ep:
-            ep_str = m_ep.group(1) or m_ep.group(2)
-            if ep_str and ep_str.isdigit():
-                season = 1
-                episode = int(ep_str)
+        m_slot_date = _SE_SLOT_DATE_RE.search(stem)
+        if m_slot_date:
+            slot_s = int(m_slot_date.group(1))
+            raw_slot = int(m_slot_date.group(2))
+            slot_base = raw_slot // 100
+            slot_offset = raw_slot % 100
+            slot_mm = slot_base // 100
+            slot_dd = slot_base % 100
+            if 1 <= slot_mm <= 12 and 1 <= slot_dd <= 31 and 1 <= slot_offset <= 89:
+                season = slot_s
+                period = f"{slot_mm:02d}{slot_dd:02d}"
+            if cn_period_num is not None:
+                season = slot_s
+                episode = cn_period_num
+        else:
+            m_ep = _EP_ONLY_RE.search(stem)
+            if m_ep:
+                ep_str = m_ep.group(1) or m_ep.group(2)
+                if ep_str:
+                    from app.services.media_parser.normalizers import parse_cn_number
+
+                    ep_num = parse_cn_number(ep_str)
+                    if ep_num is not None and ep_num > 0:
+                        season = 1
+                        episode = int(ep_num)
 
     m_df = _DATE_FULL_RE.search(stem)
     if m_df:
@@ -403,13 +550,26 @@ def extract_episode_signature(filename: str, *, full_path: str = "") -> dict[str
         if 1 <= mo <= 12 and 1 <= dy <= 31:
             period = f"{yr:04d}{mo:02d}{dy:02d}"
     else:
-        m_ds = _DATE_SHORT_RE.search(stem)
-        if m_ds:
-            mo, dy = int(m_ds.group(1)), int(m_ds.group(2))
-            if 1 <= mo <= 12 and 1 <= dy <= 31:
-                period = f"{mo:02d}{dy:02d}"
+        short_p = _extract_short_date_period(stem, media_type=media_type)
+        if short_p:
+            period = short_p
 
-    # 若正则未抽到集号，回退到 identify.parse_media_name + parse_variety_tags
+    # 若正则未抽到集号，回退到统一槽位引擎（含拼音首字母/剧集子目录纯数字）+ identify.parse_media_name
+    if season is None and episode is None and period is None:
+        try:
+            from app.services.drama_episode_slot import resolve_unified_episode_slot
+
+            slot = resolve_unified_episode_slot(
+                raw,
+                full_path=full_path,
+                task_tmdb_title=task_tmdb_title,
+                media_type=media_type,
+            )
+            if slot.media_type != "movie" and slot.ep_span and "-" not in slot.ep_span and slot.ep_span.isdigit():
+                season = 0 if slot.season == 0 else int(slot.season or 1)
+                episode = int(slot.ep_span)
+        except Exception as exc:
+            logger.debug("resolve_unified_episode_slot 解析集号失败 raw=%r err=%s", raw, exc)
     if season is None and episode is None and period is None:
         try:
             parsed = identify.parse_media_name(raw)
@@ -427,6 +587,30 @@ def extract_episode_signature(filename: str, *, full_path: str = "") -> dict[str
                         period = str(p_no)
         except Exception as exc:
             logger.debug("identify.parse_media_name 解析集号失败 raw=%r err=%s", raw, exc)
+
+    # 兜底：`剧名.08.1080p.mp4`（片名 + 分隔符 + 2-3 位纯数字 + 明确画质/编码技术词，严守电影/年份与 H.265/H.264 零误拆）
+    if season is None and episode is None and period is None and str(media_type or "").strip().lower() != "movie":
+        m_bare = _TITLE_BARE_EP_TECH_RE.match(stem)
+        if m_bare:
+            head_part = m_bare.group("head").strip()
+            ep_val = int(m_bare.group("ep"))
+            is_codec_or_post_tech = (
+                bool(_BARE_EP_HEAD_TECH_GUARD_RE.search(head_part))
+                or (ep_val in (264, 265) and bool(_BARE_EP_CODEC_HEAD_RE.search(head_part)))
+            )
+            dir_s_match = _DIR_SEASON_HINT_RE.search(str(full_path or ""))
+            is_tv_ctx = (
+                bool(_CJK_RE.search(head_part))
+                or str(media_type or "").strip().lower() == "tv"
+                or dir_s_match is not None
+            )
+            if (not is_codec_or_post_tech) and is_tv_ctx and 1 <= ep_val <= 999 and ep_val not in _BARE_EP_RES_GUARD:
+                if dir_s_match:
+                    g_s = dir_s_match.group(1) or dir_s_match.group(2) or dir_s_match.group(3)
+                    season = int(g_s) if g_s and g_s.isdigit() else 1
+                else:
+                    season = 1
+                episode = ep_val
 
     keys: list[tuple[str, ...]] = []
     if episode is not None:
@@ -459,6 +643,60 @@ def extract_episode_signature(filename: str, *, full_path: str = "") -> dict[str
         "movie_titles": tuple(movie_titles),
         "keys": tuple(keys),
     }
+
+
+def collect_planned_video_archive_guard(
+    video_items: Iterable[tuple[str, str]],
+    *,
+    task_tmdb_title: str = "",
+    media_type: str = "",
+) -> tuple[set[tuple[str, ...]], set[str]]:
+    """收集同一分享待转存视频的集/期签名与规整文件名，用于剔除同集伴生重复压缩包。"""
+    planned_keys: set[tuple[str, ...]] = set()
+    planned_stems: set[str] = set()
+    for name, full_path in video_items:
+        stem = _strip_video_ext(name).strip().lower()
+        if stem:
+            planned_stems.add(stem)
+        sig = extract_episode_signature(
+            name,
+            full_path=full_path,
+            task_tmdb_title=task_tmdb_title,
+            media_type=media_type,
+        )
+        for k in sig.get("keys") or ():
+            if k and k[0] in ("se", "period", "period_md"):
+                planned_keys.add(k)
+    return planned_keys, planned_stems
+
+
+def is_archive_covered_by_planned_videos(
+    archive_name: str,
+    *,
+    planned_keys: set[tuple[str, ...]],
+    planned_stems: set[str],
+    full_path: str = "",
+    task_tmdb_title: str = "",
+    media_type: str = "",
+) -> bool:
+    """当分享中同时存在某集的直出视频与 .zip/.rar/.7z 同伴时，判定该压缩包是否已被视频覆盖。"""
+    if not is_archive_file(archive_name):
+        return False
+    stem = _strip_video_ext(archive_name).strip().lower()
+    if stem and stem in planned_stems:
+        return True
+    if not planned_keys:
+        return False
+    sig = extract_episode_signature(
+        archive_name,
+        full_path=full_path,
+        task_tmdb_title=task_tmdb_title,
+        media_type=media_type,
+    )
+    for k in sig.get("keys") or ():
+        if k and k[0] in ("se", "period", "period_md") and k in planned_keys:
+            return True
+    return False
 
 
 def _path_matches_work(full_path: str, work_tokens: list[str]) -> bool:
@@ -726,13 +964,20 @@ def should_skip_by_episode_dedup(
     task_tmdb_id: int | None = None,
     media_type: str | None = None,
     taskname: str | None = None,
+    full_path: str = "",
+    task_tmdb_title: str | None = None,
 ) -> tuple[bool, str | None]:
     """判断单个待转存文件是否应被 F-078 按集/期判重、R2-125 电影三级判重或 only_after_episode 跳过。"""
     ext = os.path.splitext(str(filename or ""))[1].lower()
     if ext and ext not in _VIDEO_EXTS and ext not in _ARCHIVE_EXTS:
         return False, None
 
-    sig = extract_episode_signature(filename)
+    sig = extract_episode_signature(
+        filename,
+        full_path=full_path,
+        task_tmdb_title=str(task_tmdb_title or taskname or ""),
+        media_type=str(media_type or ""),
+    )
     season = sig.get("season")
     episode = sig.get("episode")
     period = sig.get("period")

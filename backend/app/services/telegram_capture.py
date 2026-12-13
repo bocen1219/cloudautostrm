@@ -40,14 +40,16 @@ _MAX_HISTORY_ITEMS = 200
 _MAGNET_RE = re.compile(r"magnet:\?xt=urn:btih:[a-zA-Z0-9]{32,40}[^\s\"'<>）)】]*", re.IGNORECASE)
 
 _SHARE_URL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("115", re.compile(r"https?://(?:115\.com|115cdn\.com|anxia\.com)/s/[a-zA-Z0-9]+(?:\?[^\s\"'<>）)】]*)?", re.IGNORECASE)),
-    ("quark", re.compile(r"https?://pan\.quark\.cn/s/[a-zA-Z0-9]+(?:\?[^\s\"'<>）)】]*)?", re.IGNORECASE)),
-    ("cloud189", re.compile(r"https?://cloud\.189\.cn/(?:t/[a-zA-Z0-9]+|web/share\?[^\s\"'<>）)】]+)", re.IGNORECASE)),
-    ("uc", re.compile(r"https?://drive\.uc\.cn/s/[a-zA-Z0-9]+(?:\?[^\s\"'<>）)】]*)?", re.IGNORECASE)),
-    ("aliyun", re.compile(r"https?://(?:www\.)?(?:alipan\.com|aliyundrive\.com)/s/[a-zA-Z0-9]+(?:\?[^\s\"'<>）)】]*)?", re.IGNORECASE)),
-    ("123pan", re.compile(r"https?://(?:www\.)?(?:123pan\.com|123pan\.cn|123684\.com|123865\.com|123912\.com)/s/[a-zA-Z0-9\-]+(?:\?[^\s\"'<>）)】]*)?", re.IGNORECASE)),
-    ("cloud139", re.compile(r"https?://(?:yun|caiyun)\.139\.com/[^\s\"'<>）)】]+", re.IGNORECASE)),
-    ("baidu", re.compile(r"https?://pan\.baidu\.com/s/[a-zA-Z0-9_\-]+(?:\?[^\s\"'<>）)】]*)?", re.IGNORECASE)),
+    ("115", re.compile(r"https?://(?:[a-z0-9-]+\.)?(?:115\.com|115cdn\.com|anxia\.com|115vod\.com)/s/[a-zA-Z0-9]+(?:\?[^\s\"'<>）)】#]*)?(?:#(?:/list/share/[^\s\"'<>）)】]*|[a-zA-Z0-9]{4,8}))?", re.IGNORECASE)),
+    ("quark", re.compile(r"https?://pan\.quark\.cn/s/[a-zA-Z0-9]+(?:\?[^\s\"'<>）)】#]*)?(?:#/list/share/[^\s\"'<>）)】]*)?", re.IGNORECASE)),
+    ("cloud189", re.compile(r"https?://(?:(?:[a-z0-9-]+\.)?cloud\.189\.cn/(?:t/[a-zA-Z0-9]+[^\s\"'<>）)】]*|web/share\?[^\s\"'<>）)】]+|share\.html[^\s\"'<>）)】]*#/(?:t|s)/[a-zA-Z0-9]+[^\s\"'<>）)】]*)|content\.21cn\.com/[^\s\"'<>）)】]+)", re.IGNORECASE)),
+    ("uc", re.compile(r"https?://(?:drive|fast)\.uc\.cn/s/[a-zA-Z0-9]+(?:\?[^\s\"'<>）)】#]*)?(?:#/list/share/[^\s\"'<>）)】]*)?", re.IGNORECASE)),
+    ("aliyun", re.compile(r"https?://(?:www\.)?(?:alipan|aliyundrive)\.(?:com|cn)/(?:s|t)/[a-zA-Z0-9_\-]+(?:/folder/[a-zA-Z0-9_\-]+)?(?:\?[^\s\"'<>）)】#]*)?(?:#/list/share/[^\s\"'<>）)】]*)?", re.IGNORECASE)),
+    ("123pan", re.compile(r"https?://(?:(?:www\.)?(?:123pan|123684|123685|123865|123864|123912|123952|123592|123565|123242)\.(?:com|cn)/(?:s|ps)/|(?:[a-zA-Z0-9\-]+\.)?share\.(?:123pan|123684|123685|123865|123864|123912|123952|123592|123565|123242)\.(?:com|cn)/123pan/)[a-zA-Z0-9_\-]+(?:\.html)?(?:\?[^\s\"'<>）)】#]*)?(?:#/list/share/[^\s\"'<>）)】]*)?", re.IGNORECASE)),
+    ("cloud139", re.compile(r"https?://(?:yun|caiyun|mcloud)\.139\.com/[^\s\"'<>）)】]+", re.IGNORECASE)),
+    ("baidu", re.compile(r"https?://(?:pan|yun)\.baidu\.com/(?:s/[a-zA-Z0-9_\-]+(?:\?[^\s\"'<>）)】#]*)?(?:#(?:/list/share/[^\s\"'<>）)】]*|[a-zA-Z0-9]{4,8}))?|(?:share|wap)/init\?[^\s\"'<>）)】]+)", re.IGNORECASE)),
+    ("xunlei", re.compile(r"https?://pan\.xunlei\.com/s/[a-zA-Z0-9_\-]+(?:\?[^\s\"'<>）)】#]*)?(?:#/list/share/[^\s\"'<>）)】]*)?", re.IGNORECASE)),
+    ("guangya", re.compile(r"https?://(?:www\.|app\.)?(?:guangyapan\.com|guangya\.cn)/(?:(?:s|share|link|download)/[a-zA-Z0-9_\-]+(?:\?[^\s\"'<>）)】#]*)?|\?[^\s\"'<>）)】]*share_?id=[a-zA-Z0-9_\-]+[^\s\"'<>）)】]*)", re.IGNORECASE)),
 )
 
 _PWD_HINT_RE = re.compile(r"(?:提取码|访问码|密码|口令|pwd|code)\s*[:：=]?\s*([a-zA-Z0-9]{4,8})", re.IGNORECASE)
@@ -186,9 +188,13 @@ def extract_resource_links(text: str) -> list[dict[str, str]]:
         )
 
     # 2. 网盘分享链接
+    from app.services.resource_share_identity import sanitize_share_url
+
     for drive_type, pattern in _SHARE_URL_PATTERNS:
         for m in pattern.finditer(raw):
-            url = m.group(0).rstrip(".,;!?）)】]")
+            url = sanitize_share_url(m.group(0))
+            if not url:
+                continue
             # 尝试从链接后 48 字符内提取提取码
             tail = raw[m.end() : m.end() + 48]
             if "pwd=" not in url.lower() and "password=" not in url.lower():

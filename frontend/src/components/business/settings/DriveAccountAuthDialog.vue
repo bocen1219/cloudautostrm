@@ -63,6 +63,7 @@ const payload = ref<Record<string, any>>({})
 
 const captchaCode = ref('')
 const smsPhone = ref('')
+const smsSessionPhone = ref('')
 const smsCode = ref('')
 const smsSending = ref(false)
 const smsCooldown = ref(0)
@@ -216,6 +217,7 @@ function resetState() {
   payload.value = {}
   captchaCode.value = ''
   smsPhone.value = ''
+  smsSessionPhone.value = ''
   smsCode.value = ''
   smsCooldown.value = 0
   stopSmsCooldown()
@@ -306,6 +308,7 @@ async function startSmsFlow() {
     sessionId.value = String(resp.session_id || '')
     payload.value = { ...(resp.payload || {}), drive_type: String(resp.drive_type || driveType.value || '') }
     smsPhone.value = String(payload.value.raw_phone || smsPhone.value || '')
+    smsSessionPhone.value = smsPhone.value.trim()
     smsCode.value = ''
   } catch (e) {
     toast.error(extractErrorMessage(e, '发起短信登录失败'))
@@ -321,6 +324,7 @@ function applyChallenge(challenge: DriveAccountAuthChallenge) {
   captchaCode.value = ''
   smsCode.value = ''
   if (payload.value.raw_phone) smsPhone.value = String(payload.value.raw_phone)
+  if (method.value === 'sms') smsSessionPhone.value = smsPhone.value.trim()
   if (method.value === 'sms' && payload.value.sms_sent) {
     startSmsCooldown(Number(payload.value.cooldown_seconds || 60))
   }
@@ -350,27 +354,53 @@ async function submitCaptcha() {
 }
 
 async function handleSendSms() {
-  if (!sessionId.value || smsCooldown.value > 0) return
-  if (isSmsPhoneEditable.value && !smsPhone.value.trim()) {
+  if (smsCooldown.value > 0) return
+  const phone = smsPhone.value.trim()
+  if (isSmsPhoneEditable.value && !phone) {
     toast.error('请先输入绑定手机号')
     return
   }
   smsSending.value = true
   try {
+    const needNewSession = !sessionId.value || (isSmsPhoneEditable.value && phone !== smsSessionPhone.value)
+    if (needNewSession) {
+      const startRes = await startDriveAccountSmsAuth(
+        props.accountId,
+        isSmsPhoneEditable.value ? { phone } : undefined,
+      )
+      method.value = 'sms'
+      sessionId.value = String(startRes.session_id || '')
+      payload.value = { ...(startRes.payload || {}), drive_type: String(startRes.drive_type || driveType.value || '') }
+      smsSessionPhone.value = phone
+      smsCode.value = ''
+    }
+    if (!sessionId.value) {
+      toast.error('未能建立短信会话，请稍后重试')
+      return
+    }
     const res = await sendDriveAccountSms(
       sessionId.value,
-      isSmsPhoneEditable.value ? { phone: smsPhone.value.trim() } : undefined,
+      isSmsPhoneEditable.value ? { phone } : undefined,
     )
     if (res?.mobile) {
       payload.value = { ...payload.value, mobile: res.mobile }
     }
     startSmsCooldown(Number(res?.cooldown_seconds || payload.value.cooldown_seconds || 60))
     toast.success(String(res?.message || '短信验证码已发送，请查收'))
-  } catch (e) {
+  } catch (e: any) {
     const challenge = parseAuthChallenge(e)
     if (challenge) {
       applyChallenge(challenge)
       toast.info('请先输入图形验证码，校验后将自动发送短信')
+      return
+    }
+    const status = Number(e?.response?.status || 0)
+    if (status === 410 || status === 404) {
+      sessionId.value = ''
+      smsSessionPhone.value = ''
+      smsCooldown.value = 0
+      stopSmsCooldown()
+      toast.error('短信会话已过期，请再次点击「获取验证码」')
       return
     }
     toast.error(extractErrorMessage(e, '发送短信失败'))
@@ -380,16 +410,29 @@ async function handleSendSms() {
 }
 
 async function submitSms() {
-  if (!sessionId.value) return
+  if (!sessionId.value) {
+    toast.error('请先点击「获取验证码」')
+    return
+  }
   smsSubmitting.value = true
   try {
     await submitDriveAccountSms(sessionId.value, smsCode.value.trim())
     toast.success('短信已验证，账号已登录')
     handleSuccess()
-  } catch (e) {
+  } catch (e: any) {
     const challenge = parseAuthChallenge(e)
     if (challenge) {
       applyChallenge(challenge)
+      return
+    }
+    const status = Number(e?.response?.status || 0)
+    if (status === 410 || status === 404) {
+      sessionId.value = ''
+      smsSessionPhone.value = ''
+      smsCode.value = ''
+      smsCooldown.value = 0
+      stopSmsCooldown()
+      toast.error('短信会话已过期，请重新点击「获取验证码」')
       return
     }
     toast.error(extractErrorMessage(e, '短信校验失败'))

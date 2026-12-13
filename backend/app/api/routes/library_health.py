@@ -96,15 +96,14 @@ def get_library_health_job(
     return job
 
 
-@router.get("/export", dependencies=[Depends(require_permissions(TASK_READ))])
+@router.get("/export", dependencies=[Depends(require_permissions_scoped(TASK_READ))])
 def export_library_health_report(
     format: str = Query("csv", pattern="^(csv|json)$"),
     root: str = Query("/", min_length=1, max_length=512),
-    db: Session = Depends(get_db),
-    current: CurrentUser = Depends(get_current_user),
+    current: CurrentUser = Depends(get_current_user_scoped),
 ):
-    """导出全量媒体库健康明细（CSV UTF-8 BOM / JSON 附件下载）。"""
-    csv_text, meta = health_service.export_library_health_csv(db, root=root)
+    """导出全量媒体库健康明细（CSV UTF-8 BOM / JSON 附件下载，短会话零长事务阻塞）。"""
+    csv_text, meta = health_service.export_library_health_csv_short_session(root=root)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
     if format == "json":
         body = json.dumps(meta, ensure_ascii=False, indent=2)

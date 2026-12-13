@@ -99,6 +99,7 @@ class TaskExecutor(
         audit_enabled: bool = True,
         force_bypass_quality_wait: bool = False,
         quality_now_utc: datetime | None = None,
+        bypass_runweek: bool = False,
     ) -> TaskExecution:
         """运行任务入口：统一在成功/异常出口写入运行审计，并按账号/目录接入写协调锁（v2.42.0）。"""
         from app.services.account_write_coordinator import acquire_account_write, normalize_account_key
@@ -146,6 +147,7 @@ class TaskExecutor(
                     repair_banned_after=repair_banned_after,
                     force_bypass_quality_wait=force_bypass_quality_wait,
                     quality_now_utc=quality_now_utc,
+                    bypass_runweek=bypass_runweek,
                 )
         except Exception as exc:
             if audit_enabled:

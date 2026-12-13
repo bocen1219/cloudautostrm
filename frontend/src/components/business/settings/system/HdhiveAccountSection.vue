@@ -119,7 +119,7 @@ onMounted(loadAccounts)
         <Input v-model="newHDHive.name" class="w-36" placeholder="账号名称" />
         <Input v-model="newHDHive.base_url" class="w-44" placeholder="https://re0.me" />
         <Input v-model="newHDHive.access_token" type="password" class="w-48" placeholder="Cookie 或 OpenAPI Key" />
-        <Input v-model="newHDHive.client_id" class="w-44" placeholder="Next-Action ID（Cookie 签到选填）" />
+        <Input v-model="newHDHive.client_id" class="w-60" placeholder="Next-Action ID（Cookie 签到选填）" />
         <Input v-model.number="newHDHive.auto_unlock_max_points" type="number" class="w-24" placeholder="解锁上限" />
         <label
           class="flex cursor-pointer items-center gap-1 text-xs text-[hsl(var(--muted-foreground))]"
@@ -134,7 +134,7 @@ onMounted(loadAccounts)
         </Button>
       </div>
 
-      <div class="overflow-x-auto overflow-hidden rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))]">
+      <div class="overflow-x-auto rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))]">
         <div v-if="!hdhiveAccounts.length" class="py-10 text-center text-xs text-[hsl(var(--muted-foreground))]">
           暂无 HDHive 账号
         </div>

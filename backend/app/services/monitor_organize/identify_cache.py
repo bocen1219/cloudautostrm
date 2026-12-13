@@ -236,6 +236,19 @@ def normalize_cache_title(title: str) -> str:
     return cleaned or raw.lower()
 
 
+def _hash_identify_cache_key(
+    norm_title: str,
+    media_type: str | None = None,
+    year: int | None = None,
+    season: int | None = None,
+) -> str:
+    mt = str(media_type or "").strip().lower()
+    year_part = str(year) if year is not None else ""
+    season_part = str(season) if season is not None else ""
+    raw = f"{norm_title}|{mt}|{year_part}|{season_part}"
+    return hashlib.sha1(raw.encode("utf-8")).hexdigest()
+
+
 def build_identify_cache_key(
     *,
     title: str,
@@ -243,12 +256,12 @@ def build_identify_cache_key(
     year: int | None = None,
     season: int | None = None,
 ) -> str:
-    norm_title = normalize_cache_title(title)
-    mt = str(media_type or "").strip().lower()
-    year_part = str(year) if year is not None else ""
-    season_part = str(season) if season is not None else ""
-    raw = f"{norm_title}|{mt}|{year_part}|{season_part}"
-    return hashlib.sha1(raw.encode("utf-8")).hexdigest()
+    return _hash_identify_cache_key(
+        normalize_cache_title(title),
+        media_type=media_type,
+        year=year,
+        season=season,
+    )
 
 
 def get_cache_ttl_days() -> int:
@@ -495,6 +508,66 @@ def purge_identify_cache(db: Session, *, older_than_days: int = 90) -> dict[str,
     }
 
 
+def invalidate_identify_cache_by_tmdb_or_titles(
+    db: Session | None,
+    *,
+    tmdb_id: str | int | None = None,
+    titles: list[str] | tuple[str, ...] = (),
+) -> int:
+    """按 tmdb_id 或标题族批量删除 identify_cache DB 行，并清空进程内存缓存（[P1-4]）。"""
+    deleted = 0
+    if db is not None:
+        tid_str = str(tmdb_id).strip() if tmdb_id not in (None, "") else ""
+        clean_titles = [str(t or "").strip() for t in (titles or ()) if str(t or "").strip()]
+        norm_titles = {normalize_cache_title(t) for t in clean_titles} - {""}
+        try:
+            if tid_str:
+                res = db.execute(delete(IdentifyCache).where(IdentifyCache.tmdb_id == tid_str))
+                deleted += int(res.rowcount or 0)
+            if clean_titles or norm_titles:
+                rows = db.execute(
+                    select(
+                        IdentifyCache.id,
+                        IdentifyCache.cache_key,
+                        IdentifyCache.title,
+                        IdentifyCache.media_type,
+                        IdentifyCache.year,
+                        IdentifyCache.season,
+                    )
+                ).all()
+                # [P1-2]: 派生输入别名对应的 cache_key 集合（含常见 (media_type, year=None, season=None/1) 及库内实际 year/season 组合），
+                # 确保即使无 old_tmdb_id 且 IdentifyCache.title 为错译名也能精准清库
+                combos: set[tuple[str, int | None, int | None]] = {
+                    (mt, None, sn) for mt in ("", "tv", "movie") for sn in (None, 1)
+                }
+                for _rid, _rck, _rtitle, rmt, ryr, rsn in rows:
+                    rmt_s = str(rmt or "").strip().lower()
+                    for mt in (rmt_s, "", "tv", "movie"):
+                        combos.add((mt, ryr, rsn))
+                        combos.add((mt, None, rsn))
+                        combos.add((mt, ryr, None))
+                derived_keys: set[str] = set()
+                for nt in norm_titles:
+                    for mt, yr, sn in combos:
+                        derived_keys.add(_hash_identify_cache_key(nt, media_type=mt, year=yr, season=sn))
+                hit_ids = [
+                    int(rid)
+                    for rid, rck, rtitle, _rmt, _ryr, _rsn in rows
+                    if str(rck or "") in derived_keys
+                    or str(rtitle or "").strip() in clean_titles
+                    or normalize_cache_title(str(rtitle or "")) in norm_titles
+                ]
+                if hit_ids:
+                    res2 = db.execute(delete(IdentifyCache).where(IdentifyCache.id.in_(hit_ids)))
+                    deleted += int(res2.rowcount or 0)
+            if deleted > 0:
+                db.flush()
+        except Exception as exc:
+            logger.debug("invalidate_identify_cache_by_tmdb_or_titles skipped: %s", exc)
+    clear_memory_cache()
+    return deleted
+
+
 __all__ = [
     "IdentifyCacheHit",
     "build_identify_cache_key",
@@ -502,6 +575,7 @@ __all__ = [
     "flush_pending_identify_hits",
     "get_cache_ttl_days",
     "get_identify_cache_stats",
+    "invalidate_identify_cache_by_tmdb_or_titles",
     "lookup_identify_cache",
     "normalize_cache_title",
     "purge_identify_cache",

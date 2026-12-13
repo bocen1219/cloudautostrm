@@ -6,7 +6,7 @@
 
 **Open-Core 一体化云盘影视自动化中心：10 大网盘追剧转存 · 自适应监控整理 · NFO 刮削 · STRM 生成 · 302 秒播 / WebDAV / CAS 多盘灾备 · AI 运维助手**
 
-[![Version](https://img.shields.io/badge/Version-v3.0.0-15803d?style=flat-square)](./CHANGELOG.md)
+[![Version](https://img.shields.io/badge/Version-v3.2.0-15803d?style=flat-square)](./CHANGELOG.md)
 [![License](https://img.shields.io/badge/License-AGPL--3.0%20(Shell)%20%2B%20Compiled%20Core-blue?style=flat-square)](./LICENSE)
 [![Multi-Arch](https://img.shields.io/badge/Docker-linux%2Famd64%20%7C%20linux%2Farm64-0f766e?style=flat-square)](https://github.com/hufangchao123/cloudautostrm/pkgs/container/cloudautostrm)
 [![Official Wiki](https://img.shields.io/badge/Official%20Wiki-hfchfc.top-111315?style=flat-square&logo=googlechrome&logoColor=white)](https://www.hfchfc.top/)
@@ -26,7 +26,7 @@
 它可将 **115、天翼、夸克、UC、移动、123、阿里、百度、光鸭、迅雷** 等 10 大网盘接入 **Emby / Jellyfin / Plex / Infuse / VidHub / 飞牛影视**：原片保留在网盘，本地仅生成几十字节的 `.strm` 索引，实现 **几乎零硬盘占用、真 302 直连秒播、全自动追更洗版、智能刮削整理与多盘灾备**：
 
 - **🌐 10 大网盘统一接入**：支持扫码 / 短信 / Cookie / 开放平台一键登录与每日自动签到，云盘目录与宿主机本地媒体目录统一托管。
-- **⚡ 真 302 秒播 & 8M 满速代理**：天翼 / 115 / 阿里 / 123 / 移动及夸克·UC TV 走真 302 直链不占本地带宽；夸克 / UC / 光鸭支持 8 MiB 窗口流式代理绕开限速；内置片头缓存、只读 `/dav/` WebDAV 与可选 `:8097` 透明反代。
+- **⚡ 真 302 秒播 & 8M 满速代理**：天翼 / 115 / 阿里 / 123 / 移动 / 光鸭及夸克·UC TV 走真 302 直链不占本地带宽；夸克 / UC / 光鸭（限速时）支持 8 MiB 窗口流式代理绕开限速；内置片头缓存、只读 `/dav/` WebDAV 与可选 `:8097` 透明反代。
 - **🔄 自动追剧、等 4K 与智能洗版**：聚合多源搜片、豆瓣 / TMDB 榜单与七日追剧周历；支持「黄金观影时间前先等 4K、超时自动兜底」及「后续出真 4K 自动洗版升级」。
 - **🗂️ 智能整理 & 乱库一键重整**：无状态解析引擎 + TMDB 匹配 + AI 兜底三阶识别；强制先 `dry_run` 预览再执行，支持同作品自动归并与整批一键回滚。
 - **🛡️ CAS 多盘秒传灾备 & 防误删**：支持同盘主/子号播放分流、同哈希算法跨盘零流量秒传备份、主盘故障透明切源、10 盘防误删保护与三端回收站联动。
@@ -90,7 +90,7 @@ flowchart LR
 | **123 云盘** | ❌ | 短信 / 账密 / 开放平台 V2 | ✅ **真 302** | 开放平台 V2 游标直列 | **双向秒传**（可作源盘备份，也可接收秒传） | 支持开放平台密钥按文件 ID 直取直链 |
 | **阿里云盘** | ❌ | App 扫码 / 开放平台 | ✅ **真 302** | 目录时间戳 + 官方文件检索 | **双向秒传**（可作源盘备份，也可接收秒传） | 支持跨进程令牌刷新锁，防止多任务互踢掉线 |
 | **百度网盘** | ✅ | 扫码 / Cookie | 需代理 / 同步 | 二级目录分治列举 | 暂不支持秒传 | 完整支持每日签到、转存、监控整理与跨盘同步 |
-| **光鸭云盘** | ❌ | 手机短信 / 令牌 | ✅ **8 MiB 窗口流式代理** | 标准目录缓存 | **仅作备份源**（支持供其他盘读取备份） | 支持跨进程令牌刷新锁与自动代理续链 |
+| **光鸭云盘** | ❌ | 手机短信 / 令牌 | ✅ **真 302 / 8 MiB 流代**（可切换） | 标准目录缓存 | **仅作备份源**（支持供其他盘读取备份） | 支持零流量真 302 直链与 `ms=1024` 自动切 8 MiB 窗口代理 |
 | **迅雷云盘** | ❌ | 扫码 / 令牌 | 同步 / 转存 | 标准目录缓存 | 暂不支持秒传 | 支持跨进程令牌刷新锁与追剧转存 |
 
 ### 2. 六大核心自动化板块

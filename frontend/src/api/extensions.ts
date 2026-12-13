@@ -818,3 +818,43 @@ export async function generatePluginWithAI(payload: {
   })
   return data
 }
+
+export type BuiltinExtensionModuleKey =
+  | 'edge_gateway'
+  | 'site_checkin'
+  | 'library_health'
+  | 'openlist_bridge'
+  | 'openlist_drive'
+
+export interface BuiltinExtensionModuleItem {
+  module_key: BuiltinExtensionModuleKey
+  name: string
+  description: string
+  category: string
+  enabled: boolean
+  explicit: boolean
+  inferred_enabled: boolean
+  can_write: boolean
+  action_label: string
+  modal_width: string
+}
+
+export async function fetchBuiltinExtensionModules(): Promise<BuiltinExtensionModuleItem[]> {
+  const { data } = await http.get<{ items: BuiltinExtensionModuleItem[] }>('/extensions/builtin-modules', {
+    headers: { 'X-Silent-Toast': '1' },
+  })
+  return data.items || []
+}
+
+export async function toggleBuiltinExtensionModule(
+  moduleKey: BuiltinExtensionModuleKey,
+  enabled: boolean,
+): Promise<{ ok: boolean; module_key: BuiltinExtensionModuleKey; name: string; enabled: boolean }> {
+  const { data } = await http.patch<{
+    ok: boolean
+    module_key: BuiltinExtensionModuleKey
+    name: string
+    enabled: boolean
+  }>(`/extensions/builtin-modules/${encodeURIComponent(moduleKey)}`, { enabled })
+  return data
+}

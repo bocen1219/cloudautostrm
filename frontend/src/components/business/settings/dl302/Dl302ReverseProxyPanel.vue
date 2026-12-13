@@ -192,14 +192,6 @@ onMounted(() => {
               <input type="checkbox" v-model="target.rewrite_playback_info" :disabled="!canWrite" class="rounded" />
               改写 PlaybackInfo
             </label>
-            <label
-              v-if="target.type === 'emby' || target.type === 'jellyfin'"
-              class="flex items-center gap-2 text-xs text-[hsl(var(--foreground))] cursor-pointer"
-              title="默认关闭（推荐）：内外网统一 302 直连网盘 CDN，避免 Docker bridge (172.17.0.1) 或 Tailscale 组网被误判内网跳过 302；开启后命中内网网段的请求将直连原生媒体服务器"
-            >
-              <input type="checkbox" v-model="target.bypass_intranet" :disabled="!canWrite" class="rounded" />
-              内网直连旁路
-            </label>
           </div>
         </div>
 
@@ -225,48 +217,30 @@ onMounted(() => {
           开启后既可保持 <code class="rounded bg-[hsl(var(--background))] px-1">.strm</code> 内网地址不变并走 302 直连网盘 CDN，也会自动将客户端「媒体信息」中的 <code class="rounded bg-[hsl(var(--background))] px-1">Path</code> 脱敏为纯相对路径以隐藏内网 IP 与防盗链 <code class="rounded bg-[hsl(var(--background))] px-1">?token=</code>（不含 IP 属正常安全保护）。
         </p>
 
-        <!-- 高级参数折叠区（路径偏移 / 例外旁路网段 / STRM 容器路径映射，通常留空） -->
-        <details class="rounded-lg border border-[hsl(var(--border)/0.75)] bg-[hsl(var(--muted)/0.18)] px-3 py-2">
+        <!-- 高级参数折叠区（仅 Emby/Jellyfin 特殊多库同名冲突时按需手填 STRM 容器路径映射） -->
+        <details
+          v-if="target.type === 'emby' || target.type === 'jellyfin'"
+          class="rounded-lg border border-[hsl(var(--border)/0.75)] bg-[hsl(var(--muted)/0.18)] px-3 py-2"
+        >
           <summary class="cursor-pointer select-none text-xs font-medium text-[hsl(var(--foreground))]">
-            高级参数（通常留空）
+            高级参数（STRM 路径映射，通常留空）
           </summary>
           <div class="mt-3 space-y-2.5">
             <div>
-              <label class="mb-1 block text-xs text-[hsl(var(--muted-foreground))]">路径偏移</label>
-              <Input v-model.number="target.path_offset" type="number" placeholder="0" :disabled="!canWrite" class="h-8 text-sm" />
+              <label class="mb-1 block text-xs text-[hsl(var(--muted-foreground))]">
+                STRM 容器路径映射（可选，默认全自动自适应，通常留空即可）
+              </label>
+              <textarea
+                v-model="target.strm_path_map"
+                rows="2"
+                :disabled="!canWrite"
+                placeholder="默认留空自动识别（如仅特殊多库同名冲突需手填，每行一条：Emby路径 => 本容器路径）"
+                class="w-full rounded-md border border-[hsl(var(--input))] bg-[hsl(var(--background))] px-2.5 py-1.5 font-mono text-xs text-[hsl(var(--foreground))] placeholder:text-[hsl(var(--muted-foreground))] focus:outline-none focus:ring-2 focus:ring-[hsl(var(--ring))] disabled:opacity-50"
+              />
+              <p class="mt-1 text-[11px] text-[hsl(var(--muted-foreground))]">
+                默认留空即可开箱即用：反代会自动按最长后缀匹配本容器 <code class="rounded bg-[hsl(var(--muted))] px-1">/strm</code> 目录（兼容 Emby 多挂任意父目录层级或直接挂单盘子目录），并在首次命中后缓存前缀；即使手填路径偏了一层也会自动回退匹配。仅在多网盘存在同名镜像路径冲突时按需手填。
+              </p>
             </div>
-            <template v-if="target.type === 'emby' || target.type === 'jellyfin'">
-              <div>
-                <label class="mb-1 block text-xs text-[hsl(var(--muted-foreground))]">
-                  例外旁路网段（可选，每行或逗号分隔一个 CIDR）
-                </label>
-                <textarea
-                  v-model="target._bypass_cidrs_text"
-                  rows="2"
-                  :disabled="!canWrite"
-                  placeholder="留空 = 仅当开启「内网直连旁路」时使用右侧全局内网网段；如仅放行特定局域网可填 192.168.1.0/24"
-                  class="w-full rounded-md border border-[hsl(var(--input))] bg-[hsl(var(--background))] px-2.5 py-1.5 font-mono text-xs text-[hsl(var(--foreground))] placeholder:text-[hsl(var(--muted-foreground))] focus:outline-none focus:ring-2 focus:ring-[hsl(var(--ring))] disabled:opacity-50"
-                />
-                <p class="mt-1 text-[11px] text-[hsl(var(--muted-foreground))]">
-                  默认关闭「内网直连旁路」且留空时，内外网客户端统一走 302 直连（彻底避免 Docker bridge 网关或 Tailscale/WireGuard 被误判内网而跳过 302）。填写本项后仅对命中的网段旁路直连原生 Emby/Jellyfin。
-                </p>
-              </div>
-              <div>
-                <label class="mb-1 block text-xs text-[hsl(var(--muted-foreground))]">
-                  STRM 容器路径映射（可选，默认全自动自适应，通常留空即可）
-                </label>
-                <textarea
-                  v-model="target.strm_path_map"
-                  rows="2"
-                  :disabled="!canWrite"
-                  placeholder="默认留空自动识别（如仅特殊多库同名冲突需手填，每行一条：Emby路径 => 本容器路径）"
-                  class="w-full rounded-md border border-[hsl(var(--input))] bg-[hsl(var(--background))] px-2.5 py-1.5 font-mono text-xs text-[hsl(var(--foreground))] placeholder:text-[hsl(var(--muted-foreground))] focus:outline-none focus:ring-2 focus:ring-[hsl(var(--ring))] disabled:opacity-50"
-                />
-                <p class="mt-1 text-[11px] text-[hsl(var(--muted-foreground))]">
-                  默认留空即可开箱即用：反代会自动按最长后缀匹配本容器 <code class="rounded bg-[hsl(var(--muted))] px-1">/strm</code> 目录（兼容 Emby 多挂任意父目录层级或直接挂单盘子目录），并在首次命中后缓存前缀；即使手填路径偏了一层也会自动回退匹配。仅在多网盘存在同名镜像路径冲突时按需手填。
-                </p>
-              </div>
-            </template>
           </div>
         </details>
       </div>
@@ -312,13 +286,13 @@ onMounted(() => {
           class="w-full rounded-md border border-[hsl(var(--input))] bg-[hsl(var(--background))] px-3 py-2 font-mono text-sm text-[hsl(var(--foreground))] placeholder:text-[hsl(var(--muted-foreground))] focus:outline-none focus:ring-2 focus:ring-[hsl(var(--ring))] disabled:opacity-50"
         />
         <p class="mt-1 text-xs text-[hsl(var(--muted-foreground))]">
-          每行一个网段。经 Lucky / Nginx 反代进入的请求会自动读取 <code class="rounded bg-[hsl(var(--muted))] px-1">X-Forwarded-For</code> 真实客户端 IP；仅在左侧目标勾选「内网直连旁路」且未填目标例外网段时用于判断直连旁路，其余场景用于夸克内外网画质分流。
+          每行一个网段。经 Lucky / Nginx 反代进入的请求会自动读取 <code class="rounded bg-[hsl(var(--muted))] px-1">X-Forwarded-For</code> 真实客户端 IP，用于 123 / 夸克等内外网直连与画质分流判断。
         </p>
       </div>
       <div class="mt-3 rounded-lg border border-[hsl(var(--border)/0.75)] bg-[hsl(var(--muted)/0.35)] p-3 text-xs leading-relaxed text-[hsl(var(--muted-foreground))] space-y-1">
         <div class="font-medium text-[hsl(var(--foreground))]">Lucky / 外网对接速查（保持 .strm 内网 IP 不改）</div>
         <div>1. 默认 <code class="rounded bg-[hsl(var(--background))] px-1">REVERSE_PROXY_302_ENABLED=auto</code>（配目标即自动热启）；若使用 Docker bridge，请确认已映射 <code class="rounded bg-[hsl(var(--background))] px-1">8097:8097</code>；</div>
-        <div>2. 左侧添加 Emby/Jellyfin 目标：目标填原生地址（如 <code class="rounded bg-[hsl(var(--background))] px-1">http://192.168.1.100:8096</code>）、监听填 <code class="rounded bg-[hsl(var(--background))] px-1">:8097</code>、勾选「改写 PlaybackInfo」（内网直连旁路默认关闭即可内外网统一 302）；</div>
+        <div>2. 左侧添加 Emby/Jellyfin 目标：目标填原生地址（如 <code class="rounded bg-[hsl(var(--background))] px-1">http://192.168.1.100:8096</code>）、监听填 <code class="rounded bg-[hsl(var(--background))] px-1">:8097</code>、勾选「改写 PlaybackInfo」即可内外网统一 302 直连；</div>
         <div>3. Lucky 把外网 Emby 域名后端从 <code class="rounded bg-[hsl(var(--background))] px-1">:8096</code> 改指到 <code class="rounded bg-[hsl(var(--background))] px-1">http://NAS_IP:8097</code>（保留默认透传 X-Forwarded-For）。</div>
       </div>
       <template #footer>

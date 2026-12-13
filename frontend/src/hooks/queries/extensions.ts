@@ -4,6 +4,7 @@ import {
   fetchDriveAccountLsdirCacheStatuses,
   fetchDriveTypes,
   fetchDriveAccountProbeScheduler,
+  fetchBuiltinExtensionModules,
   fetchPlugins,
   fetchSyncPlugins,
 } from '@/api/extensions'
@@ -47,17 +48,27 @@ export function useDriveAccountProbeSchedulerQuery() {
   })
 }
 
-export function usePluginsQuery() {
+export function usePluginsQuery(enabled: () => boolean = () => true) {
   return useQuery({
     queryKey: ['plugins'],
     queryFn: () => fetchPlugins(),
+    enabled,
   })
 }
 
-export function useSyncPluginsQuery() {
+export function useSyncPluginsQuery(enabled: () => boolean = () => true) {
   return useQuery({
     queryKey: ['sync-plugins'],
     queryFn: () => fetchSyncPlugins(),
+    enabled,
+  })
+}
+
+export function useBuiltinExtensionModulesQuery(enabled: () => boolean = () => true) {
+  return useQuery({
+    queryKey: ['builtin-extension-modules'],
+    queryFn: () => fetchBuiltinExtensionModules(),
+    enabled,
   })
 }
 

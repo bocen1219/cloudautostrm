@@ -719,13 +719,14 @@ def get_reverse_proxy_status(*, timeout: float = 2.0) -> dict[str, Any]:
                 "last_error": str(exc)[:140],
             }
 
-    from app.services.uds_control_service import fetch_dataplane_metrics
+    from app.services.uds_control_service import _is_reverse_proxy_env_disabled, fetch_dataplane_metrics
 
+    env_mode = "0" if _is_reverse_proxy_env_disabled() else (str(os.getenv("REVERSE_PROXY_302_ENABLED") or "auto").strip() or "auto")
     dp = fetch_dataplane_metrics(timeout=timeout)
     rp = dp.get("reverse_proxy")
     if isinstance(rp, dict):
-        return rp
-    return {"enabled": False, "running": False, "listeners": [], "engine": "go-dataplane"}
+        return {**rp, "env_mode": env_mode}
+    return {"enabled": False, "running": False, "listeners": [], "engine": "go-dataplane", "env_mode": env_mode}
 
 
 def reload_reverse_proxy(*, timeout: float = 15.0) -> dict[str, Any]:
@@ -782,6 +783,28 @@ def update_local_accel_config_cache(cfg: dict[str, Any]) -> None:
         push_dataplane_snapshot()
     except Exception as exc:
         logger.debug("core_client update_local_accel_config_cache skipped: %s", exc)
+
+
+def evict_drive_playback_cache(drive_type: str, *, push_snapshot: bool = True) -> dict[str, Any]:
+    """按 drive_type 驱逐 Python dl2 / Go 数据面 LinkCache 并可选推送最新 RuntimeSnapshot。"""
+    mode = get_core_mode()
+    if mode == "absent":
+        return {"ok": False, "skipped": True, "mode": "absent"}
+    if mode == "external":
+        res = notify_core_sync(clear_dl2_cache=True, drive_type=drive_type, invalidate_accounts=True, return_detail=True)
+        return res if isinstance(res, dict) else {"ok": bool(res), "mode": "external"}
+    try:
+        from app.services import dl2_redirect
+        from app.services.uds_control_service import evict_dataplane_cache, push_dataplane_snapshot
+
+        dl2_redirect.dl2_link_cache.clear()
+        evict_dataplane_cache(drive=drive_type)
+        if push_snapshot:
+            push_dataplane_snapshot()
+        return {"ok": True, "mode": "inprocess", "drive": drive_type}
+    except Exception as exc:
+        logger.debug("core_client evict_drive_playback_cache(%s) skipped: %s", drive_type, exc)
+        return {"ok": False, "mode": "inprocess", "error": str(exc)}
 
 def clear_local_stream_ram_cache() -> int:
     if not is_local_core_available():
@@ -1094,6 +1117,8 @@ def list_cas_tasks(
     account: str = "",
     limit: int = 5,
     latest_per_account: bool = False,
+    include_detail: bool | None = None,
+    db: Any = None,
 ) -> list[dict[str, Any]]:
     """列举原生 CAS 任务（absent 态安全返回 []，避免驱动概览页 503）。"""
     mode = get_core_mode()
@@ -1125,6 +1150,8 @@ def list_cas_tasks(
             account=account,
             limit=limit,
             latest_per_account=bool(latest_per_account),
+            include_detail=include_detail,
+            db=db,
         )
         or []
     )

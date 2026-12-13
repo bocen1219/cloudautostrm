@@ -449,9 +449,12 @@ def rewrite_strm_prefix(
                     zf.write(fpath, arcname=rel)
             backup_path = str(zip_file)
 
+        from app.core.path_utils import ensure_world_readable_file
+
         for fpath, rel, _, new_content in planned_changes:
             try:
                 fpath.write_text(new_content, encoding="utf-8")
+                ensure_world_readable_file(fpath)
             except OSError as exc:
                 skipped.append({"path": rel, "reason": f"write_error: {exc}"})
                 changed -= 1

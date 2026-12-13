@@ -271,7 +271,7 @@ def is_sub_player_account(acc: DriveAccount) -> bool:
     if not isinstance(cfg, dict):
         return False
     role = str(cfg.get("account_role") or cfg.get("role") or "").strip().lower()
-    return role == "sub_player" or bool(cfg.get("sub_player_only"))
+    return role in ("sub_player", "cas_backup") or bool(cfg.get("sub_player_only"))
 
 
 _is_sub_player_account = is_sub_player_account

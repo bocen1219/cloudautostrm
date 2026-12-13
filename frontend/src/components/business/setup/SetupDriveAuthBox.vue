@@ -220,6 +220,7 @@ async function startQr() {
 // SMS pre-create auth
 const smsState = reactive({
   phone: '',
+  sessionPhone: '',
   code: '',
   sessionId: '',
   sending: false,
@@ -257,6 +258,7 @@ function startSmsCooldown(seconds = 60) {
 function resetSms() {
   stopSmsCooldown()
   smsState.phone = ''
+  smsState.sessionPhone = ''
   smsState.code = ''
   smsState.sessionId = ''
   smsState.sending = false
@@ -276,6 +278,10 @@ async function handleSendSms() {
     emit('error', '请先输入 11 位绑定手机号')
     return
   }
+  if (smsState.sessionId && smsState.sessionPhone && smsState.sessionPhone !== phone) {
+    smsState.sessionId = ''
+    smsState.code = ''
+  }
   smsState.sending = true
   smsState.confirmed = false
   emit('error', '')
@@ -287,6 +293,7 @@ async function handleSendSms() {
         config: JSON.parse(JSON.stringify(props.config || {})),
       })
       smsState.sessionId = String(started.session_id || '')
+      smsState.sessionPhone = phone
       smsState.hint = String(started.payload?.hint || '')
     }
     const res = await sendDriveAccountSms(smsState.sessionId, { phone })
@@ -300,6 +307,7 @@ async function handleSendSms() {
       return
     }
     smsState.sessionId = ''
+    smsState.sessionPhone = ''
     emit('error', extractErrorMessage(e, '发送短信验证码失败'))
   } finally {
     smsState.sending = false
@@ -349,11 +357,17 @@ async function handleSubmitSms() {
     emit('patch-config', patch)
     smsState.confirmed = true
     smsState.sessionId = ''
+    smsState.sessionPhone = ''
     smsState.code = ''
     stopSmsCooldown()
     smsState.cooldown = 0
     emit('auth-confirmed', 'sms')
-  } catch (e) {
+  } catch (e: any) {
+    const httpStatus = Number(e?.response?.status || 0)
+    if (httpStatus === 410 || httpStatus === 404) {
+      smsState.sessionId = ''
+      smsState.sessionPhone = ''
+    }
     emit('error', extractErrorMessage(e, '短信验证码校验失败'))
   } finally {
     smsState.submitting = false

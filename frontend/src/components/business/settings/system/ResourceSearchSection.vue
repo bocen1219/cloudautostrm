@@ -6,7 +6,6 @@ import { Input } from '@/components/ui/input'
 import { SettingCard } from '@/components/ui/setting-card'
 import { ToggleSwitch } from '@/components/ui/toggle-switch'
 import { Save, Loader2, RefreshCw, Search, CalendarCheck } from 'lucide-vue-next'
-import HdhiveAccountSection from '@/components/business/settings/system/HdhiveAccountSection.vue'
 import { useToast } from '@/composables/useToast'
 import { TASK_RUN, TASK_WRITE } from '@/constants/permissions'
 import { useAuthStore } from '@/stores/auth'
@@ -379,10 +378,18 @@ async function handleRe0Checkin() {
   <div class="w-full space-y-5">
     <div class="flex flex-wrap items-center justify-between gap-2.5">
       <div>
-        <h2 class="text-base font-semibold text-[hsl(var(--foreground))]">🔎 资源搜索与 HDHive</h2>
-        <p class="mt-0.5 text-xs text-[hsl(var(--muted-foreground))]">统一管理盘搜源、聚影 / RE0 搜索站点与 HDHive 多账号签到</p>
+        <h2 class="text-base font-semibold text-[hsl(var(--foreground))]">🔎 资源搜索源</h2>
+        <p class="mt-0.5 text-xs text-[hsl(var(--muted-foreground))]">统一管理盘搜源、聚影 / RE0 与 Telegram 频道搜索接口</p>
       </div>
-      <div class="flex items-center gap-2">
+      <div class="flex flex-wrap items-center gap-2">
+        <button
+          type="button"
+          class="inline-flex items-center gap-1 rounded-full border border-[hsl(var(--border))] bg-[hsl(var(--card))] px-2.5 py-1 text-xs font-medium text-[hsl(var(--muted-foreground))] transition hover:border-[hsl(var(--primary)/0.45)] hover:text-[hsl(var(--foreground))] cursor-pointer"
+          @click="router.push('/settings?section=plugins&builtin=site_checkin')"
+        >
+          <CalendarCheck class="h-3.5 w-3.5 text-amber-500" />
+          <span>自动签到 →</span>
+        </button>
         <Button
           variant="outline"
           size="sm"
@@ -1012,11 +1019,6 @@ async function handleRe0Checkin() {
           </Button>
         </template>
       </SettingCard>
-    </div>
-
-    <!-- HDHive 多账号与签到直接平铺在下方（消除三层嵌套 Tab） -->
-    <div id="hdhive-accounts">
-      <HdhiveAccountSection />
     </div>
   </div>
 </template>

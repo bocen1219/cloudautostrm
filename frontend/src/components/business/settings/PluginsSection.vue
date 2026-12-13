@@ -1,14 +1,39 @@
 <script setup lang="ts">
 import BaseModal from '@/components/ui/BaseModal.vue'
-import { ref, computed, reactive } from 'vue'
+import { computed, defineAsyncComponent, reactive, ref, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 import { Card, CardHeader, CardTitle, CardDescription, CardContent } from '@/components/ui/card'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Skeleton } from '@/components/ui/skeleton'
 import { Badge } from '@/components/ui/badge'
-import { Clock, Download, FileText, Play, Puzzle, RefreshCw, Settings2, ShieldCheck, Sparkles, Trash2, Upload, X, Zap } from 'lucide-vue-next'
+import { ToggleSwitch } from '@/components/ui/toggle-switch'
+import {
+  Activity,
+  CalendarCheck,
+  Clock,
+  Download,
+  FileText,
+  FolderTree,
+  HardDrive,
+  Network,
+  Play,
+  Puzzle,
+  RefreshCw,
+  Settings2,
+  ShieldCheck,
+  Sparkles,
+  Trash2,
+  Upload,
+  X,
+  Zap,
+} from 'lucide-vue-next'
 import PluginHubMarketAndAI from '@/components/business/settings/PluginHubMarketAndAI.vue'
-import { usePluginsQuery, useSyncPluginsQuery } from '@/hooks/queries/extensions'
+import {
+  useBuiltinExtensionModulesQuery,
+  usePluginsQuery,
+  useSyncPluginsQuery,
+} from '@/hooks/queries/extensions'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/vue-query'
 import {
   deleteCustomPlugin,
@@ -19,18 +44,36 @@ import {
   refreshSyncPlugins,
   runScheduledPlugin,
   testCustomPlugin,
+  toggleBuiltinExtensionModule,
   updatePlugin,
   updateSyncPlugin,
   uploadCustomPlugin,
+  type BuiltinExtensionModuleItem,
+  type BuiltinExtensionModuleKey,
   type PluginRuntimeLogsResult,
 } from '@/api/extensions'
 import { formatTime } from '@/lib/monitorOrganize'
 import { useToast } from '@/composables/useToast'
 import { useConfirmDialog } from '@/composables/useConfirmDialog'
-import { PLUGIN_WRITE } from '@/constants/permissions'
+import { PLUGIN_READ, PLUGIN_WRITE, SYNC_READ, TASK_READ } from '@/constants/permissions'
 import { useAuthStore } from '@/stores/auth'
 import { PLUGIN_CATEGORIES, type PluginItem, type ConfigFieldItem, type PluginTriggerType } from '@/types/extensions'
 
+const Dl302EdgeGatewayPanel = defineAsyncComponent(
+  () => import('@/components/business/settings/dl302/Dl302EdgeGatewayPanel.vue'),
+)
+const SiteCheckinModalPanel = defineAsyncComponent(
+  () => import('@/components/business/settings/system/SiteCheckinModalPanel.vue'),
+)
+const LibraryHealthSection = defineAsyncComponent(
+  () => import('@/components/business/mediaTargets/LibraryHealthSection.vue'),
+)
+const OpenListSection = defineAsyncComponent(
+  () => import('@/components/business/settings/system/OpenListSection.vue'),
+)
+
+const route = useRoute()
+const router = useRouter()
 const viewMode = ref<'installed' | 'market'>('installed')
 const selectedCategory = ref<string>('全部')
 const uploadKind = ref<PluginTriggerType>('cas')
@@ -38,9 +81,121 @@ const aiModalOpen = ref(false)
 const sourcesModalOpen = ref(false)
 const queryClient = useQueryClient()
 const auth = useAuthStore()
+const canReadPlugin = computed(() => auth.permissions.includes(PLUGIN_READ))
 const canWritePlugin = computed(() => auth.permissions.includes(PLUGIN_WRITE))
+const canReadTask = computed(() => auth.permissions.includes(TASK_READ))
+const canReadSync = computed(() => auth.permissions.includes(SYNC_READ))
+const canReadBuiltinModules = computed(() => canReadTask.value || canReadSync.value)
 const { toast } = useToast()
 const { confirm: confirmDialog } = useConfirmDialog()
+
+const VALID_BUILTIN_KEYS: readonly BuiltinExtensionModuleKey[] = [
+  'edge_gateway',
+  'site_checkin',
+  'library_health',
+  'openlist_bridge',
+  'openlist_drive',
+]
+
+const BUILTIN_MODAL_META: Record<
+  BuiltinExtensionModuleKey,
+  { title: string; subtitle: string; width: string; icon: any; tone: string }
+> = {
+  edge_gateway: {
+    title: '外部 302 边缘网关',
+    subtitle: '配对与管理外部 strmedge 边缘节点、心跳与失效 Webhook',
+    width: 'max-w-4xl',
+    icon: Network,
+    tone: 'bg-sky-500/12 text-sky-600 dark:text-sky-400',
+  },
+  site_checkin: {
+    title: '站点每日自动签到',
+    subtitle: '统一管理聚影、RE0 与 HDHive 多账号每日自动签到',
+    width: 'max-w-3xl',
+    icon: CalendarCheck,
+    tone: 'bg-amber-500/12 text-amber-600 dark:text-amber-400',
+  },
+  library_health: {
+    title: '媒体库健康巡检与周报',
+    subtitle: '只读检查重复文件、低码率、无字幕、无封面与命名规范',
+    width: 'max-w-5xl',
+    icon: Activity,
+    tone: 'bg-emerald-500/12 text-emerald-600 dark:text-emerald-400',
+  },
+  openlist_bridge: {
+    title: 'OpenList 辅助连接',
+    subtitle: '配置 OpenList 服务地址、只读 Token 与播放逃生舱映射',
+    width: 'max-w-2xl',
+    icon: FolderTree,
+    tone: 'bg-indigo-500/12 text-indigo-600 dark:text-indigo-400',
+  },
+  openlist_drive: {
+    title: 'OpenList 边缘网盘驱动',
+    subtitle: '通过外部 OpenList 聚合挂载长尾网盘（PikPak / OneDrive / GD / SMB），支持 302/流代双模播放',
+    width: 'max-w-2xl',
+    icon: HardDrive,
+    tone: 'bg-amber-500/14 text-amber-600 dark:text-amber-400',
+  },
+}
+
+function canReadBuiltinKey(key: BuiltinExtensionModuleKey): boolean {
+  if (key === 'openlist_bridge' || key === 'openlist_drive') return canReadSync.value || canReadTask.value
+  return canReadTask.value
+}
+
+const { data: builtinModulesRaw } = useBuiltinExtensionModulesQuery(() => canReadBuiltinModules.value)
+const builtinModules = computed<BuiltinExtensionModuleItem[]>(() => builtinModulesRaw.value || [])
+const activeBuiltinKey = ref<BuiltinExtensionModuleKey | null>(null)
+const activeBuiltinMeta = computed(() =>
+  activeBuiltinKey.value ? BUILTIN_MODAL_META[activeBuiltinKey.value] : null,
+)
+const activeBuiltinWidth = computed(() => activeBuiltinMeta.value?.width || 'max-w-3xl')
+
+watch(
+  () => route.query.builtin,
+  (raw) => {
+    const k = String(raw || '').trim() as BuiltinExtensionModuleKey
+    if (VALID_BUILTIN_KEYS.includes(k) && canReadBuiltinKey(k)) {
+      activeBuiltinKey.value = k
+    }
+  },
+  { immediate: true },
+)
+
+function openBuiltinModal(key: BuiltinExtensionModuleKey) {
+  if (!canReadBuiltinKey(key)) return
+  activeBuiltinKey.value = key
+}
+
+function closeBuiltinModal() {
+  activeBuiltinKey.value = null
+  if (route.query.builtin) {
+    const nextQuery = { ...route.query }
+    delete nextQuery.builtin
+    void router.replace({ path: route.path, query: nextQuery })
+  }
+}
+
+const toggleBuiltinMutation = useMutation({
+  mutationFn: ({ moduleKey, enabled }: { moduleKey: BuiltinExtensionModuleKey; enabled: boolean }) =>
+    toggleBuiltinExtensionModule(moduleKey, enabled),
+  onSuccess: (res) => {
+    queryClient.invalidateQueries({ queryKey: ['builtin-extension-modules'] })
+    if (res.module_key === 'openlist_drive') {
+      queryClient.invalidateQueries({ queryKey: ['drive-types'] })
+      queryClient.invalidateQueries({ queryKey: ['openlist-drive-plugin'] })
+    }
+    toast.success(`${res.name}已${res.enabled ? '启用' : '停用'}`)
+  },
+  onError: (err: any) => {
+    toast.error(err?.response?.data?.message || '切换内建扩展状态失败')
+  },
+})
+
+function handleToggleBuiltin(mod: BuiltinExtensionModuleItem, nextVal: boolean) {
+  if (!mod.can_write || toggleBuiltinMutation.isPending.value) return
+  toggleBuiltinMutation.mutate({ moduleKey: mod.module_key, enabled: nextVal })
+}
 
 const TRIGGER_META: Record<PluginTriggerType, { label: string; cls: string }> = {
   cas: { label: '追剧转存', cls: 'bg-sky-500/12 text-sky-700 dark:text-sky-300' },
@@ -73,11 +228,12 @@ function handleHubInstalled() {
   viewMode.value = 'installed'
 }
 
-const { data: casPlugins, isLoading: casLoading } = usePluginsQuery()
-const { data: syncPlugins, isLoading: syncLoading } = useSyncPluginsQuery()
+const { data: casPlugins, isLoading: casLoading } = usePluginsQuery(() => canReadPlugin.value)
+const { data: syncPlugins, isLoading: syncLoading } = useSyncPluginsQuery(() => canReadPlugin.value)
 const { data: uploadPolicy } = useQuery({
   queryKey: ['plugin-upload-policy'],
   queryFn: fetchPluginUploadPolicy,
+  enabled: () => canReadPlugin.value,
   staleTime: 60_000,
 })
 
@@ -369,11 +525,80 @@ async function openPluginLogs(plugin: PluginItem) {
 </script>
 
 <template>
-  <div class="space-y-5">
+  <div class="space-y-6">
+    <!-- 第一层：官方内建低频扩展模块（4 张即开即用卡片 + 居中毛玻璃 BaseModal 配置，零嵌套 Tab） -->
+    <section v-if="builtinModules.length > 0" class="space-y-3">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <h2 class="text-base font-semibold text-[hsl(var(--foreground))]">官方内建扩展模块</h2>
+          <p class="mt-0.5 text-xs text-[hsl(var(--muted-foreground))]">
+            低频进阶能力按需启用，已配置存量实例自动保持开启；点击右侧按钮可在弹窗内直接管理。
+          </p>
+        </div>
+        <Badge variant="outline" class="text-[11px]">
+          已启用 {{ builtinModules.filter((m) => m.enabled).length }} / {{ builtinModules.length }}
+        </Badge>
+      </div>
+
+      <div class="grid grid-cols-1 gap-3 md:grid-cols-2">
+        <div
+          v-for="mod in builtinModules"
+          :key="mod.module_key"
+          class="flex flex-col justify-between gap-3 rounded-2xl border border-[hsl(var(--border)/0.85)] bg-[hsl(var(--card))] p-4 shadow-xs transition hover:border-[hsl(var(--primary)/0.35)]"
+        >
+          <div class="flex items-start justify-between gap-3">
+            <div class="flex min-w-0 items-start gap-3">
+              <span
+                class="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl"
+                :class="BUILTIN_MODAL_META[mod.module_key]?.tone"
+              >
+                <component :is="BUILTIN_MODAL_META[mod.module_key]?.icon || Puzzle" class="h-4.5 w-4.5" />
+              </span>
+              <div class="min-w-0">
+                <div class="flex flex-wrap items-center gap-1.5">
+                  <h3 class="text-sm font-semibold text-[hsl(var(--foreground))]">{{ mod.name }}</h3>
+                  <Badge variant="outline" class="text-[10px]">{{ mod.category }}</Badge>
+                  <Badge :variant="mod.enabled ? 'default' : 'outline'" class="text-[10px]">
+                    {{ mod.enabled ? '已启用' : '未启用' }}
+                  </Badge>
+                </div>
+                <p class="mt-1 text-xs leading-relaxed text-[hsl(var(--muted-foreground))]">
+                  {{ mod.description }}
+                </p>
+              </div>
+            </div>
+            <ToggleSwitch
+              :model-value="mod.enabled"
+              :disabled="!mod.can_write || toggleBuiltinMutation.isPending.value"
+              @update:model-value="(v: boolean) => handleToggleBuiltin(mod, v)"
+            />
+          </div>
+
+          <div class="flex items-center justify-between gap-2 border-t border-[hsl(var(--border)/0.55)] pt-2.5">
+            <span class="text-[11px] text-[hsl(var(--muted-foreground))]">
+              {{ mod.enabled ? '后台与配置入口已就绪' : '关闭时后台自动静音，可随时打开配置' }}
+            </span>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              class="h-7 rounded-full px-3 text-xs"
+              @click="openBuiltinModal(mod.module_key)"
+            >
+              <Settings2 class="mr-1 h-3.5 w-3.5" />
+              {{ mod.action_label }}
+            </Button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 第二/三层：自定义 Python 插件与官方精选配方市场（严格受 PLUGIN_READ 守卫，零 403） -->
+    <div v-if="canReadPlugin" class="space-y-5">
     <div class="flex flex-wrap items-center justify-between gap-2.5">
       <div class="flex flex-wrap items-center gap-3">
         <div>
-          <h2 class="text-base font-semibold text-[hsl(var(--foreground))]">插件扩展中心</h2>
+          <h2 class="text-base font-semibold text-[hsl(var(--foreground))]">自定义插件与扩展市场</h2>
           <p class="mt-0.5 text-xs text-[hsl(var(--muted-foreground))]">支持追剧转存、跨盘同步、整理入库与定时触发 4 类扩展（基础推送请优先用「通知与交互」）</p>
         </div>
         <div class="inline-flex items-center gap-1 rounded-full bg-[hsl(var(--muted)/0.75)] p-1 text-xs">
@@ -894,6 +1119,42 @@ async function openPluginLogs(plugin: PluginItem) {
             <Button variant="outline" size="sm" @click="logsDialogOpen = false">关闭</Button>
           </div>
         </BaseModal>
+    </div>
+
+    <!-- 官方内建扩展居中毛玻璃配置弹窗（静态完整 z-class） -->
+    <BaseModal
+      :open="activeBuiltinKey !== null"
+      :title="activeBuiltinMeta?.title || '扩展配置'"
+      :subtitle="activeBuiltinMeta?.subtitle"
+      :width="activeBuiltinWidth"
+      z-class="z-[85]"
+      body-class="p-5"
+      @close="closeBuiltinModal"
+    >
+      <Dl302EdgeGatewayPanel v-if="activeBuiltinKey === 'edge_gateway'" />
+      <SiteCheckinModalPanel v-else-if="activeBuiltinKey === 'site_checkin'" />
+      <LibraryHealthSection v-else-if="activeBuiltinKey === 'library_health'" />
+      <OpenListSection v-else-if="activeBuiltinKey === 'openlist_bridge'" />
+      <div v-else-if="activeBuiltinKey === 'openlist_drive'" class="space-y-4 text-xs leading-relaxed">
+        <div class="rounded-xl border border-amber-500/35 bg-amber-500/10 p-3.5 text-amber-800 dark:text-amber-200">
+          开启该扩展后，即可在「网盘账号 → 添加账号」中新增 <b>OpenList 边缘网盘</b>，点选具体影视挂载子目录（强制禁选根目录 <code class="font-mono">/</code>），并自动接入 <code class="font-mono">/dl2/openlist/</code> 302/流代双模播放与防自挂载回环熔断。
+        </div>
+        <ul class="list-disc space-y-1.5 pl-4 text-[hsl(var(--muted-foreground))]">
+          <li>仅用于聚合挂载 PikPak / OneDrive / Google Drive / SMB 等长尾存储；原生 10 盘（115/夸克/123 等）请优先使用原生驱动。</li>
+          <li>与原生 10 盘扫描缓存 100% 物理隔离，且自动洗版严禁对无回收站的边缘挂载执行物理强删。</li>
+          <li>强烈建议在 OpenList 为影视目录创建独立只读子账号，切勿填入最高管理员账密。</li>
+        </ul>
+        <div class="flex justify-end gap-2 pt-2">
+          <Button variant="outline" size="sm" @click="closeBuiltinModal">关闭</Button>
+          <Button
+            size="sm"
+            @click="() => { closeBuiltinModal(); void router.push('/drives') }"
+          >
+            前往网盘账号管理
+          </Button>
+        </div>
+      </div>
+    </BaseModal>
   </div>
 </template>
 

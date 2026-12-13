@@ -923,7 +923,7 @@ watch(
                 >
                   <DriveIcon :code="alt.drive_type" size="xs" />
                   <span>{{ alt.account_name || getDriveTypeLabel(alt.drive_type || '') }}</span>
-                  <span v-if="alt.priority != null" class="opacity-70">P{{ alt.priority }}</span>
+                  <span v-if="alt.priority != null" class="opacity-70">优先级 {{ alt.priority }}</span>
                 </button>
               </div>
               <div v-if="item.content || item.datetime || item.channel || item.shareurl" class="mt-0.5 flex items-center gap-2 overflow-hidden">

@@ -45,7 +45,7 @@ from app.services.account_write_coordinator import acquire_account_write, normal
 from app.services.lsdir_engine.profiles import get_drive_scan_profile
 from app.services.media_parser.types import VIDEO_EXTS
 from app.services.media_post import nfo as nfo_service
-from app.services.monitor_organize import applier, identify, identify_words
+from app.services.monitor_organize import applier, identify, identify_words, learned_aliases
 from app.services.storage_mutation_bus import emit_simple_mutation
 from app.services.strm_scrape import scraper as strm_scraper
 
@@ -685,18 +685,7 @@ def apply_manual_organize_short_session(
         eff_sk = plan_res["storage_kind"]
         action = str(payload.get("action") or "auto").strip().lower()
         target_root = organize_records._norm_path(payload.get("target_root") or "")
-        if payload.get("save_as_identify_word") and payload.get("tmdb_id"):
-            raw_pat = str(payload.get("identify_word_pattern") or "").strip()
-            if not raw_pat and plan_res["items"]:
-                segs = [s for s in plan_res["items"][0]["origin_path"].strip("/").split("/") if s]
-                raw_pat = segs[-2] if len(segs) >= 2 else os.path.splitext(plan_res["items"][0]["origin_name"])[0]
-            if raw_pat:
-                escaped = re.escape(raw_pat)
-                existing_iw = identify_words.get_global_identify_words(db)
-                if not any(r.get("rule_type") == "tmdb_bind" and r.get("pattern") == escaped for r in existing_iw):
-                    existing_iw.append({"enabled": True, "rule_type": "tmdb_bind", "pattern": escaped, "replacement": "", "tmdb_id": int(payload["tmdb_id"]), "media_type": str(payload.get("media_type") or "tv"), "season": int(payload["season"]) if payload.get("season") not in (None, "") else None, "episode_offset": 0, "note": f"手动整理沉淀→{payload.get('title') or raw_pat}"})
-                    identify_words.save_global_identify_words(db, existing_iw)
-                    db.commit()
+        learned_aliases.persist_manual_organize_word_and_reconcile(db, payload, plan_res)
         resolved_acc_id: int | None = int(payload["account_id"]) if payload.get("account_id") else None
         resolved_acc_name = str(payload.get("account_name") or "").strip()
         acc_dt = ""

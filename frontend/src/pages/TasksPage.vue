@@ -40,6 +40,7 @@ import { useSaveRuleConfigQuery } from '@/hooks/queries/settings'
 import { patchSaveRuleConfig } from '@/api/systemSettings'
 import {
   TASKS_SORT_MODE_KEY,
+  isValidTaskSortMode,
   readInitialTaskSortMode,
   sortDramaTasks,
   type TaskSortMode,
@@ -54,6 +55,7 @@ import {
   useRunAllTasksMutation,
 } from '@/hooks/mutations/tasks'
 import { useToast } from '@/composables/useToast'
+import { useUiPreferences } from '@/composables/useUiPreferences'
 import { useDramaTaskLauncher } from '@/composables/useDramaTaskLauncher'
 import type { TaskItem } from '@/types/tasks'
 import { useDriveAccountsQuery } from '@/hooks/queries/extensions'
@@ -68,6 +70,7 @@ const canRunTask = computed(() => auth.permissions.includes(TASK_RUN))
 const canReadDriveAccounts = computed(() => auth.permissions.includes(DRIVE_ACCOUNT_READ))
 const queryClient = useQueryClient()
 const { toast } = useToast()
+const { prefs: uiPrefs, syncedFromServer: uiPrefsSynced, patchPrefs: patchUiPrefs } = useUiPreferences()
 const launcher = useDramaTaskLauncher()
 
 const execLogDialogOpen = ref(false)
@@ -183,24 +186,47 @@ function readInitialViewMode(): 'card' | 'list' {
   }
 }
 const viewMode = ref<'card' | 'list'>(readInitialViewMode())
-function setViewMode(mode: 'card' | 'list') {
-  viewMode.value = mode
+const sortMode = ref<TaskSortMode>(readInitialTaskSortMode())
+
+function saveLocalTaskViewPrefs(vm: 'card' | 'list', sm: TaskSortMode) {
   try {
-    localStorage.setItem(TASKS_VIEW_MODE_KEY, mode)
+    localStorage.setItem(TASKS_VIEW_MODE_KEY, vm)
+    localStorage.setItem(TASKS_SORT_MODE_KEY, sm)
   } catch {
     // 忽略隐私模式存储限制
   }
 }
 
-const sortMode = ref<TaskSortMode>(readInitialTaskSortMode())
+function setViewMode(mode: 'card' | 'list') {
+  viewMode.value = mode
+  saveLocalTaskViewPrefs(mode, sortMode.value)
+  void patchUiPrefs({ task_view_prefs: { view_mode: mode, sort_mode: sortMode.value } })
+}
+
 function setSortMode(mode: TaskSortMode) {
   sortMode.value = mode
-  try {
-    localStorage.setItem(TASKS_SORT_MODE_KEY, mode)
-  } catch {
-    // ignore
-  }
+  saveLocalTaskViewPrefs(viewMode.value, mode)
+  void patchUiPrefs({ task_view_prefs: { view_mode: viewMode.value, sort_mode: mode } })
 }
+
+watch(
+  () => [uiPrefsSynced.value, uiPrefs.task_view_prefs] as const,
+  ([synced, remote]) => {
+    if (!synced || !remote || typeof remote !== 'object') return
+    const nextView = remote.view_mode === 'list' ? 'list' : remote.view_mode === 'card' ? 'card' : null
+    const nextSort = isValidTaskSortMode(remote.sort_mode) ? remote.sort_mode : null
+    if (nextView && nextView !== viewMode.value) {
+      viewMode.value = nextView
+    }
+    if (nextSort && nextSort !== sortMode.value) {
+      sortMode.value = nextSort
+    }
+    if (nextView || nextSort) {
+      saveLocalTaskViewPrefs(viewMode.value, sortMode.value)
+    }
+  },
+  { immediate: true, deep: true },
+)
 
 // 批量管理多选模式（默认关闭，平时零勾选框干扰；Esc 退出，Shift 区间连选）
 const batchMode = ref(false)
@@ -330,7 +356,6 @@ function handleQualityFlushed() {
 onMounted(() => {
   if (redirectLegacyMagnetRoute(route.query.tab, route.query.sub)) return
   if (showProgressBoard.value) void loadDramaProgress()
-  void peekOfflineSummary()
   if (String(route.query.tab || '') === 'offline') {
     scrollToOfflineSection()
   }
@@ -350,6 +375,54 @@ const { data: tasks, isLoading } = useTasksQuery()
 const { data: schedulerData } = useTaskSchedulerSettingQuery()
 const { data: saveRuleData } = useSaveRuleConfigQuery()
 const { data: driveAccounts } = useDriveAccountsQuery(() => canReadDriveAccounts.value)
+
+const hasCloud115Account = computed(() =>
+  (driveAccounts.value || []).some((a) => ['115', 'cloud115'].includes(String(a.drive_type || '').toLowerCase())),
+)
+const isOfflineTabExplicit = computed(() => String(route.query.tab || '') === 'offline')
+const showOfflinePanel = computed(
+  () =>
+    hasCloud115Account.value ||
+    isOfflineTabExplicit.value ||
+    !canReadDriveAccounts.value ||
+    offlineSummary.total > 0,
+)
+
+let offlinePeekInFlight = false
+watch(
+  [canReadDriveAccounts, () => driveAccounts.value, () => route.query.tab],
+  ([canRead, accounts, tab]) => {
+    if (offlineSummary.loaded || offlinePeekInFlight) return
+    const explicitOffline = String(tab || '') === 'offline'
+    if (!canRead || explicitOffline) {
+      offlinePeekInFlight = true
+      void peekOfflineSummary().finally(() => {
+        offlinePeekInFlight = false
+      })
+      return
+    }
+    if (accounts === undefined) return
+    const has115 = accounts.some((a) => ['115', 'cloud115'].includes(String(a.drive_type || '').toLowerCase()))
+    if (has115) {
+      offlinePeekInFlight = true
+      void peekOfflineSummary().finally(() => {
+        offlinePeekInFlight = false
+      })
+    }
+  },
+  { immediate: true },
+)
+
+watch(
+  () => auth.user?.id ?? null,
+  (uid, prev) => {
+    if (prev !== undefined && uid !== prev) {
+      offlineSummary.total = 0
+      offlineSummary.active = 0
+      offlineSummary.loaded = false
+    }
+  },
+)
 const skipTransferred = ref(false)
 const savingSkipTransferred = ref(false)
 watch(
@@ -770,8 +843,8 @@ async function handleCloneTask(task: TaskItem) {
               </div>
             </div>
 
-            <!-- 2. 顶部可折叠：115 离线下载（置顶不随追剧任务增多而被顶到底部；有进行中任务或 ?tab=offline 自动展开） -->
-            <div ref="offlineSectionEl" id="offline-downloads" class="glass-panel overflow-hidden">
+            <!-- 2. 顶部可折叠：115 离线下载（非 115 用户首屏自动隐藏且免请求；含 115/受限子账号/?tab=offline/存量任务自动展示） -->
+            <div v-if="showOfflinePanel" ref="offlineSectionEl" id="offline-downloads" class="glass-panel overflow-hidden">
               <div
                 class="flex flex-wrap items-center justify-between gap-2 px-4 py-3 cursor-pointer select-none transition hover:bg-[hsl(var(--muted)/0.25)]"
                 @click="offlineExpanded = !offlineExpanded"

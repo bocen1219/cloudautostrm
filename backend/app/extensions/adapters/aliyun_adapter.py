@@ -1591,30 +1591,10 @@ class AliyunAdapter(BaseCloudDriveAdapter):
         return results
 
     def extract_url(self, url: str) -> Tuple[Optional[str], str, Any, List]:
-        """解析阿里云盘分享链接"""
-        pwd_id = None
-        passcode = ""
-        pdir_fid = "root"
-        paths = []
+        """解析阿里云盘分享链接（委托单一真相源 extract_share_url_for_adapter）。"""
+        from app.services.resource_share_identity import extract_share_url_for_adapter
 
-        # 格式: https://www.alipan.com/s/xxxxx 或 https://www.aliyundrive.com/s/xxxxx
-        match_s = re.search(r"/s/([a-zA-Z0-9]+)", url)
-        if match_s:
-            pwd_id = match_s.group(1)
-        
-        # 提取提取码
-        match_pwd = re.search(r"(?:pwd|password|提取码)[=:：]?\s*([a-zA-Z0-9]{4})", url)
-        if match_pwd:
-            passcode = match_pwd.group(1)
-
-        # 提取子目录 ID
-        if "#/list/share/" in url:
-            raw_fid = url.split("#/list/share/")[-1]
-            match_fid = re.match(r"(\w+)", raw_fid)
-            if match_fid:
-                pdir_fid = match_fid.group(1)
-
-        return pwd_id, passcode, pdir_fid, paths
+        return extract_share_url_for_adapter(url, drive_type="aliyun", default_pdir_fid="root")
 
     # ==================== 二维码登录相关 ====================
     

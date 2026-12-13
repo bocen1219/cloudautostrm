@@ -558,6 +558,7 @@ export type VisionIdentifyResult = {
   header_title: string
   disguised_ext: string | null
   candidates: IdentifyCandidate[]
+  learned_alias_hit?: boolean
 }
 
 export type IdentifyCacheStats = {
@@ -700,6 +701,7 @@ export type IdentifyTestResult = {
   folder_name: string
   file_name: string
   candidates: IdentifyCandidate[]
+  learned_alias_hit?: boolean
 }
 
 // ---------------------------------------------------------------- AI 兜底识别配置
@@ -811,4 +813,29 @@ export type GlobalIdentifyWordRule = {
 
 export type GlobalIdentifyWordsOut = {
   rules: GlobalIdentifyWordRule[]
+}
+
+export type LearnedAliasItem = {
+  id: string
+  alias_key: string
+  raw_alias: string
+  tmdb_id: number
+  media_type: 'movie' | 'tv' | string
+  title: string
+  year: number | null
+  hit_count: number
+  ambiguous: boolean
+  created_at: string
+  updated_at: string
+  last_hit_at: string | null
+}
+
+export type LearnedAliasesSnapshot = {
+  auto_learn_enabled: boolean
+  total_saved_ai_calls: number
+  total_items: number
+  max_items: number
+  max_blocked: number
+  items: LearnedAliasItem[]
+  blocked_keys: string[]
 }

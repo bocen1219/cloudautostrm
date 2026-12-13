@@ -532,15 +532,20 @@ class Cloud139Adapter(BaseCloudDriveAdapter):
             "authType": "2",
         }
         self._throttle_request()
-        resp = self._session.request(
-            method="POST",
-            url="https://mail.10086.cn/Login/Login.ashx",
-            data=form,
-            headers=self._password_login_headers(cguid),
-            timeout=30,
-            allow_redirects=False,
-        )
-        resp.raise_for_status()
+        try:
+            resp = self._session.request(
+                method="POST",
+                url="https://mail.10086.cn/Login/Login.ashx",
+                data=form,
+                headers=self._password_login_headers(cguid),
+                timeout=30,
+                allow_redirects=False,
+            )
+            resp.raise_for_status()
+        except Exception as exc:
+            from app.core.net_safety import humanize_adapter_error
+
+            raise RuntimeError(f"移动云盘密码登录请求失败：{humanize_adapter_error(exc)}") from exc
 
         cookie_pairs = [f"{cookie.name}={cookie.value}" for cookie in resp.cookies]
         if cookie_pairs:
@@ -3058,96 +3063,12 @@ class Cloud139Adapter(BaseCloudDriveAdapter):
         return 0
 
     def extract_url(self, url: str) -> Tuple[Optional[str], str, Any, List]:
-        raw = str(url or "").strip()
-        if not raw:
-            return None, "", "root", []
+        """解析移动云盘分享链接（委托单一真相源 extract_share_url_for_adapter）。"""
+        from app.services.resource_share_identity import extract_share_url_for_adapter
 
-        text = raw.replace("？", "?").replace("（", "(").replace("）", ")")
-        compact = re.sub(r"\s+", "", text)
-        try:
-            compact = unquote(compact)
-        except Exception as exc:
-            logger.debug("[cloud139] unquote share url skipped: %s", exc)
-
-        passwd = ""
-        pwd_patterns = [
-            r"(?:passwd|pwd|passcode|accessCode|access_code|code)=([a-zA-Z0-9]{4,8})",
-            r"密码[：:\s]+([a-zA-Z0-9]{4,8})",
-            r"提取码[：:\s]+([a-zA-Z0-9]{4,8})",
-            r"访问码[：:\s]+([a-zA-Z0-9]{4,8})",
-        ]
-        for pat in pwd_patterns:
-            match = re.search(pat, text, flags=re.I) or re.search(pat, compact, flags=re.I)
-            if match:
-                passwd = str(match.group(1) or "").strip()
-                break
-        if not passwd:
-            # 兜底：括号内 4 位纯字母数字提取码（排除 1900-2099 年份与 720p/1080p/2160p）
-            for m_par in re.finditer(r"\(([a-zA-Z0-9]{4,6})\)", compact):
-                cand_p = str(m_par.group(1) or "").strip()
-                if re.fullmatch(r"(?:19|20)\d{2}", cand_p) or re.fullmatch(r"\d{3,4}p", cand_p, flags=re.I):
-                    continue
-                passwd = cand_p
-                break
-
-        if re.fullmatch(r"[a-zA-Z0-9_-]{4,64}", raw) and "/" not in raw:
-            return raw, passwd, "root", []
-
-        extracted_url = ""
-        direct_match = re.search(r"(https?://(?:yun|caiyun)\.139\.com[^\s]*)", text, flags=re.I)
-        if direct_match:
-            extracted_url = direct_match.group(1)
-        elif re.search(r"(?:yun|caiyun)\.139\.com", text, flags=re.I):
-            extracted_url = "https://" + re.search(r"((?:yun|caiyun)\.139\.com[^\s]*)", text, flags=re.I).group(1)
-        else:
-            extracted_url = text
-
-        try:
-            parsed = urlparse(extracted_url)
-        except Exception:
-            return None, passwd, "root", []
-
-        if not parsed.scheme and parsed.path:
-            parsed = urlparse("https://" + extracted_url.lstrip("/"))
-
-        pdir_fid = "root"
-        frag = str(parsed.fragment or "").strip()
-        frag_path, frag_query = (frag.split("?", 1) + [""])[:2] if frag else ("", "")
-        frag_qs = parse_qs(frag_query or "")
-        generic_share_fid = ""
-        if frag_path:
-            m_generic = re.search(r"(?:^|/)list/share/([^/?#]+)", frag_path)
-            if m_generic:
-                generic_share_fid = str(m_generic.group(1) or "").strip()
-                if generic_share_fid:
-                    pdir_fid = generic_share_fid
-
-        query = parse_qs(parsed.query or "")
-        fid_from_query = str((query.get("fid") or [""])[0] or "").strip()
-        if fid_from_query and fid_from_query not in ("0", "root"):
-            pdir_fid = fid_from_query
-        fid_from_frag = str((frag_qs.get("fid") or [""])[0] or "").strip()
-        if fid_from_frag and fid_from_frag not in ("0", "root"):
-            pdir_fid = fid_from_frag
-
-        link_id = (query.get("linkID") or query.get("linkId") or [""])[0]
-        if not link_id and parsed.query:
-            first_q = parsed.query.split("&", 1)[0].strip()
-            if "=" not in first_q and re.fullmatch(r"[a-zA-Z0-9_-]{4,64}", first_q):
-                link_id = first_q
-        if not link_id and parsed.fragment and not generic_share_fid:
-            link_id = (frag_qs.get("linkID") or frag_qs.get("linkId") or [""])[0]
-            if not link_id:
-                frag_parts = re.split(r"[/?]", frag_path)
-                candidate = frag_parts[-1] if frag_parts else ""
-                if re.fullmatch(r"[a-zA-Z0-9_-]{4,64}", candidate or ""):
-                    link_id = candidate
-        if not link_id:
-            match = re.search(r"linkID=([a-zA-Z0-9_-]{4,64})", compact, flags=re.I)
-            if match:
-                link_id = match.group(1)
-
-        return (link_id or None), passwd, pdir_fid, []
+        return extract_share_url_for_adapter(
+            url, drive_type="cloud139", default_pdir_fid="root", allow_bare_code=True
+        )
 
     def _get_share_info(self, link_id: str, passwd: str = "", pdir_fid: str = "root", start_num: int = 1, end_num: int = 200) -> dict[str, Any] | None:
         payload = {

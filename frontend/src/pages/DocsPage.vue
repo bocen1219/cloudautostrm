@@ -1,7 +1,9 @@
 <script setup lang="ts">
-import { ref, onMounted, nextTick, watch } from 'vue'
+import { ref, computed, onMounted, onBeforeUnmount, nextTick, watch } from 'vue'
 import { useRoute } from 'vue-router'
-import { BookOpen, Link as LinkIcon, ChevronDown } from 'lucide-vue-next'
+import { BookOpen, Link as LinkIcon, ChevronDown, ArrowUp, ListTree } from 'lucide-vue-next'
+import BaseModal from '@/components/ui/BaseModal.vue'
+import { copyToClipboard } from '@/lib/clipboard'
 
 const route = useRoute()
 
@@ -64,7 +66,7 @@ const tocGroups: TocGroup[] = [
   },
   {
     id: 'library-ops-guide',
-    label: '整理与媒体库维护',
+    label: '整理与媒体库',
     emoji: '🧹',
     children: [
       { id: 'identify-words', label: '片名纠正（5 种规则用法）' },
@@ -75,7 +77,7 @@ const tocGroups: TocGroup[] = [
   },
   {
     id: 'dl302-guide',
-    label: '自研 302 / CAS / STRM',
+    label: '302 / CAS / STRM',
     emoji: '🌐',
     children: [
       { id: 'dl302-overview', label: '概念速览（高速播放引擎 + 控制面）' },
@@ -148,13 +150,21 @@ const tocGroups: TocGroup[] = [
     label: '常见排障速查',
     emoji: '🛠️',
     children: [
-      { id: 'troubleshooting', label: '5 大高频故障排查' },
+      { id: 'troubleshooting', label: '高频故障排查' },
     ],
   },
 ]
 
-// 目录分组折叠状态：默认全部展开；hash 命中某组内条目时自动展开该组
-const collapsedGroups = ref<Set<string>>(new Set())
+// 目录分组折叠状态：默认全部收起；hash 命中某组内条目时自动展开该组
+const collapsedGroups = ref<Set<string>>(new Set(tocGroups.map((g) => g.id)))
+
+const allGroupsCollapsed = computed(() => collapsedGroups.value.size >= tocGroups.length)
+
+function toggleAllGroups() {
+  collapsedGroups.value = allGroupsCollapsed.value
+    ? new Set()
+    : new Set(tocGroups.map((g) => g.id))
+}
 
 function toggleGroup(groupId: string) {
   const next = new Set(collapsedGroups.value)
@@ -184,8 +194,44 @@ function scrollToHash(hash: string) {
   if (el) el.scrollIntoView({ behavior: 'smooth', block: 'start' })
 }
 
+const pageRootRef = ref<HTMLElement | null>(null)
+const showFloatingNav = ref(false)
+const tocModalOpen = ref(false)
+let scrollContainer: HTMLElement | null = null
+
+function updateFloatingNavVisibility() {
+  const mainTop = scrollContainer?.scrollTop ?? 0
+  const winTop = typeof window !== 'undefined' ? (window.scrollY || document.documentElement?.scrollTop || 0) : 0
+  showFloatingNav.value = Math.max(mainTop, winTop) > 320
+}
+
+function scrollToTop() {
+  if (scrollContainer && typeof scrollContainer.scrollTo === 'function') {
+    scrollContainer.scrollTo({ top: 0, behavior: 'smooth' })
+  }
+  if (typeof window !== 'undefined' && typeof window.scrollTo === 'function') {
+    window.scrollTo({ top: 0, behavior: 'smooth' })
+  }
+}
+
+function jumpToSectionFromModal(id: string) {
+  tocModalOpen.value = false
+  window.history.replaceState(null, '', `#${id}`)
+  nextTick(() => scrollToHash(`#${id}`))
+}
+
 onMounted(() => {
+  scrollContainer = (pageRootRef.value?.closest('main') as HTMLElement | null) ?? null
+  scrollContainer?.addEventListener('scroll', updateFloatingNavVisibility, { passive: true })
+  window.addEventListener('scroll', updateFloatingNavVisibility, { passive: true })
+  updateFloatingNavVisibility()
   nextTick(() => scrollToHash(route.hash))
+})
+
+onBeforeUnmount(() => {
+  scrollContainer?.removeEventListener('scroll', updateFloatingNavVisibility)
+  window.removeEventListener('scroll', updateFloatingNavVisibility)
+  scrollContainer = null
 })
 
 watch(
@@ -196,11 +242,7 @@ watch(
 function copyAnchor(id: string) {
   const url = `${window.location.origin}/docs#${id}`
   window.history.replaceState(null, '', `#${id}`)
-  try {
-    navigator.clipboard?.writeText(url)
-  } catch {
-    // clipboard 不可用时忽略，仅更新地址栏 hash
-  }
+  void copyToClipboard(url)
 }
 
 // 内置规则说明（与后端 MagicRename.magic_regex / builtin_magic_regex_labels 对齐）
@@ -350,7 +392,7 @@ const cronExamples = [
 </script>
 
 <template>
-  <div class="mx-auto max-w-6xl px-4 py-6 md:px-8">
+  <div ref="pageRootRef" class="mx-auto max-w-6xl px-4 py-6 md:px-8">
     <!-- Page header -->
     <div class="mb-6 flex items-center gap-3">
       <div class="flex h-10 w-10 items-center justify-center rounded-xl bg-[hsl(var(--primary))]/10">
@@ -359,40 +401,51 @@ const cronExamples = [
       <div>
         <h1 class="text-xl font-bold text-[hsl(var(--foreground))]">用户手册与功能说明</h1>
         <p class="text-xs text-[hsl(var(--muted-foreground))]">
-          覆盖 3 分钟开播指南、Go 单二进制原生数据面（:5115/:8097//dav/）+ Python UDS 单控制面、302/CAS 2.0/WebDAV、签名锚点与伴随字幕镜像、115 生活事件与统一变更协调中枢、自适应监控整理、AI 智能体助手、全量备份恢复与排障速查（同步至 v3.0.0），点击标题旁 🔗 可复制直达链接
+          覆盖 3 分钟开播指南、Go 单二进制原生数据面（:5115/:8097//dav/）+ Python UDS 单控制面、302/CAS 2.0/WebDAV、签名锚点与伴随字幕镜像、115 生活事件与统一变更协调中枢、自适应监控整理、AI 智能体助手、全量备份恢复与排障速查（同步至 v3.2.0），点击标题旁 🔗 可复制直达链接
         </p>
       </div>
     </div>
 
     <div class="flex flex-col gap-6 lg:flex-row">
       <!-- TOC -->
-      <nav class="lg:w-56 lg:flex-shrink-0">
+      <nav class="lg:w-60 lg:flex-shrink-0">
         <div class="rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-3 shadow-sm lg:sticky lg:top-4 lg:max-h-[calc(100dvh-9rem)] lg:overflow-y-auto lg:overscroll-contain">
-          <div class="mb-2 px-2 text-xs font-semibold uppercase tracking-wide text-[hsl(var(--muted-foreground))]">目录</div>
+          <div class="mb-2 flex items-center justify-between px-2">
+            <span class="text-xs font-semibold tracking-wide text-[hsl(var(--muted-foreground))]">目录</span>
+            <button
+              type="button"
+              data-testid="docs-toc-toggle-all"
+              class="text-[11px] font-medium text-[hsl(var(--muted-foreground))] transition-colors hover:text-[hsl(var(--foreground))] cursor-pointer"
+              @click="toggleAllGroups"
+            >
+              {{ allGroupsCollapsed ? '展开全部' : '收起全部' }}
+            </button>
+          </div>
           <div class="space-y-1">
             <div v-for="group in tocGroups" :key="group.id">
               <!-- 分组标题：点击折叠/展开 -->
               <button
-                class="flex w-full items-center justify-between rounded-md px-2 py-1.5 text-sm font-medium text-[hsl(var(--foreground))] transition-colors hover:bg-[hsl(var(--accent))]"
+                type="button"
+                class="flex w-full items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left text-sm font-medium text-[hsl(var(--foreground))] transition-colors hover:bg-[hsl(var(--accent))] cursor-pointer"
                 @click="toggleGroup(group.id)"
               >
-                <span class="flex items-center gap-1.5">
-                  <span>{{ group.emoji }}</span>
-                  {{ group.label }}
+                <span class="flex min-w-0 flex-1 items-center gap-2">
+                  <span class="inline-flex w-4 shrink-0 items-center justify-center text-[14px] leading-none">{{ group.emoji }}</span>
+                  <span class="truncate">{{ group.label }}</span>
                 </span>
                 <ChevronDown
-                  class="h-3.5 w-3.5 text-[hsl(var(--muted-foreground))] transition-transform"
+                  class="h-3.5 w-3.5 shrink-0 text-[hsl(var(--muted-foreground))] transition-transform"
                   :class="collapsedGroups.has(group.id) ? '-rotate-90' : ''"
                 />
               </button>
               <!-- 组内条目 -->
-              <div v-if="!collapsedGroups.has(group.id)" class="mt-0.5 flex flex-wrap gap-1 lg:ml-3 lg:flex-col lg:gap-0.5 lg:border-l lg:border-[hsl(var(--border))] lg:pl-2">
+              <div v-if="!collapsedGroups.has(group.id)" class="mt-0.5 flex flex-wrap gap-1 lg:ml-3.5 lg:flex-col lg:gap-0.5 lg:border-l lg:border-[hsl(var(--border))] lg:pl-2.5">
                 <a
                   v-for="item in group.children"
                   :key="item.id"
                   :href="`#${item.id}`"
-                  class="rounded-md px-2 py-1 text-sm text-[hsl(var(--muted-foreground))] transition-colors hover:bg-[hsl(var(--accent))] hover:text-[hsl(var(--accent-foreground))]"
-                  :class="route.hash === `#${item.id}` ? 'bg-[hsl(var(--accent))] text-[hsl(var(--accent-foreground))]' : ''"
+                  class="block rounded-md px-2 py-1 text-left text-[13px] leading-snug text-[hsl(var(--muted-foreground))] transition-colors hover:bg-[hsl(var(--accent))] hover:text-[hsl(var(--accent-foreground))]"
+                  :class="route.hash === `#${item.id}` ? 'bg-[hsl(var(--accent))] font-medium text-[hsl(var(--accent-foreground))]' : ''"
                 >
                   {{ item.label }}
                 </a>
@@ -959,44 +1012,44 @@ const cronExamples = [
               <LinkIcon class="h-3.5 w-3.5 text-[hsl(var(--muted-foreground))]" />
             </button>
           </h2>
-          <div class="overflow-x-auto rounded-lg border border-[hsl(var(--border))]">
-            <table class="w-full min-w-[560px] text-sm">
+          <div class="rounded-lg border border-[hsl(var(--border))]">
+            <table class="w-full table-fixed text-sm">
               <thead class="bg-[hsl(var(--muted))]/60">
                 <tr>
-                  <th class="px-3 py-2 text-left font-medium text-[hsl(var(--muted-foreground))]">参数</th>
-                  <th class="px-3 py-2 text-left font-medium text-[hsl(var(--muted-foreground))]">说明</th>
+                  <th class="w-[34%] px-3 py-2 text-left font-medium text-[hsl(var(--muted-foreground))] sm:w-[210px]">参数</th>
+                  <th class="w-[66%] px-3 py-2 text-left font-medium text-[hsl(var(--muted-foreground))] sm:w-auto">说明</th>
                 </tr>
               </thead>
               <tbody class="text-[hsl(var(--foreground))]">
                 <tr class="border-t border-[hsl(var(--border))]">
-                  <td class="px-3 py-2 font-medium">CAS 文件生成目录</td>
-                  <td class="px-3 py-2 text-[hsl(var(--muted-foreground))]">生成的 .cas 文件统一上传到网盘的该目录（如 /cas），所有驱动账号共用。留空则 CAS 功能不可用。</td>
+                  <td class="break-words px-3 py-2 align-top font-medium">CAS 文件生成目录</td>
+                  <td class="break-words px-3 py-2 align-top text-[hsl(var(--muted-foreground))]">生成的 .cas 文件统一上传到网盘的该目录（如 /cas），所有驱动账号共用。留空则 CAS 功能不可用。</td>
                 </tr>
                 <tr class="border-t border-[hsl(var(--border))]">
-                  <td class="px-3 py-2 font-medium">CAS 并发 Worker</td>
-                  <td class="px-3 py-2 text-[hsl(var(--muted-foreground))]">同时处理几个文件的 CAS 生成（1-32），默认 4。与复制任务的并发相互独立。值越大越快，但占用更多带宽和网盘请求配额。</td>
+                  <td class="break-words px-3 py-2 align-top font-medium">CAS 并发 Worker</td>
+                  <td class="break-words px-3 py-2 align-top text-[hsl(var(--muted-foreground))]">同时处理几个文件的 CAS 生成（1-32），默认 4。与复制任务的并发相互独立。值越大越快，但占用更多带宽和网盘请求配额。</td>
                 </tr>
                 <tr class="border-t border-[hsl(var(--border))]">
-                  <td class="px-3 py-2 font-medium">STRM 扫描路径</td>
-                  <td class="px-3 py-2 text-[hsl(var(--muted-foreground))]">CAS 任务的扫描目录，<strong>复用各网盘账号配置中的「STRM 扫描路径」</strong>，仅处理目录缓存里缺少 rapid record 的视频文件。</td>
+                  <td class="break-words px-3 py-2 align-top font-medium">STRM 扫描路径</td>
+                  <td class="break-words px-3 py-2 align-top text-[hsl(var(--muted-foreground))]">CAS 任务的扫描目录，<strong>复用各网盘账号配置中的「STRM 扫描路径」</strong>，仅处理目录缓存里缺少 rapid record 的视频文件。</td>
                 </tr>
                 <tr class="border-t border-[hsl(var(--border))]">
-                  <td class="px-3 py-2 font-medium">快速计算（fast_compute）</td>
-                  <td class="px-3 py-2 text-[hsl(var(--muted-foreground))]">自研 Python CAS 引擎优先复用本地 WAL 哈希缓存（<code class="rounded bg-[hsl(var(--muted))] px-1">cas_hash_cache</code>）跳过重复下载，未命中时单遍流式同步算出 MD5 / SHA1 / SHA256 / 115 pre_sha1 / 天翼 10 MiB slice_md5（绝不将大视频落盘）。</td>
+                  <td class="break-words px-3 py-2 align-top font-medium">快速计算（fast_compute）</td>
+                  <td class="break-words px-3 py-2 align-top text-[hsl(var(--muted-foreground))]">自研 Python CAS 引擎优先复用本地 WAL 哈希缓存（<code class="break-all rounded bg-[hsl(var(--muted))] px-1">cas_hash_cache</code>）跳过重复下载，未命中时单遍流式同步算出 MD5 / SHA1 / SHA256 / 115 pre_sha1 / 天翼 10 MiB slice_md5（绝不将大视频落盘）。</td>
                 </tr>
               </tbody>
             </table>
           </div>
           <div class="mt-3 rounded-lg border border-emerald-500/30 bg-emerald-500/5 p-3.5 text-xs leading-relaxed text-[hsl(var(--muted-foreground))] space-y-2">
             <div>
-              <strong class="text-emerald-700 dark:text-emerald-300">✨ CAS 2.0 纯 Python 原生秒传、各盘哈希矩阵与真实收益（v2.62.0）：</strong>
-              在环境变量配置 <code class="rounded bg-[hsl(var(--muted))] px-1">CAS_BACKEND=native</code> 即可启用纯 Python 原生 CAS 引擎，默认启用 <code class="rounded bg-[hsl(var(--muted))] px-1">fast_compute=true</code> 优先复用本地缓存与网盘自带哈希，支持 8 大源盘流式多哈希校验（HTTP 200 忽略 Range 自动熔断 + 字节截断校验防毒化）、7 盘原生秒传（天翼 189 / 115 / 移动 139 / 123 / 夸克 / UC / 阿里云盘）、<strong>单文件只读秒传试算</strong>（严格区分 <code class="rounded bg-[hsl(var(--muted))] px-1">rapid_hit_drives</code> 与 <code class="rounded bg-[hsl(var(--muted))] px-1">rapid_ready_drives</code>），以及按目标盘权威算法严格对齐的 <code class="rounded bg-[hsl(var(--muted))] px-1">dedupe_strict=True</code> 去重（哈希或体积不匹配时严格拒绝穿透复用）。
+              <strong class="text-emerald-700 dark:text-emerald-300">✨ CAS 2.0 纯 Python 原生秒传、各盘哈希矩阵与真实收益：</strong>
+              内置纯 Python 原生 CAS 引擎已是默认唯一引擎，开箱即用无需额外配置环境变量，默认启用 <code class="rounded bg-[hsl(var(--muted))] px-1">fast_compute=true</code> 优先复用本地缓存与网盘自带哈希，支持 8 大源盘流式多哈希校验（HTTP 200 忽略 Range 自动熔断 + 字节截断校验防毒化）、7 盘原生秒传（天翼 189 / 115 / 移动 139 / 123 / 夸克 / UC / 阿里云盘）、<strong>单文件只读秒传试算</strong>（严格区分 <code class="rounded bg-[hsl(var(--muted))] px-1">rapid_hit_drives</code> 与 <code class="rounded bg-[hsl(var(--muted))] px-1">rapid_ready_drives</code>），以及按目标盘权威算法严格对齐的 <code class="rounded bg-[hsl(var(--muted))] px-1">dedupe_strict=True</code> 去重（哈希或体积不匹配时严格拒绝穿透复用）。
             </div>
             <ul class="list-disc space-y-1 pl-5">
               <li><strong class="text-[hsl(var(--foreground))]">各网盘原生哈希算法矩阵</strong>：<code class="rounded bg-[hsl(var(--muted))] px-1">123 / 189</code>＝MD5，<code class="rounded bg-[hsl(var(--muted))] px-1">quark / uc</code>＝MD5 + SHA1，<code class="rounded bg-[hsl(var(--muted))] px-1">115</code>＝SHA1 + 前 128 KiB <code class="rounded bg-[hsl(var(--muted))] px-1">pre_sha1</code>，<code class="rounded bg-[hsl(var(--muted))] px-1">aliyun</code>＝SHA1 + 8B <code class="rounded bg-[hsl(var(--muted))] px-1">proof_code</code>，<code class="rounded bg-[hsl(var(--muted))] px-1">139</code>＝SHA256（不同网盘秒传哈希体制不同，非同算法跨盘仍需单遍流式算哈希，不夸大跨异盘免算）。</li>
-              <li><strong class="text-[hsl(var(--foreground))]">实事求是 3 大真实收益</strong>：① 打通 <strong>123 ↔ 189 跨盘零流量 MD5 秒传</strong>；② 通过统一 <code class="rounded bg-[hsl(var(--muted))] px-1">media_replicas</code> 副本账本，为 <code class="rounded bg-[hsl(var(--muted))] px-1">v2.63.0</code> 同网盘多账号 0 流量秒传 JIT（如 <code class="rounded bg-[hsl(var(--muted))] px-1">123→123</code>、<code class="rounded bg-[hsl(var(--muted))] px-1">139→139</code>）奠定底座；③ 为阿里云盘 / 139 / 189 解锁 <code class="rounded bg-[hsl(var(--muted))] px-1">dedupe_strict=True</code> 权威去重与本地缓存命中免重算。</li>
+              <li><strong class="text-[hsl(var(--foreground))]">实事求是 3 大真实收益</strong>：① 打通 <strong>123 ↔ 189 跨盘零流量 MD5 秒传</strong>；② 通过统一 <code class="rounded bg-[hsl(var(--muted))] px-1">media_replicas</code> 副本账本，已内置同网盘多账号 0 流量秒传 JIT（如 <code class="rounded bg-[hsl(var(--muted))] px-1">123→123</code>、<code class="rounded bg-[hsl(var(--muted))] px-1">139→139</code>）能力；③ 为阿里云盘 / 139 / 189 解锁 <code class="rounded bg-[hsl(var(--muted))] px-1">dedupe_strict=True</code> 权威去重与本地缓存命中免重算。</li>
               <li><strong class="text-[hsl(var(--foreground))]">生命周期联动与远端 <code class="rounded bg-[hsl(var(--muted))] px-1">/cas/</code> 孤儿清理</strong>：源视频删除、改名或追剧 4K 洗版替换旧文件时，自动把旧副本标为 <code class="rounded bg-[hsl(var(--muted))] px-1">orphaned</code> 并合并写 <code class="rounded bg-[hsl(var(--muted))] px-1">.cas</code> 侧车（不误删他号副本、不播回旧版），删号同步级联清理；在「CAS 多源灾备资产看板」清理孤儿时支持先预演预览，并可按需勾选清理托管灾备目录内的远端孤儿副本（自动阻断迅雷/光鸭物理强删）。</li>
-              <li><strong class="text-[hsl(var(--foreground))]">全量备份与恢复（<code class="rounded bg-[hsl(var(--muted))] px-1">dl302.db</code> + <code class="rounded bg-[hsl(var(--muted))] px-1">cas_store/*.cas</code>）</strong>：系统全量备份快照已自动一致性纳入 <code class="rounded bg-[hsl(var(--muted))] px-1">data/dl302.db</code>（CAS 任务与哈希缓存）与 <code class="rounded bg-[hsl(var(--muted))] px-1">data/cas_store/*.cas</code> 清单并校验 <code class="rounded bg-[hsl(var(--muted))] px-1">sha256</code>；在 <code class="rounded bg-[hsl(var(--muted))] px-1">full_database</code> 模式下恢复将原子还原上述数据并热刷新引擎缓存（<code class="rounded bg-[hsl(var(--muted))] px-1">config_only</code> 模式保持不覆盖）。</li>
+              <li><strong class="text-[hsl(var(--foreground))]">全量备份与恢复（统一主库 <code class="rounded bg-[hsl(var(--muted))] px-1">app.db</code> / MySQL + <code class="rounded bg-[hsl(var(--muted))] px-1">data/cas_store/*.cas</code>）</strong>：CAS 任务与哈希缓存表已并入统一主库（<code class="rounded bg-[hsl(var(--muted))] px-1">app.db</code> / MySQL），系统全量备份快照自动一致性纳入主库及 <code class="rounded bg-[hsl(var(--muted))] px-1">data/cas_store/*.cas</code> 清单并校验 <code class="rounded bg-[hsl(var(--muted))] px-1">sha256</code>；在 <code class="rounded bg-[hsl(var(--muted))] px-1">full_database</code> 模式下恢复将原子还原上述数据并热刷新引擎缓存（<code class="rounded bg-[hsl(var(--muted))] px-1">config_only</code> 模式保持不覆盖）。</li>
             </ul>
           </div>
           <div class="mt-3 rounded-lg border border-sky-500/30 bg-sky-500/5 p-3.5 text-xs leading-relaxed text-[hsl(var(--muted-foreground))] space-y-1.5">
@@ -1089,7 +1142,7 @@ const cronExamples = [
               <h3 class="text-sm font-semibold text-[hsl(var(--foreground))]">方案二 · 内置 <code class="rounded bg-[hsl(var(--muted))] px-1">:8097</code> Emby / Jellyfin 302 反代（保持 .strm 内网 IP 不改）</h3>
               <p class="text-xs text-[hsl(var(--muted-foreground))]">
                 外网完整链路：<code class="rounded bg-[hsl(var(--muted))] px-1">外网 Emby 客户端 → Lucky (https://ys.你的域名:端口) → cloudautostrm :8097 → 原生 Emby :8096</code>。
-                当 <code class="rounded bg-[hsl(var(--muted))] px-1">:8097</code> 收到播放请求时，默认内外网统一走 302 接管（也可按需开启「内网直连旁路」并配置 <code class="rounded bg-[hsl(var(--muted))] px-1">bypass_cidrs</code>），自动完成两步无缝接管：① 改写 <code class="rounded bg-[hsl(var(--muted))] px-1">/Items/{id}/PlaybackInfo</code>，关闭内网 <code class="rounded bg-[hsl(var(--muted))] px-1">.strm</code> 直连并改走 <code class="rounded bg-[hsl(var(--muted))] px-1">/Videos/{id}/stream</code>，同时将客户端媒体信息里的 <code class="rounded bg-[hsl(var(--muted))] px-1">Path</code> 脱敏为纯相对路径隐藏内网 IP 与 <code class="rounded bg-[hsl(var(--muted))] px-1">?token=</code>；② 拦截 <code class="rounded bg-[hsl(var(--muted))] px-1">/Videos/{id}/stream</code>，读取 <code class="rounded bg-[hsl(var(--muted))] px-1">.strm</code> 并直接返回 <code class="rounded bg-[hsl(var(--muted))] px-1">302</code> 跳转到网盘 CDN。你的 <code class="rounded bg-[hsl(var(--muted))] px-1">StrmPrefixURL</code> 可以永远保持内网 IP！
+                当 <code class="rounded bg-[hsl(var(--muted))] px-1">:8097</code> 收到播放请求时，内外网统一走 302 接管，自动完成两步无缝接管：① 改写 <code class="rounded bg-[hsl(var(--muted))] px-1">/Items/{id}/PlaybackInfo</code>，关闭内网 <code class="rounded bg-[hsl(var(--muted))] px-1">.strm</code> 直连并改走 <code class="rounded bg-[hsl(var(--muted))] px-1">/Videos/{id}/stream</code>，同时将客户端媒体信息里的 <code class="rounded bg-[hsl(var(--muted))] px-1">Path</code> 脱敏为纯相对路径隐藏内网 IP 与 <code class="rounded bg-[hsl(var(--muted))] px-1">?token=</code>；② 拦截 <code class="rounded bg-[hsl(var(--muted))] px-1">/Videos/{id}/stream</code>，读取 <code class="rounded bg-[hsl(var(--muted))] px-1">.strm</code> 并直接返回 <code class="rounded bg-[hsl(var(--muted))] px-1">302</code> 跳转到网盘 CDN。你的 <code class="rounded bg-[hsl(var(--muted))] px-1">StrmPrefixURL</code> 可以保持内网 IP 不变！
               </p>
               <ol class="list-decimal space-y-1.5 pl-5 text-xs text-[hsl(var(--muted-foreground))]">
                 <li>
@@ -1105,7 +1158,7 @@ ports:
                   <ul class="mt-1 list-disc space-y-0.5 pl-4">
                     <li>名称：<code class="rounded bg-[hsl(var(--muted))] px-1">Emby 302 反代</code>，系统类型选 <code class="rounded bg-[hsl(var(--muted))] px-1">Emby</code>（Jellyfin 选 Jellyfin）；</li>
                     <li>目标地址：填原生 Emby 的内网地址（例如 <code class="rounded bg-[hsl(var(--muted))] px-1">http://192.168.1.100:8096</code>）；</li>
-                    <li>监听端口：填 <code class="rounded bg-[hsl(var(--muted))] px-1">:8097</code>（与 compose 映射端口一致），勾选 <strong>「启用」</strong> 与 <strong>「改写 PlaybackInfo」</strong>（「内网直连旁路」建议保持默认关闭，内外网统一 302 避免 Docker 网桥或 Tailscale 被误判内网）；</li>
+                    <li>监听端口：填 <code class="rounded bg-[hsl(var(--muted))] px-1">:8097</code>（与 compose 映射端口一致），勾选 <strong>「启用」</strong> 与 <strong>「改写 PlaybackInfo」</strong> 即可内外网统一 302 直连；</li>
                     <li><strong>STRM 容器路径映射</strong>：<strong>默认全自动自适应，直接留空即可</strong>（即使 Emby 挂载为 <code class="rounded bg-[hsl(var(--muted))] px-1">/media/strm/cloudautostrm/115/...</code> 而本容器为 <code class="rounded bg-[hsl(var(--muted))] px-1">/strm/115/...</code> 也会自动匹配并缓存前缀；仅多网盘同名镜像冲突时才需手填 <code class="rounded bg-[hsl(var(--muted))] px-1">Emby路径 =&gt; 本容器路径</code>）；</li>
                     <li>点击 <strong>「保存反代设置」</strong>，确认页面顶部状态栏变为绿色 <strong>「监听运行中」</strong> 且显示 <code class="rounded bg-[hsl(var(--muted))] px-1">:8097 → http://...:8096 · PlaybackInfo</code>。</li>
                   </ul>
@@ -1117,7 +1170,7 @@ ports:
                   <strong class="text-[hsl(var(--foreground))]">双端验收</strong>：
                   <ul class="mt-1 list-disc space-y-0.5 pl-4">
                     <li><strong>手机 5G 外网</strong>打开 Emby（<code class="rounded bg-[hsl(var(--muted))] px-1">https://ys.你的域名:端口</code>）点播 189/115/139/123 影片 → 直接秒开且 NAS 上行流量几乎为 0；</li>
-                    <li><strong>家里 Wi-Fi 内网</strong>：默认同样走统一 302 直连网盘 CDN（如需局域网直连原生 Emby 可按需勾选「内网直连旁路」并填写例外网段 <code class="rounded bg-[hsl(var(--muted))] px-1">bypass_cidrs</code>）；</li>
+                    <li><strong>家里 Wi-Fi 内网</strong>：同样走统一 302 直连网盘 CDN，无需切换服务器地址；</li>
                     <li><strong>夸克 / UC 影片</strong>：建议在「302 路由与加速」把夸克设为「全场景转码 302」，或开启 CAS 自动秒传备源到 189/139，外网同样走真 302 零占家宽；未命中 302 时也会自动经 Emby 回退流式播放不报错。</li>
                   </ul>
                 </li>
@@ -1173,9 +1226,9 @@ ports:
           <div class="space-y-3 text-sm leading-relaxed text-[hsl(var(--foreground))]">
             <p>自研 <code class="rounded bg-[hsl(var(--muted))] px-1">/dl2/{drive}/{path}</code> 播放引擎已完整覆盖 8 大网盘，按驱动协议自动分流：</p>
             <ul class="list-disc space-y-1 pl-5 text-[hsl(var(--muted-foreground))]">
-              <li><strong class="text-[hsl(var(--foreground))]">5 盘真 302 直连（redirect 模式）</strong>：天翼云盘（<code class="rounded bg-[hsl(var(--muted))] px-1">/dl2/189/</code>，&gt;950 MiB 短路直调 <code class="rounded bg-[hsl(var(--muted))] px-1">getFileInfo</code>）、115 网盘（<code class="rounded bg-[hsl(var(--muted))] px-1">/dl2/115/</code>，按播放器 UA 分桶缓存防 403）、中国移动云盘（<code class="rounded bg-[hsl(var(--muted))] px-1">/dl2/139/</code>）、123 云盘（<code class="rounded bg-[hsl(var(--muted))] px-1">/dl2/123/</code>）、阿里云盘（<code class="rounded bg-[hsl(var(--muted))] px-1">/dl2/aliyun/</code>）。<code class="rounded bg-[hsl(var(--muted))] px-1">HEAD</code> 请求由服务端直接返回 <code class="rounded bg-[hsl(var(--muted))] px-1">200 OK + Content-Length</code>，避免跟随 302 触发 S3 403。</li>
-              <li><strong class="text-[hsl(var(--foreground))]">3 盘流式反代（proxy 模式）</strong>：夸克（<code class="rounded bg-[hsl(var(--muted))] px-1">/dl2/quark/</code>）、UC（<code class="rounded bg-[hsl(var(--muted))] px-1">/dl2/uc/</code>）、光鸭（<code class="rounded bg-[hsl(var(--muted))] px-1">/dl2/guangya/</code>）通过长连接池 + 有界内存<strong>片头 2 MiB / 片尾 1 MiB 快缓</strong>（默认 128 MiB）流式透传，二次探测/起播可低至数毫秒且绝不向播放器泄露 Cookie。</li>
-              <li><strong class="text-[hsl(var(--foreground))]">夸克全场景转码 302</strong>：在「系统设置 → 播放与 302 → 夸克转码策略」可将夸克播放模式设为<strong>「全场景转码 302（推荐）」</strong>，内网默认 <code class="rounded bg-[hsl(var(--muted))] px-1">4k</code>、外网默认 <code class="rounded bg-[hsl(var(--muted))] px-1">super</code>，TV 4K MP4 直链始终走真 302 绝不拉回下载反代，有效规避夸克下载流量额度限速；同时可按需选择无转码文件（如 <code class="rounded bg-[hsl(var(--muted))] px-1">.iso</code>）的策略：<strong>温和降级原画</strong>或<strong>严格仅转码</strong>。</li>
+              <li><strong class="text-[hsl(var(--foreground))]">6 盘支持真 302 直连（redirect 模式）</strong>：天翼云盘（<code class="rounded bg-[hsl(var(--muted))] px-1">/dl2/189/</code>，&gt;950 MiB 短路直调 <code class="rounded bg-[hsl(var(--muted))] px-1">getFileInfo</code>）、115 网盘（<code class="rounded bg-[hsl(var(--muted))] px-1">/dl2/115/</code>，按播放器 UA 分桶缓存防 403）、中国移动云盘（<code class="rounded bg-[hsl(var(--muted))] px-1">/dl2/139/</code>）、123 云盘（<code class="rounded bg-[hsl(var(--muted))] px-1">/dl2/123/</code>）、阿里云盘（<code class="rounded bg-[hsl(var(--muted))] px-1">/dl2/aliyun/</code>）、光鸭云盘（<code class="rounded bg-[hsl(var(--muted))] px-1">/dl2/guangya/</code>，支持「智能分流 / 始终真 302 / 全局 8 MiB 反代」三档策略，未限速直连免经宿主机流量，小带宽 VPS 可选始终真 302）。<code class="rounded bg-[hsl(var(--muted))] px-1">HEAD</code> 请求由服务端直接返回 <code class="rounded bg-[hsl(var(--muted))] px-1">200 OK + Content-Length</code>，避免跟随 302 触发 S3 403。</li>
+              <li><strong class="text-[hsl(var(--foreground))]">2 盘默认流式反代（proxy 模式）</strong>：夸克（<code class="rounded bg-[hsl(var(--muted))] px-1">/dl2/quark/</code>）、UC（<code class="rounded bg-[hsl(var(--muted))] px-1">/dl2/uc/</code>）通过长连接池 + 有界内存<strong>片头 2 MiB / 片尾 1 MiB 快缓</strong>（默认 128 MiB）流式透传，二次探测/起播可低至数毫秒且绝不向播放器泄露 Cookie。</li>
+              <li><strong class="text-[hsl(var(--foreground))]">夸克全场景转码 302</strong>：在「系统设置 → 播放与 302 → 网盘专属策略」可将夸克播放模式设为<strong>「全场景转码 302（推荐）」</strong>，内网默认 <code class="rounded bg-[hsl(var(--muted))] px-1">4k</code>、外网默认 <code class="rounded bg-[hsl(var(--muted))] px-1">super</code>，TV 4K MP4 直链始终走真 302 绝不拉回下载反代，有效规避夸克下载流量额度限速；同时可按需选择无转码文件（如 <code class="rounded bg-[hsl(var(--muted))] px-1">.iso</code>）的策略：<strong>温和降级原画</strong>或<strong>严格仅转码</strong>。</li>
               <li><strong class="text-[hsl(var(--foreground))]">播放直链 Token 鉴权（按需开启）</strong>：在「系统设置 → 播放与 302 → 302 路由与加速」可一键生成播放 Token（开启后须重建一次 STRM 使链接携带 <code class="rounded bg-[hsl(var(--muted))] px-1">?token=...</code>）。公网直接暴露 <code class="rounded bg-[hsl(var(--muted))] px-1">/dl2/</code> 时强烈建议开启以防盗链消耗流量；纯内网或经 WireGuard/Tailscale VPN 外网访问时留空即可。</li>
               <li><strong class="text-[hsl(var(--foreground))]">核对缺漏 vs 检查坏链</strong>：「STRM 运维 → 三方对账与坏链检查」集成<strong>核对缺漏</strong>（对比网盘缓存、本地 <code class="rounded bg-[hsl(var(--muted))] px-1">/strm</code> 与 Emby 查漏生成/多余文件，只查不删）与<strong>检查坏链</strong>（抽查前 500 个本系统 <code class="rounded bg-[hsl(var(--muted))] px-1">.strm</code> 里的播放网址并按需重建修复，自动跳过 <code class="rounded bg-[hsl(var(--muted))] px-1">.trash/</code> 回收区与外部工具文件）。</li>
               <li><strong class="text-[hsl(var(--foreground))]">自动下一集预热 &amp; 外部解析 API</strong>：播放当前集时自动异步预热下一集直链；同时开放 <code class="rounded bg-[hsl(var(--muted))] px-1">POST /api/dl2/resolve</code> 供第三方反代按需获取直链与精确 <code class="rounded bg-[hsl(var(--muted))] px-1">expires_in / expires_at</code>（默认隐藏账号名与内部账号 ID）。</li>
@@ -1328,7 +1381,7 @@ ports:
               <li><strong class="text-[hsl(var(--foreground))]">监听端口</strong>：本容器开放的新反代端口（如 <code class="rounded bg-[hsl(var(--muted))] px-1">:8097</code>，需在 compose 中映射 <code class="rounded bg-[hsl(var(--muted))] px-1">8097:8097</code>，禁止占用保留端口 5115 / 8000）。Lucky 或播放器连接这个端口。</li>
               <li><strong class="text-[hsl(var(--foreground))]">改写 PlaybackInfo（默认开）</strong>：针对客户端请求 <code class="rounded bg-[hsl(var(--muted))] px-1">/Items/{id}/PlaybackInfo</code>，自动把命中本服务 <code class="rounded bg-[hsl(var(--muted))] px-1">.strm</code> 的片源改为 <code class="rounded bg-[hsl(var(--muted))] px-1">SupportsDirectPlay=false</code> + <code class="rounded bg-[hsl(var(--muted))] px-1">SupportsDirectStream=true</code>，迫使客户端走 <code class="rounded bg-[hsl(var(--muted))] px-1">/Videos/{id}/stream</code> 进而由反代 302 跳转到网盘 CDN；同时会自动将返回给客户端「媒体信息」的 <code class="rounded bg-[hsl(var(--muted))] px-1">Path</code> 脱敏为纯相对路径以隐藏内网 IP 与防盗链 <code class="rounded bg-[hsl(var(--muted))] px-1">?token=</code>（客户端里看不到内网 IP 属正常安全保护）。</li>
               <li><strong class="text-[hsl(var(--foreground))]">STRM 容器路径映射（可选 · 默认全自动自适应）</strong>：默认留空即可在 <code class="rounded bg-[hsl(var(--muted))] px-1">/strm</code> 沙箱内按最长后缀自动匹配 Emby 挂载路径偏移（兼容任意多挂父层级与单盘子目录，并在首次命中后 O(1) 缓存前缀；即使手填路径少一层也会自动回退兜底）；仅多网盘存在同名镜像路径冲突时按需手填 <code class="rounded bg-[hsl(var(--muted))] px-1">Emby路径 =&gt; 本容器路径</code>。</li>
-              <li><strong class="text-[hsl(var(--foreground))]">内网直连旁路（默认关）&amp; Lucky 真实 IP 识别</strong>：默认关闭「内网直连旁路」，内外网统一走 302 劫持并避免 Docker bridge / Tailscale 网段被误判内网跳过 302；开启后按 <code class="rounded bg-[hsl(var(--muted))] px-1">bypass_cidrs</code> 与经本机/局域网 Lucky、Nginx、FRP 透传的 <code class="rounded bg-[hsl(var(--muted))] px-1">X-Forwarded-For</code> / <code class="rounded bg-[hsl(var(--muted))] px-1">X-Real-IP</code> 识别内网直连旁路（公网直连防伪造不采信 XFF）。</li>
+              <li><strong class="text-[hsl(var(--foreground))]">Lucky / Nginx 真实 IP 识别</strong>：反代自动识别经本机或局域网 Lucky、Nginx、FRP 透传的 <code class="rounded bg-[hsl(var(--muted))] px-1">X-Forwarded-For</code> / <code class="rounded bg-[hsl(var(--muted))] px-1">X-Real-IP</code>（公网直连防伪造不采信 XFF），配合右侧内网网段为 123 / 夸克等网盘精准区分内外网直连与画质分流。</li>
             </ul>
           </div>
         </section>
@@ -1790,5 +1843,67 @@ ports:
         </section>
       </div>
     </div>
+
+    <!-- 右下角轻毛玻璃悬浮「目录 + 返回顶部」双键（滚动超过 320px 后平滑出现） -->
+    <Transition name="fade">
+      <div
+        v-if="showFloatingNav"
+        data-testid="docs-floating-nav"
+        class="fixed bottom-24 right-4 z-30 flex items-center gap-1.5 rounded-full border border-[hsl(var(--border)/0.75)] bg-[hsl(var(--card)/0.82)] p-1.5 shadow-lg backdrop-blur-md lg:bottom-6 lg:right-6"
+      >
+        <button
+          type="button"
+          data-testid="docs-floating-toc-btn"
+          class="inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-medium text-[hsl(var(--foreground))] transition-colors hover:bg-[hsl(var(--accent))] active:scale-95 cursor-pointer"
+          aria-label="打开快速目录"
+          @click="tocModalOpen = true"
+        >
+          <ListTree class="h-3.5 w-3.5 text-[hsl(var(--primary))]" />
+          <span>目录</span>
+        </button>
+        <span class="h-4 w-px bg-[hsl(var(--border)/0.8)]" aria-hidden="true" />
+        <button
+          type="button"
+          data-testid="docs-floating-top-btn"
+          class="inline-flex h-8 w-8 items-center justify-center rounded-full text-[hsl(var(--foreground))] transition-colors hover:bg-[hsl(var(--accent))] active:scale-95 cursor-pointer"
+          title="返回顶部"
+          aria-label="返回顶部"
+          @click="scrollToTop"
+        >
+          <ArrowUp class="h-4 w-4" />
+        </button>
+      </div>
+    </Transition>
+
+    <!-- 居中毛玻璃快速目录弹窗（零 Sheet） -->
+    <BaseModal
+      v-model:open="tocModalOpen"
+      title="快速目录"
+      subtitle="选择任意章节平滑跳转"
+      :icon="ListTree"
+      size="sm"
+      z-class="z-[80]"
+    >
+      <div class="space-y-3">
+        <div v-for="group in tocGroups" :key="group.id" class="space-y-1.5">
+          <div class="flex items-center gap-1.5 text-xs font-semibold text-[hsl(var(--muted-foreground))]">
+            <span>{{ group.emoji }}</span>
+            <span>{{ group.label }}</span>
+          </div>
+          <div class="flex flex-wrap gap-1.5">
+            <button
+              v-for="item in group.children"
+              :key="item.id"
+              type="button"
+              :data-testid="`docs-toc-jump-${item.id}`"
+              class="rounded-lg border border-[hsl(var(--border)/0.7)] bg-[hsl(var(--muted)/0.35)] px-2.5 py-1.5 text-left text-xs text-[hsl(var(--foreground))] transition-colors hover:border-[hsl(var(--primary)/0.5)] hover:bg-[hsl(var(--accent))] cursor-pointer"
+              @click="jumpToSectionFromModal(item.id)"
+            >
+              {{ item.label }}
+            </button>
+          </div>
+        </div>
+      </div>
+    </BaseModal>
   </div>
 </template>

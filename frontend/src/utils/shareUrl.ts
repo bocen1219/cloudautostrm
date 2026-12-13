@@ -3,7 +3,12 @@
  */
 
 export function isCloud139HashShareurl(shareurl: string): boolean {
-  return /^https?:\/\/(?:yun|caiyun)\.139\.com/i.test(String(shareurl || '').trim())
+  const s = String(shareurl || '').trim()
+  return (
+    /^https?:\/\/(?:yun|caiyun|mcloud)\.139\.com/i.test(s)
+    || /^https?:\/\/(?:[a-z0-9-]+\.)?cloud\.189\.cn\/[^\s#]*#\/(?:t|s)\//i.test(s)
+    || /^https?:\/\/content\.21cn\.com/i.test(s)
+  )
 }
 
 export function buildSubdirShareurl(shareurl: string, dir?: { fid?: string | null; name?: string | null }): string {

@@ -4,6 +4,8 @@ import { useRouter } from 'vue-router'
 import {
   Activity,
   ArrowRight,
+  Check,
+  ClipboardCopy,
   Clock,
   Command,
   Database,
@@ -21,6 +23,10 @@ import { fetchMediaTargets, refreshMediaTarget } from '@/api/mediaTargets'
 import { testIdentify } from '@/api/monitorOrganize'
 import { useToast } from '@/composables/useToast'
 import { extractErrorMessage } from '@/lib/driveAuth'
+import {
+  copyTroubleshootingSummary,
+  recentFailureCount,
+} from '@/lib/troubleshootingSnapshot'
 
 const router = useRouter()
 const { toast } = useToast()
@@ -28,6 +34,7 @@ const { toast } = useToast()
 const anchorRef = ref<HTMLElement | null>(null)
 const open = ref(false)
 const refreshingLib = ref(false)
+const copiedSnapshot = ref(false)
 
 // 片名试认轻量弹窗
 const testModalOpen = ref(false)
@@ -84,6 +91,19 @@ function go(path: string) {
 function openCommandPalette() {
   open.value = false
   window.dispatchEvent(new CustomEvent('cloudautostrm:open-command-palette'))
+}
+
+async function handleCopyTroubleshootingSnapshot() {
+  const ok = await copyTroubleshootingSummary({ maxRecent: 10 })
+  if (ok) {
+    copiedSnapshot.value = true
+    toast.success('已复制脱敏排障摘要（不含账号、令牌或文件名）')
+    window.setTimeout(() => {
+      copiedSnapshot.value = false
+    }, 1800)
+  } else {
+    toast.error('复制失败，请检查浏览器剪贴板权限')
+  }
 }
 
 const shortcuts = [
@@ -233,18 +253,37 @@ onBeforeUnmount(() => {
           </button>
         </div>
 
-        <button
-          type="button"
-          class="mt-2.5 flex w-full items-center justify-between rounded-xl border border-[hsl(var(--border)/0.8)] bg-[hsl(var(--muted)/0.45)] px-3 py-2 text-xs text-[hsl(var(--muted-foreground))] transition hover:border-[hsl(var(--primary)/0.4)] hover:bg-[hsl(var(--accent)/0.7)] hover:text-[hsl(var(--foreground))] cursor-pointer"
-          @click="openCommandPalette"
-        >
-          <span class="inline-flex items-center gap-1.5 font-medium">
-            <Command class="h-3.5 w-3.5 text-[var(--apple-gold)]" />
-            <kbd class="rounded bg-[hsl(var(--card))] px-1.5 py-0.5 font-mono text-[10px] text-[hsl(var(--foreground))] shadow-xs">⌘K</kbd>
-            <span>搜索全部功能与设置</span>
-          </span>
-          <ArrowRight class="h-3.5 w-3.5 opacity-70" />
-        </button>
+        <div class="mt-2.5 flex flex-wrap items-center gap-1.5">
+          <button
+            type="button"
+            class="flex min-w-0 flex-1 items-center justify-between rounded-xl border border-[hsl(var(--border)/0.8)] bg-[hsl(var(--muted)/0.45)] px-3 py-2 text-xs text-[hsl(var(--muted-foreground))] transition hover:border-[hsl(var(--primary)/0.4)] hover:bg-[hsl(var(--accent)/0.7)] hover:text-[hsl(var(--foreground))] cursor-pointer"
+            @click="openCommandPalette"
+          >
+            <span class="inline-flex min-w-0 items-center gap-1.5 font-medium">
+              <Command class="h-3.5 w-3.5 shrink-0 text-[var(--apple-gold)]" />
+              <kbd class="shrink-0 rounded bg-[hsl(var(--card))] px-1.5 py-0.5 font-mono text-[10px] text-[hsl(var(--foreground))] shadow-xs">⌘K</kbd>
+              <span class="truncate">搜索全部功能</span>
+            </span>
+            <ArrowRight class="h-3.5 w-3.5 shrink-0 opacity-70" />
+          </button>
+
+          <button
+            type="button"
+            class="inline-flex shrink-0 items-center gap-1.5 rounded-xl border border-[hsl(var(--border)/0.8)] bg-[hsl(var(--muted)/0.45)] px-2.5 py-2 text-xs font-medium text-[hsl(var(--muted-foreground))] transition hover:border-[hsl(var(--primary)/0.4)] hover:bg-[hsl(var(--accent)/0.7)] hover:text-[hsl(var(--foreground))] cursor-pointer"
+            title="复制已脱敏的排障摘要（含近期失败接口骨架）"
+            @click="handleCopyTroubleshootingSnapshot"
+          >
+            <Check v-if="copiedSnapshot" class="h-3.5 w-3.5 text-emerald-500" />
+            <ClipboardCopy v-else class="h-3.5 w-3.5 text-[var(--apple-gold)]" />
+            <span>{{ copiedSnapshot ? '已复制' : '复制排障摘要' }}</span>
+            <span
+              v-if="recentFailureCount > 0"
+              class="rounded-full bg-rose-500/15 px-1.5 py-0.2 font-mono text-[10px] font-semibold text-rose-600 dark:text-rose-400"
+            >
+              {{ recentFailureCount }}
+            </span>
+          </button>
+        </div>
       </div>
     </Transition>
 

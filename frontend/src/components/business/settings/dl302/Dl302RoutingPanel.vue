@@ -28,32 +28,6 @@ import { useUiPreferences } from '@/composables/useUiPreferences'
 import { getDriveTypeLabel } from '@/utils/driveType'
 import { useDl302Context } from './useDl302State'
 
-const PAN123_TRANSPORT_OPTIONS: ReadonlyArray<{
-  value: 'redirect' | 'wan_proxy' | 'proxy'
-  label: string
-  badge: string
-  desc: string
-}> = [
-  {
-    value: 'wan_proxy',
-    label: '仅外网服务端中转（默认推荐）',
-    badge: '异地抗 403',
-    desc: '内网保持 302 直连（账号配独立代理时自动穿透），外网走服务端单跳流代（自动补齐来源校验与服务端出口 IP，有效规避异地播放 403 或加载失败）',
-  },
-  {
-    value: 'redirect',
-    label: '302 直连',
-    badge: '零带宽',
-    desc: '客户端直连 123 CDN，零服务器带宽；仅同城 / 纯内网 / 开放平台按需手动切换',
-  },
-  {
-    value: 'proxy',
-    label: '全局服务端中转',
-    badge: '强兼容',
-    desc: '内外网统一走服务端单跳流代并复用片头缓存，彻底规避 123 防盗链与跨 IP 403',
-  },
-]
-
 const {
   props,
   router,
@@ -104,7 +78,6 @@ const sceneGuideCollapsed = computed({
 })
 
 const fullMatrixExpanded = ref(false)
-const pan123ExpandedManual = ref(false)
 const routingAdvancedExpanded = ref(false)
 
 function normalizeDriveLabel(raw: string | null | undefined): string {
@@ -124,6 +97,15 @@ function driveModeBadge(opt: { driveType: string; mode: string }): { label: stri
       return { label: '服务端中转', toneClass: 'bg-amber-500/15 text-amber-700 dark:text-amber-300' }
     }
     return { label: '内网直连 / 外网中转', toneClass: 'bg-sky-500/15 text-sky-700 dark:text-sky-300' }
+  }
+  if (opt.driveType === 'guangya') {
+    if (form.guangya_transport === 'redirect') {
+      return { label: '302 直连', toneClass: 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300' }
+    }
+    if (form.guangya_transport === 'proxy') {
+      return { label: '服务端中转', toneClass: 'bg-amber-500/15 text-amber-700 dark:text-amber-300' }
+    }
+    return { label: '302 优先 / 限速中转', toneClass: 'bg-sky-500/15 text-sky-700 dark:text-sky-300' }
   }
   return {
     label: opt.mode,
@@ -149,10 +131,6 @@ async function restoreAllDl2StrmDrives() {
   await saveDl302()
 }
 
-const pan123Expanded = computed(
-  () => topology.has123Account.value || form.pan123_transport !== 'wan_proxy' || pan123ExpandedManual.value,
-)
-
 const singleAccountRoutingItem = computed(() => {
   const list = dl2Stats.value?.routing?.accounts || []
   if (list.length === 1) return list[0]
@@ -167,7 +145,6 @@ const singleAccountRoutingItem = computed(() => {
 const hasNonDefaultRoutingConfig = computed(() => {
   if (form.dl2_route_strategy !== 'priority') return true
   if (form.dl2_default_master_policy !== 'master_fallback_only') return true
-  if (form.dl2_prefer_cached_account === false) return true
   if (form.dl2_sticky_scope && form.dl2_sticky_scope !== 'auto') return true
   const jit = Number(form.dl2_jit_timeout_sec ?? 10)
   if (Number.isFinite(jit) && jit !== 10 && jit !== 25) return true
@@ -261,7 +238,7 @@ const showCompactSingleRoutingCard = computed(
 
     <!-- 主体左右平衡双栏 -->
     <div class="grid grid-cols-1 items-start gap-5 xl:grid-cols-12">
-      <!-- 左栏（7 列）：卡 A（原生 /dl2/ 引擎徽章 + 123 传输策略 + /dl2/ 安全 Token）+ 卡 B（播放加速与首播秒开） -->
+      <!-- 左栏（7 列）：卡 A（原生 /dl2/ 引擎徽章 + /dl2/ 安全 Token）+ 卡 B（播放加速与首播秒开） -->
       <div class="space-y-5 xl:col-span-7">
         <!-- 卡 A：自研 /dl2/ 全网盘 302 与流式反代引擎 -->
         <SettingCard
@@ -347,62 +324,6 @@ const showCompactSingleRoutingCard = computed(
                     </span>
                   </div>
                   <p class="mt-0.5 text-[11px] leading-snug text-[hsl(var(--muted-foreground))]">{{ opt.note }}</p>
-                </div>
-              </div>
-            </div>
-
-            <!-- 123 云盘播放传输策略（无 123 账号且为默认值时温和折叠） -->
-            <div class="rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--muted))]/25 overflow-hidden">
-              <button
-                v-if="!topology.has123Account.value && form.pan123_transport === 'wan_proxy'"
-                type="button"
-                class="flex w-full items-center justify-between gap-2 px-3 py-2 text-left text-xs transition hover:bg-[hsl(var(--muted)/0.35)] cursor-pointer"
-                @click="pan123ExpandedManual = !pan123ExpandedManual"
-              >
-                <span class="font-medium text-[hsl(var(--foreground))]">
-                  123 云盘播放传输策略
-                  <span class="ml-1.5 text-[11px] font-normal text-[hsl(var(--muted-foreground))]">
-                    默认：仅外网服务端中转（当前未接入 123 账号）
-                  </span>
-                </span>
-                <ChevronDown v-if="pan123Expanded" class="h-3.5 w-3.5 text-[hsl(var(--muted-foreground))]" />
-                <ChevronRight v-else class="h-3.5 w-3.5 text-[hsl(var(--muted-foreground))]" />
-              </button>
-              <div v-if="pan123Expanded" class="p-3 space-y-2">
-                <div class="flex flex-wrap items-center justify-between gap-2">
-                  <div class="text-xs font-medium text-[hsl(var(--foreground))]">
-                    123 云盘播放传输策略（<code class="rounded bg-[hsl(var(--muted))] px-1 py-0.5 font-mono text-[11px]">/dl2/123/</code>、<code class="rounded bg-[hsl(var(--muted))] px-1 py-0.5 font-mono text-[11px]">:8097</code> 与 <code class="rounded bg-[hsl(var(--muted))] px-1 py-0.5 font-mono text-[11px]">/dav/</code> 统一生效）
-                  </div>
-                </div>
-                <div class="grid gap-2 sm:grid-cols-3">
-                  <button
-                    v-for="opt in PAN123_TRANSPORT_OPTIONS"
-                    :key="opt.value"
-                    type="button"
-                    :disabled="!canWrite"
-                    class="flex flex-col items-start gap-1 rounded-lg border p-2.5 text-left transition-colors cursor-pointer"
-                    :class="
-                      form.pan123_transport === opt.value
-                        ? 'border-[hsl(var(--primary))] bg-[hsl(var(--primary))]/10'
-                        : 'border-[hsl(var(--border))] bg-[hsl(var(--card))]/70 hover:bg-[hsl(var(--muted))]/50'
-                    "
-                    @click="form.pan123_transport = opt.value"
-                  >
-                    <div class="flex w-full flex-wrap items-center justify-between gap-1">
-                      <span class="text-xs font-semibold text-[hsl(var(--foreground))]">{{ opt.label }}</span>
-                      <span
-                        class="rounded px-1.5 py-0.5 text-[10px] font-medium"
-                        :class="
-                          form.pan123_transport === opt.value
-                            ? 'bg-[hsl(var(--primary))]/20 text-[hsl(var(--primary))]'
-                            : 'bg-[hsl(var(--muted))] text-[hsl(var(--muted-foreground))]'
-                        "
-                      >
-                        {{ opt.badge }}
-                      </span>
-                    </div>
-                    <p class="text-[11px] leading-snug text-[hsl(var(--muted-foreground))]">{{ opt.desc }}</p>
-                  </button>
                 </div>
               </div>
             </div>
@@ -817,17 +738,7 @@ const showCompactSingleRoutingCard = computed(
               </button>
             </div>
 
-            <div class="flex items-start justify-between gap-4 rounded-lg bg-[hsl(var(--muted))]/40 p-3">
-              <div class="min-w-0">
-                <div class="text-sm font-medium text-[hsl(var(--foreground))]">网盘目录缓存精准命中优先</div>
-                <p class="mt-1 text-xs leading-relaxed text-[hsl(var(--muted-foreground))]">
-                  开启后：若同网盘仅部分账号的目录缓存里存在该文件，直接锁定命中账号组选路，避免对无该文件的账号无效探盘；当多个账号目录结构一致（均命中）时，再按上方选路策略分配。
-                </p>
-              </div>
-              <ToggleSwitch v-model="form.dl2_prefer_cached_account" :disabled="!canWrite" />
-            </div>
-
-            <!-- v3.1.0: 主/子号全局默认策略 + 粘性粒度 + 临时转存等待超时 -->
+            <!-- v3.1.0: 主/子号全局默认策略 + 粘性粒度 + 临时转存等待超时（目录缓存精准命中优先已内置默认开启） -->
             <div class="space-y-3 rounded-lg border border-[hsl(var(--border))] bg-[hsl(var(--muted))]/25 p-3">
               <div class="flex flex-wrap items-center justify-between gap-2">
                 <span class="text-xs font-semibold text-[hsl(var(--foreground))]">主 / 子号分流策略与会话粘性粒度</span>

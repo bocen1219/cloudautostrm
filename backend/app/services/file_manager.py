@@ -15,7 +15,7 @@ from typing import Any
 from sqlalchemy import delete, func, or_, select
 from sqlalchemy.orm import Session
 
-from app.core.errors import bad_request, not_found
+from app.core.errors import ApiError, bad_request, not_found
 from app.core.net_safety import validate_local_organize_path
 from app.core.path_utils import escape_like as _escape_like
 from app.extensions.runtime.drive_op import (
@@ -416,17 +416,28 @@ def _lookup_cached_empty_dir_ts(
 def _build_direct_cache_entries(
     rows: list[Any],
     prefix: str,
+    *,
+    trusted_parent_fid: bool = False,
 ) -> tuple[list[dict[str, Any]], datetime | None]:
     direct: list[dict[str, Any]] = []
     latest_ts: datetime | None = None
     seen_paths: set[str] = set()
+    parent_norm = prefix.rstrip("/") or "/"
     for fid, name, full_path, is_dir, size, updated_at_remote, scanned_at, children_count in rows:
         fp = str(full_path or "")
-        if not fp.startswith(prefix):
+        if not fp or fp == parent_norm or fp in seen_paths:
             continue
-        rel = fp[len(prefix) :].strip("/")
-        if not rel or "/" in rel or fp in seen_paths:
-            continue
+        if trusted_parent_fid:
+            # 按 parent_fid 命中直系子项时，保留 115 等网盘允许的含 '/' 原始文件名（如 /r/emix. ()）
+            rel = fp[len(prefix) :].strip("/") if fp.startswith(prefix) else str(name or "").strip()
+            if not rel and not str(name or "").strip():
+                continue
+        else:
+            if not fp.startswith(prefix):
+                continue
+            rel = fp[len(prefix) :].strip("/")
+            if not rel or "/" in rel:
+                continue
         seen_paths.add(fp)
         if scanned_at is not None and (latest_ts is None or scanned_at > latest_ts):
             latest_ts = scanned_at
@@ -493,7 +504,7 @@ def _cache_rows_for_dir(
             ),
         )
         indexed_rows = db.execute(stmt).all()
-        direct, latest_ts = _build_direct_cache_entries(indexed_rows, prefix)
+        direct, latest_ts = _build_direct_cache_entries(indexed_rows, prefix, trusted_parent_fid=True)
         if direct:
             return direct, latest_ts
 
@@ -519,6 +530,19 @@ def _health_key_for_account(acc: DriveAccount, adapter: Any = None) -> str:
     return f"{dt}:{an}" if dt else an
 
 
+def _raise_drive_browse_error(err_or_exc: Any, *, drive_type: str) -> None:
+    """将网盘目录实时浏览失败（鉴权失效/限流/风控/上游异常）转为友好 ApiError，严禁裸抛 RuntimeError 触发 500。"""
+    if isinstance(err_or_exc, ApiError):
+        raise err_or_exc
+    raw_msg = str(err_or_exc or "网盘接口返回异常").strip()
+    classified = classify_drive_error(err_or_exc, drive_type=drive_type)
+    if classified.kind == DriveErrorKind.AUTH:
+        raise bad_request("FILE_MANAGER_DRIVE_ERROR", f"网盘账号凭证已失效或未登录，请前往「网盘账号」重新登录（{raw_msg[:120]}）")
+    if classified.kind in (DriveErrorKind.RATE_LIMIT, DriveErrorKind.RISK_CONTROL):
+        raise ApiError(code="FILE_MANAGER_DRIVE_ERROR", message=f"网盘触发限流或风控，请稍后再试（{raw_msg[:120]}）", http_status=429)
+    raise bad_request("FILE_MANAGER_DRIVE_ERROR", f"云端目录读取失败：{raw_msg[:160]}")
+
+
 def _extract_ls_dir_error(raw_resp: Any) -> str | None:
     if not isinstance(raw_resp, dict):
         return None
@@ -530,6 +554,142 @@ def _extract_ls_dir_error(raw_resp: Any) -> str | None:
         return None
     msg = str(raw_resp.get("message") or raw_resp.get("msg") or raw_resp.get("error") or "").strip()
     return f"code={code} {msg}".strip()
+
+
+def _sync_live_dir_rows_to_cache(
+    db: Session,
+    *,
+    acc_id: int,
+    acc_drive_type: str,
+    dir_fid: str,
+    norm: str,
+    prefix: str,
+    raw_list: list[Any],
+    now: datetime,
+    skip_write: bool,
+    truncated: bool,
+    has_risk_dir: bool,
+) -> list[dict[str, Any]]:
+    """将云端实时列目录结果回写 lsdir_cache（含 '/' 文件名按 parent_fid 与 full_path 双重对齐，杜绝重复插入撞唯一索引 500）。"""
+    direct_by_path: dict[str, DriveAccountLsdirCache] = {}
+    if not skip_write:
+        escaped_prefix = _escape_like(prefix)
+        existing_rows = (
+            db.execute(
+                select(DriveAccountLsdirCache).where(
+                    DriveAccountLsdirCache.account_id == acc_id,
+                    or_(
+                        DriveAccountLsdirCache.parent_fid == str(dir_fid),
+                        (
+                            DriveAccountLsdirCache.full_path.like(escaped_prefix + "%", escape="\\")
+                            & ~DriveAccountLsdirCache.full_path.like(escaped_prefix + "%/%", escape="\\")
+                        ),
+                    ),
+                )
+            )
+            .scalars()
+            .all()
+        )
+        for er in existing_rows:
+            fp = str(er.full_path or "")
+            if not fp:
+                continue
+            if str(er.parent_fid or "") == str(dir_fid):
+                direct_by_path[fp] = er
+            elif fp.startswith(prefix):
+                rel = fp[len(prefix) :].strip("/")
+                if rel and "/" not in rel:
+                    direct_by_path[fp] = er
+
+    items: list[dict[str, Any]] = []
+    live_paths: set[str] = set()
+    for entry in raw_list:
+        if not isinstance(entry, dict):
+            continue
+        name = _pick_name(entry).strip()
+        if not name:
+            continue
+        fid = _pick_fid(entry)
+        is_dir = _bool_is_dir(entry)
+        size = _pick_size(entry) or 0
+        child_cnt = _pick_children_count(entry)
+        remote_dt = _extract_entry_remote_dt(entry)
+        full_p = f"{prefix}{name}"
+        live_paths.add(full_p)
+        existing_row = direct_by_path.get(full_p)
+        if existing_row is None and not skip_write and "/" in name:
+            existing_row = db.execute(
+                select(DriveAccountLsdirCache).where(
+                    DriveAccountLsdirCache.account_id == acc_id,
+                    DriveAccountLsdirCache.full_path == full_p,
+                )
+            ).scalar_one_or_none()
+            if existing_row is not None:
+                direct_by_path[full_p] = existing_row
+        effective_dt = remote_dt or (existing_row.updated_at_remote if existing_row is not None else None) or now
+        if not skip_write and not is_115_risk_dir_name(name):
+            if existing_row is None:
+                row = DriveAccountLsdirCache(
+                    account_id=acc_id,
+                    drive_type=acc_drive_type,
+                    parent_fid=str(dir_fid),
+                    fid=fid,
+                    full_path=full_p,
+                    name=name,
+                    is_dir=is_dir,
+                    size=size,
+                    children_count=child_cnt,
+                    updated_at_remote=remote_dt,
+                    scanned_at=now,
+                )
+                db.add(row)
+                direct_by_path[full_p] = row
+            else:
+                existing_row.fid = fid
+                existing_row.parent_fid = str(dir_fid)
+                existing_row.is_dir = is_dir
+                existing_row.size = size
+                existing_row.children_count = child_cnt
+                if remote_dt is not None:
+                    existing_row.updated_at_remote = remote_dt
+                existing_row.scanned_at = now
+        items.append(
+            {
+                "fid": fid,
+                "name": name,
+                "path": full_p,
+                "is_dir": is_dir,
+                "size": size,
+                "updated_at": _to_utc_iso(effective_dt),
+                "children_count": child_cnt,
+                "from_cache": False,
+            }
+        )
+
+    if not skip_write and not truncated and not has_risk_dir:
+        stale_dirs: list[str] = []
+        stale_fids: list[str] = []
+        for sp, sr in direct_by_path.items():
+            if sp not in live_paths:
+                if bool(sr.is_dir):
+                    stale_dirs.append(sp)
+                    if str(sr.fid or "").strip():
+                        stale_fids.append(str(sr.fid).strip())
+                db.delete(sr)
+        if stale_dirs:
+            invalidate_lsdir_cache_for_paths(db, account_id=acc_id, paths=stale_dirs, fids=stale_fids)
+        if norm != "/":
+            parent_self = db.execute(
+                select(DriveAccountLsdirCache).where(
+                    DriveAccountLsdirCache.account_id == acc_id,
+                    DriveAccountLsdirCache.full_path == norm,
+                    DriveAccountLsdirCache.is_dir.is_(True),
+                )
+            ).scalar_one_or_none()
+            if parent_self is not None:
+                parent_self.children_count = len(items)
+                parent_self.scanned_at = now
+    return items
 
 
 def _refresh_single_cloud_dir(db: Session, acc: DriveAccount, dir_path: str) -> dict[str, Any]:
@@ -589,24 +749,16 @@ def _refresh_single_cloud_dir(db: Session, acc: DriveAccount, dir_path: str) -> 
                     cooldown_sec=classified.retry_after or prof.rate_limit_cooldown_sec,
                     reason=err_text[:160],
                 )
-            raise RuntimeError(err_text)
+            _raise_drive_browse_error(err_text, drive_type=acc_drive_type)
     except Exception as exc:
-        if getattr(exc, "status_code", None) == 404:
+        if isinstance(exc, ApiError) or getattr(exc, "status_code", None) == 404:
             raise
         classified = classify_drive_error(exc, drive_type=acc_drive_type)
         if classified.kind == DriveErrorKind.RISK_CONTROL:
-            account_health_gatekeeper.record_risk_control(
-                health_key,
-                cooldown_sec=classified.retry_after or prof.risk_cooldown_sec,
-                reason=str(exc)[:160],
-            )
+            account_health_gatekeeper.record_risk_control(health_key, cooldown_sec=classified.retry_after or prof.risk_cooldown_sec, reason=str(exc)[:160])
         elif classified.kind == DriveErrorKind.RATE_LIMIT:
-            account_health_gatekeeper.record_rate_limit(
-                health_key,
-                cooldown_sec=classified.retry_after or prof.rate_limit_cooldown_sec,
-                reason=str(exc)[:160],
-            )
-        raise
+            account_health_gatekeeper.record_rate_limit(health_key, cooldown_sec=classified.retry_after or prof.rate_limit_cooldown_sec, reason=str(exc)[:160])
+        _raise_drive_browse_error(exc, drive_type=acc_drive_type)
 
     account_health_gatekeeper.record_success(health_key)
     raw_list = ((raw_resp.get("data") or {}).get("list") or []) if isinstance(raw_resp, dict) else []
@@ -629,114 +781,20 @@ def _refresh_single_cloud_dir(db: Session, acc: DriveAccount, dir_path: str) -> 
     active_writes = find_overlapping_active_writes(acc_write_key, norm)
     skip_cache_write = (get_write_epoch(acc_write_key, norm) != epoch_before) or bool(active_writes)
 
-    direct_by_path: dict[str, DriveAccountLsdirCache] = {}
+    items = _sync_live_dir_rows_to_cache(
+        db,
+        acc_id=acc_id,
+        acc_drive_type=acc_drive_type,
+        dir_fid=str(dir_fid),
+        norm=norm,
+        prefix=prefix,
+        raw_list=raw_list,
+        now=now,
+        skip_write=skip_cache_write,
+        truncated=truncated,
+        has_risk_dir=has_risk_dir,
+    )
     if not skip_cache_write:
-        # v2.49.0: 仅加载本层直属子项（走 parent_fid 索引 + SQL NOT LIKE），杜绝加载深层全树
-        escaped_prefix = _escape_like(prefix)
-        existing_rows = (
-            db.execute(
-                select(DriveAccountLsdirCache).where(
-                    DriveAccountLsdirCache.account_id == acc_id,
-                    or_(
-                        DriveAccountLsdirCache.parent_fid == str(dir_fid),
-                        (
-                            DriveAccountLsdirCache.full_path.like(escaped_prefix + "%", escape="\\")
-                            & ~DriveAccountLsdirCache.full_path.like(escaped_prefix + "%/%", escape="\\")
-                        ),
-                    ),
-                )
-            )
-            .scalars()
-            .all()
-        )
-        for er in existing_rows:
-            fp = str(er.full_path or "")
-            if not fp.startswith(prefix):
-                continue
-            rel = fp[len(prefix) :].strip("/")
-            if rel and "/" not in rel:
-                direct_by_path[fp] = er
-
-    items: list[dict[str, Any]] = []
-    live_paths: set[str] = set()
-    for entry in raw_list:
-        if not isinstance(entry, dict):
-            continue
-        name = _pick_name(entry).strip()
-        if not name:
-            continue
-        fid = _pick_fid(entry)
-        is_dir = _bool_is_dir(entry)
-        size = _pick_size(entry) or 0
-        child_cnt = _pick_children_count(entry)
-        remote_dt = _extract_entry_remote_dt(entry)
-        full_p = f"{prefix}{name}"
-        live_paths.add(full_p)
-        existing_row = direct_by_path.get(full_p)
-        effective_dt = remote_dt or (existing_row.updated_at_remote if existing_row is not None else None) or now
-        if not skip_cache_write and not is_115_risk_dir_name(name):
-            row = existing_row
-            if row is None:
-                row = DriveAccountLsdirCache(
-                    account_id=acc_id,
-                    drive_type=acc_drive_type,
-                    parent_fid=str(dir_fid),
-                    fid=fid,
-                    full_path=full_p,
-                    name=name,
-                    is_dir=is_dir,
-                    size=size,
-                    children_count=child_cnt,
-                    updated_at_remote=remote_dt,
-                    scanned_at=now,
-                )
-                db.add(row)
-            else:
-                row.fid = fid
-                row.parent_fid = str(dir_fid)
-                row.is_dir = is_dir
-                row.size = size
-                row.children_count = child_cnt
-                if remote_dt is not None:
-                    row.updated_at_remote = remote_dt
-                row.scanned_at = now
-        items.append(
-            {
-                "fid": fid,
-                "name": name,
-                "path": full_p,
-                "is_dir": is_dir,
-                "size": size,
-                "updated_at": _to_utc_iso(effective_dt),
-                "children_count": child_cnt,
-                "from_cache": False,
-            }
-        )
-
-    if not skip_cache_write and not truncated and not has_risk_dir:
-        # 剔除本层已在云端消失的幽灵行；若目录结果因交互上限截断或触发风控，则跳过删除防误伤
-        stale_dir_paths: list[str] = []
-        for stale_path, stale_row in direct_by_path.items():
-            if stale_path not in live_paths:
-                if bool(stale_row.is_dir):
-                    stale_dir_paths.append(stale_path)
-                db.delete(stale_row)
-        if stale_dir_paths:
-            invalidate_lsdir_cache_for_paths(db, account_id=acc_id, paths=stale_dir_paths)
-        # M-4: 同步回写父目录自身的 children_count 与 scanned_at（使空目录也能命中缓存秒返）
-        if norm != "/":
-            parent_self = db.execute(
-                select(DriveAccountLsdirCache).where(
-                    DriveAccountLsdirCache.account_id == acc_id,
-                    DriveAccountLsdirCache.full_path == norm,
-                    DriveAccountLsdirCache.is_dir.is_(True),
-                )
-            ).scalar_one_or_none()
-            if parent_self is not None:
-                parent_self.children_count = len(items)
-                parent_self.scanned_at = now
-        db.flush()
-    elif not skip_cache_write:
         db.flush()
 
     items.sort(key=lambda x: (not x["is_dir"], x["name"].lower()))
@@ -1039,16 +1097,16 @@ def browse_storage_dir_short_session(
                     account_health_gatekeeper.record_risk_control(health_k, cooldown_sec=c2.retry_after or prof.risk_cooldown_sec, reason=err_text[:160])
                 elif c2.kind == DriveErrorKind.RATE_LIMIT:
                     account_health_gatekeeper.record_rate_limit(health_k, cooldown_sec=c2.retry_after or prof.rate_limit_cooldown_sec, reason=err_text[:160])
-                raise RuntimeError(err_text)
+                _raise_drive_browse_error(err_text, drive_type=acc_drive_type)
         except Exception as exc:
-            if getattr(exc, "status_code", None) == 404:
+            if isinstance(exc, ApiError) or getattr(exc, "status_code", None) == 404:
                 raise
             c_exc = classify_drive_error(exc, drive_type=acc_drive_type)
             if c_exc.kind == DriveErrorKind.RISK_CONTROL:
                 account_health_gatekeeper.record_risk_control(health_k, cooldown_sec=c_exc.retry_after or prof.risk_cooldown_sec, reason=str(exc)[:160])
             elif c_exc.kind == DriveErrorKind.RATE_LIMIT:
                 account_health_gatekeeper.record_rate_limit(health_k, cooldown_sec=c_exc.retry_after or prof.rate_limit_cooldown_sec, reason=str(exc)[:160])
-            raise
+            _raise_drive_browse_error(exc, drive_type=acc_drive_type)
 
         account_health_gatekeeper.record_success(health_k)
         raw_list = ((raw_resp.get("data") or {}).get("list") or []) if isinstance(raw_resp, dict) else []
@@ -1061,111 +1119,20 @@ def browse_storage_dir_short_session(
         prefix = "/" if norm == "/" else norm.rstrip("/") + "/"
         cur_writes = find_overlapping_active_writes(acc_write_key, norm)
         skip_write = (get_write_epoch(acc_write_key, norm) != epoch_before) or bool(cur_writes)
-        items_out: list[dict[str, Any]] = []
-        live_paths: set[str] = set()
-
         with SessionLocal() as wdb:
-            direct_by_path: dict[str, DriveAccountLsdirCache] = {}
-            if not skip_write:
-                escaped_prefix = _escape_like(prefix)
-                existing_rows = (
-                    wdb.execute(
-                        select(DriveAccountLsdirCache).where(
-                            DriveAccountLsdirCache.account_id == acc_id,
-                            or_(
-                                DriveAccountLsdirCache.parent_fid == str(dir_fid),
-                                (
-                                    DriveAccountLsdirCache.full_path.like(escaped_prefix + "%", escape="\\")
-                                    & ~DriveAccountLsdirCache.full_path.like(escaped_prefix + "%/%", escape="\\")
-                                ),
-                            ),
-                        )
-                    )
-                    .scalars()
-                    .all()
-                )
-                for er in existing_rows:
-                    fp = str(er.full_path or "")
-                    if fp.startswith(prefix):
-                        rel = fp[len(prefix) :].strip("/")
-                        if rel and "/" not in rel:
-                            direct_by_path[fp] = er
-
-            for entry in raw_list:
-                if not isinstance(entry, dict):
-                    continue
-                name = _pick_name(entry).strip()
-                if not name:
-                    continue
-                fid = _pick_fid(entry)
-                is_dir = _bool_is_dir(entry)
-                size = _pick_size(entry) or 0
-                child_cnt = _pick_children_count(entry)
-                remote_dt = _extract_entry_remote_dt(entry)
-                full_p = f"{prefix}{name}"
-                live_paths.add(full_p)
-                existing_row = direct_by_path.get(full_p)
-                effective_dt = remote_dt or (existing_row.updated_at_remote if existing_row is not None else None) or now
-                if not skip_write and not is_115_risk_dir_name(name):
-                    row = existing_row
-                    if row is None:
-                        wdb.add(
-                            DriveAccountLsdirCache(
-                                account_id=acc_id,
-                                drive_type=acc_drive_type,
-                                parent_fid=str(dir_fid),
-                                fid=fid,
-                                full_path=full_p,
-                                name=name,
-                                is_dir=is_dir,
-                                size=size,
-                                children_count=child_cnt,
-                                updated_at_remote=remote_dt,
-                                scanned_at=now,
-                            )
-                        )
-                    else:
-                        row.fid = fid
-                        row.parent_fid = str(dir_fid)
-                        row.is_dir = is_dir
-                        row.size = size
-                        row.children_count = child_cnt
-                        if remote_dt is not None:
-                            row.updated_at_remote = remote_dt
-                        row.scanned_at = now
-                items_out.append(
-                    {
-                        "fid": fid,
-                        "name": name,
-                        "path": full_p,
-                        "is_dir": is_dir,
-                        "size": size,
-                        "updated_at": _to_utc_iso(effective_dt),
-                        "children_count": child_cnt,
-                        "from_cache": False,
-                    }
-                )
-
-            if not skip_write and not truncated and not has_risk_dir:
-                stale_dirs: list[str] = []
-                for sp, sr in direct_by_path.items():
-                    if sp not in live_paths:
-                        if bool(sr.is_dir):
-                            stale_dirs.append(sp)
-                        wdb.delete(sr)
-                if stale_dirs:
-                    invalidate_lsdir_cache_for_paths(wdb, account_id=acc_id, paths=stale_dirs)
-                if norm != "/":
-                    parent_self = wdb.execute(
-                        select(DriveAccountLsdirCache).where(
-                            DriveAccountLsdirCache.account_id == acc_id,
-                            DriveAccountLsdirCache.full_path == norm,
-                            DriveAccountLsdirCache.is_dir.is_(True),
-                        )
-                    ).scalar_one_or_none()
-                    if parent_self is not None:
-                        parent_self.children_count = len(items_out)
-                        parent_self.scanned_at = now
+            items_out = _sync_live_dir_rows_to_cache(
+                wdb,
+                acc_id=acc_id,
+                acc_drive_type=acc_drive_type,
+                dir_fid=str(dir_fid),
+                norm=norm,
+                prefix=prefix,
+                raw_list=raw_list,
+                now=now,
+                skip_write=skip_write,
+                truncated=truncated,
+                has_risk_dir=has_risk_dir,
+            )
             if not skip_write:
                 wdb.commit()
 

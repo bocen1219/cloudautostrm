@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, inject, onMounted, reactive, ref } from 'vue'
 import { copyToClipboard } from '@/lib/clipboard'
 import {
   Activity,
@@ -42,10 +42,16 @@ import { useToast } from '@/composables/useToast'
 import { parseServerDate } from '@/lib/datetime'
 import { extractErrorMessage } from '@/lib/driveAuth'
 import type { EdgeGatewayNode, EdgeOnlineStatus } from '@/types/edgeGateway'
+import { TASK_WRITE } from '@/constants/permissions'
+import { useAuthStore } from '@/stores/auth'
 import EdgeNodeDialog, { type EdgeDialogMode } from './EdgeNodeDialog.vue'
-import { useDl302Context } from './useDl302State'
+import { DL302_CTX_KEY } from './useDl302State'
 
-const { canWrite } = useDl302Context()
+const dl302Ctx = inject(DL302_CTX_KEY, null)
+const auth = useAuthStore()
+const canWrite = computed(() =>
+  dl302Ctx ? dl302Ctx.canWrite.value : auth.permissions.includes(TASK_WRITE),
+)
 const { toast } = useToast()
 
 const loading = ref(false)
@@ -365,13 +371,35 @@ onMounted(() => {
       :icon="Network"
     >
       <template #actions>
-        <div class="flex flex-wrap items-center gap-2">
-          <Button variant="outline" size="sm" class="h-8 text-xs" :disabled="loading" @click="loadNodes">
-            <RefreshCw class="mr-1 h-3.5 w-3.5" :class="{ 'animate-spin': loading }" />
-            刷新
+        <Button variant="outline" size="sm" class="h-8 text-xs" :disabled="loading" @click="loadNodes">
+          <RefreshCw class="mr-1 h-3.5 w-3.5" :class="{ 'animate-spin': loading }" />
+          刷新
+        </Button>
+      </template>
+
+      <div class="space-y-3">
+        <div v-if="canWrite && (webhookCount > 0 || nodes.length > 0)" class="flex flex-wrap items-center gap-2">
+          <Button
+            v-if="nodes.length > 0"
+            size="sm"
+            class="h-8 text-xs"
+            @click="openDialog('pairing')"
+          >
+            <Link2 class="mr-1 h-3.5 w-3.5" />
+            新增边缘节点（一键配对）
           </Button>
           <Button
-            v-if="canWrite && webhookCount > 0"
+            v-if="nodes.length > 0"
+            variant="outline"
+            size="sm"
+            class="h-8 text-xs"
+            @click="openDialog('create')"
+          >
+            <Plus class="mr-1 h-3.5 w-3.5" />
+            手动创建节点
+          </Button>
+          <Button
+            v-if="webhookCount > 0"
             variant="outline"
             size="sm"
             class="h-8 text-xs"
@@ -382,29 +410,7 @@ onMounted(() => {
             <Zap v-else class="mr-1 h-3.5 w-3.5" />
             一键全节点清缓存
           </Button>
-          <Button
-            v-if="canWrite && nodes.length > 0"
-            variant="outline"
-            size="sm"
-            class="h-8 text-xs"
-            @click="openDialog('create')"
-          >
-            <Plus class="mr-1 h-3.5 w-3.5" />
-            手动创建节点
-          </Button>
-          <Button
-            v-if="canWrite && nodes.length > 0"
-            size="sm"
-            class="h-8 text-xs"
-            @click="openDialog('pairing')"
-          >
-            <Link2 class="mr-1 h-3.5 w-3.5" />
-            新增边缘节点（一键配对）
-          </Button>
         </div>
-      </template>
-
-      <div class="space-y-3">
         <div class="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-5">
           <div class="rounded-xl border border-[hsl(var(--border)/0.85)] bg-[hsl(var(--muted)/0.3)] px-3 py-2.5">
             <div class="text-[11px] text-[hsl(var(--muted-foreground))]">已注册节点</div>
@@ -780,11 +786,11 @@ onMounted(() => {
         </div>
 
         <!-- Default Dual-Column Card View -->
-        <div v-else class="grid gap-3.5 lg:grid-cols-2">
+        <div v-else class="grid gap-3.5" :class="filteredNodes.length === 1 ? 'grid-cols-1' : 'lg:grid-cols-2'">
           <div
             v-for="node in filteredNodes"
             :key="node.node_id"
-            class="flex flex-col gap-3 rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-4 shadow-sm transition-colors hover:border-[hsl(var(--cinema-gold)/0.45)]"
+            class="flex min-w-0 flex-col gap-3 overflow-hidden rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-4 shadow-sm transition-colors hover:border-[hsl(var(--cinema-gold)/0.45)]"
           >
             <!-- Card Header -->
             <div class="flex items-start justify-between gap-2">
@@ -900,9 +906,9 @@ onMounted(() => {
                 {{ node.invalidate_webhook_url || '未配置' }}
               </span>
             </div>
-            <div v-if="node.invalidate_webhook_url && node.last_webhook_status" class="flex items-start justify-between gap-2">
+            <div v-if="node.invalidate_webhook_url && node.last_webhook_status" class="flex min-w-0 items-start justify-between gap-2">
               <span class="shrink-0 text-[hsl(var(--muted-foreground))]">最近推送回执</span>
-              <span class="truncate text-right text-[11px]" :title="node.last_webhook_error || ''">
+              <span class="min-w-0 flex-1 break-all text-right text-[11px] line-clamp-2" :title="node.last_webhook_error || ''">
                 <span
                   v-if="node.last_webhook_status === 'ok'"
                   class="font-medium text-emerald-600 dark:text-emerald-400"

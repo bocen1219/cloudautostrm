@@ -2563,32 +2563,10 @@ class Cloud115Adapter(BaseCloudDriveAdapter):
         return results
 
     def extract_url(self, url: str) -> Tuple[Optional[str], str, Any, List]:
-        """
-        解析 115 分享链接。
-        支持域名: 115.com, 115cdn.com, anxia.com
-        """
-        match_code = re.search(r"(?:115|anxia|115cdn)\.com/s/([^?#\s&]+)", url)
-        share_code = match_code.group(1) if match_code else None
-        pdir_fid = 0
+        """解析 115 分享链接（委托单一真相源 extract_share_url_for_adapter）。"""
+        from app.services.resource_share_identity import extract_share_url_for_adapter
 
-        # 提取密码
-        passcode = ""
-        match_pwd = re.search(r"password=([^&#\s]+)", url)
-        if match_pwd:
-            passcode = match_pwd.group(1)
-        else:
-            match_hash = re.search(r"#([^&#\s/]+)", url)
-            if match_hash:
-                passcode = match_hash.group(1)
-
-        # 提取子目录 ID（去除可能的尾部参数）
-        if "#/list/share/" in url:
-            raw_fid = url.split("#/list/share/")[-1]
-            match_fid = re.match(r"(\w+)", raw_fid)
-            if match_fid:
-                pdir_fid = match_fid.group(1)
-
-        return share_code, passcode, pdir_fid, []
+        return extract_share_url_for_adapter(url, drive_type="115", default_pdir_fid=0)
 
     # ----------------------------------------------------------------
     #  数据转换工具

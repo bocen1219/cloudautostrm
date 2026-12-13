@@ -1536,45 +1536,9 @@ class BaiduAdapter(BaseCloudDriveAdapter):
         return results
 
     def extract_url(self, url: str) -> Tuple[Optional[str], str, Any, List]:
-        """解析百度网盘分享链接"""
-        pwd_id = None
-        passcode = ""
-        pdir_fid = "/"
-        paths = []
+        """解析百度网盘分享链接（委托单一真相源 extract_share_url_for_adapter）。"""
+        from app.services.resource_share_identity import extract_share_url_for_adapter
 
-        # 格式1: /s/1xxxxx
-        match_s = re.search(r"/s/([a-zA-Z0-9_-]+)", url)
-        if match_s:
-            pwd_id = match_s.group(1)
-        else:
-            # 格式2: surl=xxxxx
-            match_surl = re.search(r"surl=([a-zA-Z0-9_-]+)", url)
-            if match_surl:
-                pwd_id = "1" + match_surl.group(1)
-
-        # 提取提取码
-        match_pwd = re.search(r"(?:pwd|password)=([a-zA-Z0-9]+)", url)
-        if match_pwd:
-            passcode = match_pwd.group(1)
-        else:
-            match_hash = re.search(r"#([a-zA-Z0-9]{4})\b", url)
-            if match_hash:
-                passcode = match_hash.group(1)
-
-        # 提取子目录 ID
-        # 格式1: hash 路由 #/list/share/<fs_id>（新版 Web 端进入子目录）
-        if "#/list/share/" in url:
-            raw_fid = url.split("#/list/share/")[-1]
-            match_fid = re.match(r"(\w+)", raw_fid)
-            if match_fid:
-                pdir_fid = match_fid.group(1)
-
-        # 格式2: 查询参数 pid=<fs_id>（百度网盘目录解析，pid 为目录 fs_id）
-        # 例: https://pan.baidu.com/s/1xxx?pid=123456&uk=xxx&shareid=xxx
-        # get_detail 对数字型 pdir_fid 走 BFS 解析，与 pid 语义一致。
-        if pdir_fid == "/":
-            match_pid = re.search(r"[?&]pid=(\d+)", url)
-            if match_pid:
-                pdir_fid = match_pid.group(1)
-
-        return pwd_id, passcode, pdir_fid, paths
+        return extract_share_url_for_adapter(
+            url, drive_type="baidu", default_pdir_fid="/", baidu_keep_leading_one=True
+        )

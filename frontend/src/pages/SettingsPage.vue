@@ -182,7 +182,7 @@ const TABS: SettingsTab[] = [
     label: '插件扩展',
     icon: markRaw(Puzzle),
     component: markRaw(PluginsSection),
-    permission: PLUGIN_READ,
+    permission: [PLUGIN_READ, TASK_READ, SYNC_READ],
   },
   {
     key: 'system',
@@ -202,7 +202,9 @@ const MOVED_SECTIONS: Record<string, string> = {
   security: '/logs?tab=backup',
   cache: '/logs?tab=cache',
   diagnostics: '/logs?tab=diagnostics',
-  openlist: '/sync?openlist=1',
+  edge_gateway: '/settings?section=plugins&builtin=edge_gateway',
+  openlist: '/settings?section=plugins&builtin=openlist_bridge',
+  library_health: '/settings?section=plugins&builtin=library_health',
 }
 
 /** 兼容旧版 12 项 section URL 映射至新版 8 Tab */
@@ -247,6 +249,13 @@ function shortcutPermitted(item: SearchShortcut): boolean {
 function redirectMovedSection(value: unknown, subValue?: unknown): boolean {
   const key = String(value || '')
   const sub = String(subValue ?? route.query.sub ?? '').toLowerCase()
+  if (key === 'dl302' && sub === 'edge') {
+    void router.replace({
+      path: route.path,
+      query: { section: 'plugins', builtin: 'edge_gateway' },
+    })
+    return true
+  }
   if (key === 'monitor_tasks') {
     if (sub === 'rules') {
       void router.replace({ path: route.path, query: { section: 'category_rules' } })
@@ -321,6 +330,7 @@ async function jumpToShortcut(item: SearchShortcut) {
   const query: Record<string, string> = { section: item.section }
   if (item.sub) query.sub = item.sub
   if (item.channel) query.channel = item.channel
+  if (item.builtin) query.builtin = item.builtin
   void router.replace({ path: route.path, query })
 }
 

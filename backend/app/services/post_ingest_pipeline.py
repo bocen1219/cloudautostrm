@@ -142,6 +142,7 @@ class PostIngestRequest:
     # Optional pre-resolved relative STRM dirs (for want_strm=False callers)
     changed_dirs: list[str] = field(default_factory=list)
     removed_dirs: list[str] = field(default_factory=list)
+    removed_strm_paths: list[str] = field(default_factory=list)
     sidecar_dirty_dirs: list[str] = field(default_factory=list)
     changed_strm_paths: list[str] = field(default_factory=list)
     changed_strm_count: int = 0
@@ -158,6 +159,7 @@ class _PendingBatch:
     removed_paths: list[str] = field(default_factory=list)
     changed_dirs: list[str] = field(default_factory=list)
     removed_dirs: list[str] = field(default_factory=list)
+    removed_strm_paths: list[str] = field(default_factory=list)
     sidecar_dirty_dirs: list[str] = field(default_factory=list)
     changed_strm_paths: list[str] = field(default_factory=list)
     changed_strm_count: int = 0
@@ -261,6 +263,7 @@ class PostIngestPipeline:
         _extend_unique(batch.removed_paths, req.removed_paths, normalizer=_norm_posix_path)
         _extend_unique(batch.changed_dirs, req.changed_dirs, normalizer=_norm_rel_dir)
         _extend_unique(batch.removed_dirs, req.removed_dirs, normalizer=_norm_rel_dir)
+        _extend_unique(batch.removed_strm_paths, req.removed_strm_paths, normalizer=_norm_rel_dir)
         _extend_unique(batch.sidecar_dirty_dirs, req.sidecar_dirty_dirs, normalizer=_norm_rel_dir)
         _extend_unique(batch.changed_strm_paths, req.changed_strm_paths, normalizer=_norm_rel_dir)
         _extend_unique(batch.prewarm_urls, req.prewarm_urls)
@@ -281,6 +284,8 @@ class PostIngestPipeline:
         _extend_unique(norm_cdirs, req.changed_dirs, normalizer=_norm_rel_dir)
         norm_rdirs = []
         _extend_unique(norm_rdirs, req.removed_dirs, normalizer=_norm_rel_dir)
+        norm_rstrm = []
+        _extend_unique(norm_rstrm, req.removed_strm_paths, normalizer=_norm_rel_dir)
         norm_sdirs = []
         _extend_unique(norm_sdirs, req.sidecar_dirty_dirs, normalizer=_norm_rel_dir)
         norm_strm_paths = []
@@ -295,6 +300,7 @@ class PostIngestPipeline:
             or norm_removed
             or norm_cdirs
             or norm_rdirs
+            or norm_rstrm
             or norm_sdirs
             or norm_strm_paths
             or req.want_strm
@@ -323,6 +329,7 @@ class PostIngestPipeline:
                 _extend_unique(existing.removed_paths, norm_removed)
                 _extend_unique(existing.changed_dirs, norm_cdirs)
                 _extend_unique(existing.removed_dirs, norm_rdirs)
+                _extend_unique(existing.removed_strm_paths, norm_rstrm)
                 _extend_unique(existing.sidecar_dirty_dirs, norm_sdirs)
                 _extend_unique(existing.changed_strm_paths, norm_strm_paths)
                 existing.changed_strm_count += max(0, int(req.changed_strm_count or 0))
@@ -429,6 +436,50 @@ class PostIngestPipeline:
         batch = self._build_batch_from_request(req)
         return self._execute_dag(batch, db=db, sync_mode=True)
 
+    def _run_stage4_media_refresh(
+        self,
+        batch: _PendingBatch,
+        *,
+        db: Session | None,
+        eff_root_dir: str,
+        changed_dirs_set: set[str],
+        removed_dirs_set: set[str],
+        removed_strm_paths_list: list[str],
+        primary_trigger: str,
+        strm_stage_status: str,
+    ) -> tuple[str, bool, str | None]:
+        from app.services import dl302_strm
+        from app.services.dl302_strm_parts import media_refresh as strm_media_refresh
+        from app.services.media_post.refresh import refresh_all_enabled
+
+        with self._stage_db(db) as wdb:
+            cfg = dl302_strm.load_effective_strm_config(wdb)
+            eff_root = str(batch.root_dir or cfg.get("strm_root_dir") or eff_root_dir).strip() or "/strm"
+            if changed_dirs_set or removed_dirs_set or removed_strm_paths_list:
+                ref_res = strm_media_refresh.refresh_media_for_strm_dirty_dirs(
+                    wdb, root_dir=eff_root, changed_dirs=sorted(changed_dirs_set),
+                    removed_dirs=sorted(removed_dirs_set), removed_strm_paths=list(removed_strm_paths_list),
+                    trigger=primary_trigger,
+                )
+            elif batch.storage_kind == "cloud" and batch.want_strm and strm_stage_status == "ok":
+                return "skipped", False, None
+            else:
+                fallback_dirs = _derive_refresh_dirs([*batch.changed_paths, *batch.removed_paths])
+                if not (fallback_dirs or batch.storage_kind == "local"):
+                    return "skipped", False, None
+                ref_res = refresh_all_enabled(
+                    wdb, paths=fallback_dirs or None, trigger=primary_trigger, strm_root_dir=eff_root
+                )
+            if db is None:
+                wdb.commit()
+            if isinstance(ref_res, dict) and (
+                ref_res.get("skipped") or str(ref_res.get("message") or "").strip() == "no_enabled_target"
+            ):
+                return "skipped", False, None
+            if isinstance(ref_res, dict) and ref_res.get("ok") is False:
+                return "failed", False, str(ref_res.get("message") or "media refresh failed")[:300]
+            return "ok", bool((ref_res or {}).get("ok", True)), None
+
     def _execute_dag(
         self,
         batch: _PendingBatch,
@@ -454,6 +505,7 @@ class PostIngestPipeline:
         eff_root_dir = str(batch.root_dir or "/strm").strip() or "/strm"
         changed_dirs_set: set[str] = {d for d in batch.changed_dirs if d}
         removed_dirs_set: set[str] = {d for d in batch.removed_dirs if d}
+        removed_strm_paths_list: list[str] = list(batch.removed_strm_paths)
         sidecar_dirty_set: set[str] = {d for d in batch.sidecar_dirty_dirs if d}
         changed_strm_paths_list: list[str] = list(batch.changed_strm_paths)
         changed_strm_count = max(0, int(batch.changed_strm_count or 0))
@@ -578,6 +630,11 @@ class PostIngestPipeline:
                                     nd = _norm_rel_dir(d)
                                     if nd:
                                         removed_dirs_set.add(nd)
+                                _extend_unique(
+                                    removed_strm_paths_list,
+                                    list(strm_res.get("removed_strm_paths") or strm_res.get("pruned_paths") or []),
+                                    normalizer=_norm_rel_dir,
+                                )
                                 for d in strm_res.get("sidecar_dirty_dirs") or ():
                                     nd = _norm_rel_dir(d)
                                     if nd:
@@ -741,59 +798,19 @@ class PostIngestPipeline:
                 elif batch.want_media_refresh:
                     if ctx is not None:
                         ctx.update(stage="media_refresh", message=f"Stage 4/6 MediaRefresh ({key_str})")
-                    from app.services import dl302_strm
-                    from app.services.dl302_strm_parts import media_refresh as strm_media_refresh
-                    from app.services.media_post.refresh import refresh_all_enabled
-
-                    with self._stage_db(db) as wdb:
-                        cfg = dl302_strm.load_effective_strm_config(wdb)
-                        eff_root_dir = str(batch.root_dir or cfg.get("strm_root_dir") or eff_root_dir).strip() or "/strm"
-
-                        if changed_dirs_set or removed_dirs_set:
-                            ref_res = strm_media_refresh.refresh_media_for_strm_dirty_dirs(
-                                wdb,
-                                root_dir=eff_root_dir,
-                                changed_dirs=sorted(changed_dirs_set),
-                                removed_dirs=sorted(removed_dirs_set),
-                                trigger=primary_trigger,
-                            )
-                            if db is None:
-                                wdb.commit()
-                            if isinstance(ref_res, dict) and (
-                                ref_res.get("skipped") or str(ref_res.get("message") or "").strip() == "no_enabled_target"
-                            ):
-                                stage_statuses["media_refresh"] = "skipped"
-                                media_refreshed = False
-                            elif isinstance(ref_res, dict) and ref_res.get("ok") is False:
-                                stage_statuses["media_refresh"] = "failed"
-                                stage_errors["media_refresh"] = str(ref_res.get("message") or "media refresh failed")[:300]
-                            else:
-                                media_refreshed = bool((ref_res or {}).get("ok", True))
-                                stage_statuses["media_refresh"] = "ok"
-                        else:
-                            fallback_dirs = _derive_refresh_dirs([*batch.changed_paths, *batch.removed_paths])
-                            if fallback_dirs or batch.storage_kind == "local" or batch.want_strm:
-                                ref_res = refresh_all_enabled(
-                                    wdb,
-                                    paths=fallback_dirs or None,
-                                    trigger=primary_trigger,
-                                )
-                                if db is None:
-                                    wdb.commit()
-                                if isinstance(ref_res, dict) and (
-                                    ref_res.get("skipped")
-                                    or str(ref_res.get("message") or "").strip() == "no_enabled_target"
-                                ):
-                                    stage_statuses["media_refresh"] = "skipped"
-                                    media_refreshed = False
-                                elif isinstance(ref_res, dict) and ref_res.get("ok") is False:
-                                    stage_statuses["media_refresh"] = "failed"
-                                    stage_errors["media_refresh"] = str(ref_res.get("message") or "media refresh failed")[:300]
-                                else:
-                                    media_refreshed = bool((ref_res or {}).get("ok", True))
-                                    stage_statuses["media_refresh"] = "ok"
-                            else:
-                                stage_statuses["media_refresh"] = "skipped"
+                    st4, media_refreshed, err4 = self._run_stage4_media_refresh(
+                        batch,
+                        db=db,
+                        eff_root_dir=eff_root_dir,
+                        changed_dirs_set=changed_dirs_set,
+                        removed_dirs_set=removed_dirs_set,
+                        removed_strm_paths_list=removed_strm_paths_list,
+                        primary_trigger=primary_trigger,
+                        strm_stage_status=str(stage_statuses.get("strm") or ""),
+                    )
+                    stage_statuses["media_refresh"] = st4
+                    if err4:
+                        stage_errors["media_refresh"] = err4
                 else:
                     stage_statuses["media_refresh"] = "skipped"
             except Exception as exc:

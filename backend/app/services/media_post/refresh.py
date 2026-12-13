@@ -250,7 +250,7 @@ def _plugin_is_active(plugin: Any) -> bool:
 # ---------------------------------------------------------------- 探测 / 刷新（不落库）
 
 
-def probe_target(target: ExternalMediaTarget) -> dict[str, Any]:
+def probe_target(target: ExternalMediaTarget, *, strm_root_dir: str | None = None) -> dict[str, Any]:
     """测试连接：返回 `{ok, message, detail}`。异常/失败都翻译成 ok=False。"""
     try:
         plugin = build_plugin(target)
@@ -290,9 +290,10 @@ def probe_target(target: ExternalMediaTarget) -> dict[str, Any]:
                                 locs.append(np)
                     detail["virtual_folder_locations"] = locs
                     extra = _parse_extra_config(target)
+                    eff_root = _norm_path(strm_root_dir) or "/strm"
                     sample_mapped = apply_strm_path_mapping(
-                        "/strm/DemoAccount/Movies",
-                        strm_root_dir="/strm",
+                        f"{eff_root}/DemoAccount/Movies",
+                        strm_root_dir=eff_root,
                         path_prefix=getattr(target, "path_prefix", None),
                         strm_path_map=extra.get("strm_path_map"),
                     )
@@ -305,6 +306,7 @@ def probe_target(target: ExternalMediaTarget) -> dict[str, Any]:
                             f"样本映射路径 {sample_mapped} 未匹配到媒体库目录（{', '.join(locs[:4])}），"
                             "请核对「STRM 路径替换映射」或「路径前缀」，避免 Emby 返回 204 却未实际扫描"
                         )
+                        message = "连接成功（告警：未命中 Emby 媒体库路径映射，请配置路径前缀或 STRM 路径映射）"
             except Exception as probe_lib_exc:
                 logger.debug("probe_target virtual folders check skipped: %s", probe_lib_exc)
         return {"ok": ok, "message": message, "detail": detail}
@@ -481,22 +483,57 @@ def _emby_notify_paths(
         return False, mapped
 
 
-def _refresh_emby(plugin: Any, target: ExternalMediaTarget, paths: Sequence[str] | None) -> dict[str, Any]:
+def _refresh_emby(
+    plugin: Any,
+    target: ExternalMediaTarget,
+    paths: Sequence[str] | None,
+    *,
+    strm_root_dir: str | None = None,
+) -> dict[str, Any]:
     raw_ids = _text(getattr(target, "library_id_or_path", ""))
     item_ids = [piece.strip() for piece in raw_ids.replace(";", ",").split(",") if piece.strip()]
     prefix = getattr(target, "path_prefix", None)
     url = _text(getattr(target, "url", ""))
     token = _text(getattr(target, "token", ""))
+    eff_strm_root = _norm_path(strm_root_dir) or "/strm"
 
-    # 1) v2.66.0: 只要传了 paths 且用的是真实 Emby 插件，优先走 Emby 官方局部路径刷新 API；
-    #    局部路径刷新成功即立即终止返回，严禁再穿透遍历 item_ids 或触发全服 /Library/Refresh！
+    # 1) v2.66.0 / Issue #15: 优先走 Emby 局部路径刷新（透传 strm_path_map + 校验路径映射防静默 204 + 新剧目录补发库刷新）
     if paths and isinstance(plugin, Emby) and url and token:
-        ok_path, mapped = _emby_notify_paths(url, token, paths, prefix)
+        from app.services.media_post.emby_sync import check_emby_mapping_warning, ensure_emby_new_work_indexed
+
+        import inspect as _inspect
+
+        extra = _parse_extra_config(target)
+        strm_map = extra.get("strm_path_map")
+        _notify_params = _inspect.signature(_emby_notify_paths).parameters
+        if "strm_root_dir" in _notify_params:
+            ok_path, mapped = _emby_notify_paths(
+                url, token, paths, prefix, strm_root_dir=eff_strm_root, strm_path_map=strm_map
+            )
+        else:
+            ok_path, mapped = _emby_notify_paths(url, token, paths, prefix)
         if ok_path:
+            mapping_warn, vfolders = check_emby_mapping_warning(
+                url, token, mapped, path_prefix=prefix, strm_path_map=strm_map, strm_root_dir=eff_strm_root
+            )
+            new_work_res = ensure_emby_new_work_indexed(
+                url, token, mapped, virtual_folders=vfolders, library_id_or_path=raw_ids, mapping_warning=mapping_warn
+            )
+            msg = f"局部路径刷新成功（{len(mapped)} 个目录）"
+            if new_work_res.get("triggered"):
+                msg += "，已为新作品触发库扫描"
+            if mapping_warn:
+                logger.warning("Emby 局部刷新路径映射告警 target=%s: %s", getattr(target, "id", None), mapping_warn)
+                msg = f"{msg}（路径映射告警：{mapping_warn}）"
             return {
                 "ok": True,
-                "message": f"局部路径刷新成功（{len(mapped)} 个目录）",
-                "detail": {"mode": "media_updated", "paths": mapped},
+                "message": msg,
+                "detail": {
+                    "mode": "media_updated",
+                    "paths": mapped,
+                    "mapping_warning": mapping_warn,
+                    "new_work_library_refresh": new_work_res,
+                },
             }
 
     # 2) 未指定任何 item_id：真实 Emby 插件允许触发整库刷新（/emby/Library/Refresh）；单测 stub 保持缺少 id 报错语义
@@ -556,8 +593,17 @@ def _refresh_emby(plugin: Any, target: ExternalMediaTarget, paths: Sequence[str]
     }
 
 
-def _refresh_plex(plugin: Any, target: ExternalMediaTarget, paths: Sequence[str] | None) -> dict[str, Any]:
+def _refresh_plex(
+    plugin: Any,
+    target: ExternalMediaTarget,
+    paths: Sequence[str] | None,
+    *,
+    strm_root_dir: str | None = None,
+) -> dict[str, Any]:
     prefix = getattr(target, "path_prefix", None)
+    extra = _parse_extra_config(target)
+    strm_map = extra.get("strm_path_map")
+    eff_root = _norm_path(strm_root_dir) or "/strm"
     candidates: list[str] = [p for p in (paths or []) if _norm_path(p)]
     if not candidates:
         fallback = _text(getattr(target, "library_id_or_path", ""))
@@ -572,7 +618,7 @@ def _refresh_plex(plugin: Any, target: ExternalMediaTarget, paths: Sequence[str]
     results: list[dict[str, Any]] = []
     any_ok = False
     for raw in candidates:
-        server_path = _apply_prefix(raw, prefix)
+        server_path = apply_strm_path_mapping(raw, strm_root_dir=eff_root, path_prefix=prefix, strm_path_map=strm_map)
         ok = bool(plugin.refresh(server_path))
         any_ok = any_ok or ok
         results.append({"local_path": _text(raw), "server_path": server_path, "ok": ok})
@@ -583,10 +629,23 @@ def _refresh_plex(plugin: Any, target: ExternalMediaTarget, paths: Sequence[str]
     return {"ok": any_ok, "message": message, "detail": {"paths": results, "path_prefix": prefix}}
 
 
-def _refresh_fnv(plugin: Any, target: ExternalMediaTarget, paths: Sequence[str] | None) -> dict[str, Any]:
+def _refresh_fnv(
+    plugin: Any,
+    target: ExternalMediaTarget,
+    paths: Sequence[str] | None,
+    *,
+    strm_root_dir: str | None = None,
+) -> dict[str, Any]:
     raw_libs = _text(getattr(target, "library_id_or_path", ""))
     prefix = getattr(target, "path_prefix", None)
-    dir_list = [_apply_prefix(p, prefix) for p in (paths or []) if _norm_path(p)]
+    extra = _parse_extra_config(target)
+    strm_map = extra.get("strm_path_map")
+    eff_root = _norm_path(strm_root_dir) or "/strm"
+    dir_list = [
+        apply_strm_path_mapping(p, strm_root_dir=eff_root, path_prefix=prefix, strm_path_map=strm_map)
+        for p in (paths or [])
+        if _norm_path(p)
+    ]
 
     if isinstance(plugin, Fnv_refresh_v2):
         lib_ids = [piece.strip() for piece in raw_libs.replace(";", ",").split(",") if piece.strip()]
@@ -629,7 +688,10 @@ def _refresh_fnv(plugin: Any, target: ExternalMediaTarget, paths: Sequence[str] 
 
 
 def refresh_target_plugin(
-    target: ExternalMediaTarget, paths: Sequence[str] | None = None
+    target: ExternalMediaTarget,
+    paths: Sequence[str] | None = None,
+    *,
+    strm_root_dir: str | None = None,
 ) -> dict[str, Any]:
     """真调插件刷新一次，返回 `{ok, message, detail}`。不落库。"""
     kind = _text(getattr(target, "kind", "")).lower()
@@ -643,11 +705,11 @@ def refresh_target_plugin(
 
     try:
         if kind == "emby":
-            return _refresh_emby(plugin, target, paths)
+            return _refresh_emby(plugin, target, paths, strm_root_dir=strm_root_dir)
         if kind == "plex":
-            return _refresh_plex(plugin, target, paths)
+            return _refresh_plex(plugin, target, paths, strm_root_dir=strm_root_dir)
         if kind == "fnv":
-            return _refresh_fnv(plugin, target, paths)
+            return _refresh_fnv(plugin, target, paths, strm_root_dir=strm_root_dir)
         return {"ok": False, "message": f"不支持的媒体库类型：{kind}", "detail": None}
     except Exception as exc:
         logger.warning("刷新外部媒体库异常 target=%s kind=%s: %s", getattr(target, "id", None), kind, exc, exc_info=True)
@@ -688,7 +750,7 @@ def test_target(
     log: list[str] | None = None,
 ) -> dict[str, Any]:
     """测试连接：真探测 + 写 MediaRefreshLog + 更新 last_test_*。"""
-    outcome = probe_target(target)
+    outcome = probe_target(target, strm_root_dir=_resolve_effective_strm_root_dir(db))
     target.last_test_at = _now()
     target.last_test_ok = bool(outcome["ok"])
     target.last_error = None if outcome["ok"] else _text(outcome.get("message"))[:2000]
@@ -704,6 +766,19 @@ def test_target(
     return {"ok": bool(outcome["ok"]), "message": outcome.get("message"), "detail": outcome.get("detail")}
 
 
+def _resolve_effective_strm_root_dir(db: Session, override: str | None = None) -> str:
+    if _norm_path(override):
+        return _norm_path(override)
+    try:
+        from app.services.media_post.strm import load_strm_config_snapshot
+
+        cfg = load_strm_config_snapshot(db)
+        return _norm_path(cfg.get("strm_root_dir")) or "/strm"
+    except Exception as exc:
+        logger.debug("resolve_effective_strm_root_dir fallback /strm: %s", exc)
+        return "/strm"
+
+
 def refresh_target(
     db: Session,
     target: ExternalMediaTarget,
@@ -711,9 +786,11 @@ def refresh_target(
     paths: Sequence[str] | None = None,
     trigger: str = _TRIGGER_MANUAL,
     log: list[str] | None = None,
+    strm_root_dir: str | None = None,
 ) -> dict[str, Any]:
     """刷新一个目标：真调插件 + 写 MediaRefreshLog + 失败时更新 last_error。"""
-    outcome = refresh_target_plugin(target, paths)
+    eff_root = _resolve_effective_strm_root_dir(db, strm_root_dir) if paths else strm_root_dir
+    outcome = refresh_target_plugin(target, paths, strm_root_dir=eff_root)
     ok = bool(outcome["ok"])
     message = _text(outcome.get("message"))[:2000]
     if not ok:
@@ -738,15 +815,17 @@ def refresh_dirty_dirs_enabled(
     *,
     paths: Sequence[str],
     deleted_paths: Sequence[str] | None = None,
+    deleted_strm_paths: Sequence[str] | None = None,
     trigger: str = _TRIGGER_POST_PROCESS,
     log: list[str] | None = None,
     strm_root_dir: str | None = None,
     source_trigger: str = "",
 ) -> dict[str, Any]:
-    """v2.50.0 (B-06/UX-12): 面向 PB 级 STRM 同步的精准变动目录局部刷新（精确替换前缀防双拼，留痕触发来源与实际映射路径）。"""
+    """v2.50.0 / Issue #15: PB 级 STRM 变动局部刷新（路径映射校验、全新作品补发库扫描、三端删除联动 DELETE /emby/Items/{id}）。"""
     clean_created = [p for p in (paths or ()) if _norm_path(p)]
     clean_deleted = [p for p in (deleted_paths or ()) if _norm_path(p)]
-    if not clean_created and not clean_deleted:
+    clean_deleted_strms = [p for p in (deleted_strm_paths or ()) if _norm_path(p)]
+    if not clean_created and not clean_deleted and not clean_deleted_strms:
         return {"ok": True, "total": 0, "success": 0, "failed": 0, "targets": [], "message": "no_dirty_dirs"}
 
     summary: dict[str, Any] = {"ok": True, "total": 0, "success": 0, "failed": 0, "targets": []}
@@ -774,52 +853,84 @@ def refresh_dirty_dirs_enabled(
         extra = _parse_extra_config(target)
         strm_map = extra.get("strm_path_map")
         if kind == "emby":
+            from app.services.media_post.emby_sync import (
+                check_emby_mapping_warning,
+                delete_emby_items_for_strm_paths,
+                ensure_emby_new_work_indexed,
+            )
+
             url = _text(getattr(target, "url", ""))
             token = _text(getattr(target, "token", ""))
             prefix = getattr(target, "path_prefix", None)
             meta_box: dict[str, Any] = {}
+            emby_del_res: dict[str, Any] = {}
+            new_work_res: dict[str, Any] = {}
+            mapping_warn: str | None = None
             if not url or not token:
                 ok_one, mapped, msg_one = False, [], "Emby/Jellyfin 目标缺少 url 或 token"
             else:
-                ok_one, mapped = _emby_notify_paths(
-                    url,
-                    token,
-                    clean_created,
-                    prefix,
-                    deleted_paths=clean_deleted,
-                    strm_root_dir=strm_root_dir,
-                    strm_path_map=strm_map,
-                    meta_out=meta_box,
+                if clean_deleted_strms:
+                    emby_del_res = delete_emby_items_for_strm_paths(
+                        url, token, clean_deleted_strms,
+                        strm_root_dir=strm_root_dir, path_prefix=prefix, strm_path_map=strm_map,
+                        apply_mapping_fn=apply_strm_path_mapping,
+                    )
+                if clean_created or clean_deleted:
+                    ok_one, mapped = _emby_notify_paths(
+                        url, token, clean_created, prefix,
+                        deleted_paths=clean_deleted, strm_root_dir=strm_root_dir, strm_path_map=strm_map, meta_out=meta_box,
+                    )
+                else:
+                    ok_one, mapped = bool(emby_del_res.get("deleted_count") or not emby_del_res.get("errors")), list(emby_del_res.get("matched_paths") or [])
+                mapping_warn, vfolders = check_emby_mapping_warning(
+                    url, token, mapped, path_prefix=prefix, strm_path_map=strm_map, strm_root_dir=strm_root_dir
                 )
+                if ok_one and meta_box.get("created_paths"):
+                    new_work_res = ensure_emby_new_work_indexed(
+                        url, token, meta_box.get("created_paths") or [],
+                        virtual_folders=vfolders, library_id_or_path=_text(getattr(target, "library_id_or_path", "")),
+                        mapping_warning=mapping_warn,
+                    )
                 status_hint = f" HTTP {meta_box['http_status']}" if meta_box.get("http_status") else ""
+                del_cnt = int(emby_del_res.get("deleted_count") or 0)
+                extra_notes = [
+                    *([] if del_cnt <= 0 else [f"直删 Emby 条目 {del_cnt} 项"]),
+                    *([] if not new_work_res.get("triggered") else ["新作品已补发库扫描"]),
+                    *([] if not mapping_warn else [f"路径映射告警：{mapping_warn}"]),
+                ]
+                note_suffix = f"（{'；'.join(extra_notes)}）" if extra_notes else ""
                 msg_one = (
-                    f"STRM 变动目录局部刷新成功（{len(mapped)} 个目录{status_hint}）"
+                    f"STRM 变动目录局部刷新成功（{len(mapped)} 个目录{status_hint}）{note_suffix}"
                     if ok_one
-                    else f"STRM 变动目录局部刷新失败（{len(mapped)} 个目录{status_hint}）"
+                    else f"STRM 变动目录局部刷新失败（{len(mapped)} 个目录{status_hint}）{note_suffix}"
                 )
-            if not ok_one:
-                target.last_error = msg_one[:2000]
+            if not ok_one or mapping_warn:
+                target.last_error = (mapping_warn or msg_one)[:2000]
+                if mapping_warn:
+                    logger.warning("Emby 局部刷新路径映射告警 target=%s: %s", getattr(target, "id", None), mapping_warn)
             write_refresh_log(
-                db,
-                target,
-                trigger=trigger,
-                success=ok_one,
-                message=msg_one,
+                db, target, trigger=trigger, success=ok_one, message=msg_one,
                 detail={
-                    "mode": "strm_dirty_dirs",
-                    "source_trigger": source_trigger or trigger,
-                    "strm_root_dir": strm_root_dir,
-                    "paths": mapped,
+                    "mode": "strm_dirty_dirs", "source_trigger": source_trigger or trigger,
+                    "strm_root_dir": strm_root_dir, "paths": mapped,
                     "created_paths": meta_box.get("created_paths") or [],
                     "deleted_paths": meta_box.get("deleted_paths") or [],
                     "deleted_count": len(clean_deleted),
-                    "http_status": meta_box.get("http_status"),
-                    "endpoint_used": meta_box.get("endpoint_used"),
+                    "emby_deleted_items": int(emby_del_res.get("deleted_count") or 0),
+                    "emby_deleted_ids": list(emby_del_res.get("deleted_ids") or []),
+                    "emby_delete_permission_denied": bool(emby_del_res.get("permission_denied")),
+                    "mapping_warning": mapping_warn,
+                    "new_work_library_refresh": new_work_res or None,
+                    "http_status": meta_box.get("http_status"), "endpoint_used": meta_box.get("endpoint_used"),
                     "error": meta_box.get("error"),
                 },
             )
             _log_line(log, f"局部刷新媒体库 {getattr(target, 'name', '')}(emby): {msg_one}")
-            res_entry = {"target_id": int(target.id), "name": target.name, "kind": kind, "ok": ok_one, "message": msg_one, "paths": mapped}
+            res_entry = {
+                "target_id": int(target.id), "name": target.name, "kind": kind, "ok": ok_one,
+                "message": msg_one, "paths": mapped, "mapping_warning": mapping_warn,
+                "emby_deleted_items": int(emby_del_res.get("deleted_count") or 0),
+            }
         else:
             mapped_for_other = [
                 apply_strm_path_mapping(
@@ -849,6 +960,7 @@ def refresh_all_enabled(
     paths: Sequence[str] | None = None,
     trigger: str = _TRIGGER_POST_PROCESS,
     log: list[str] | None = None,
+    strm_root_dir: str | None = None,
 ) -> dict[str, Any]:
     """刷新所有 enabled=True 的目标（整理后处理链用）。
 
@@ -877,9 +989,10 @@ def refresh_all_enabled(
         summary["message"] = "no_enabled_target"
         return summary
 
+    eff_root = _resolve_effective_strm_root_dir(db, strm_root_dir) if paths else strm_root_dir
     for target in targets:
         try:
-            outcome = refresh_target(db, target, paths=paths, trigger=trigger, log=log)
+            outcome = refresh_target(db, target, paths=paths, trigger=trigger, log=log, strm_root_dir=eff_root)
         except Exception as exc:  # 单目标异常隔离
             logger.warning("刷新目标失败 target=%s: %s", getattr(target, "id", None), exc, exc_info=True)
             outcome = {"ok": False, "message": f"异常：{exc}", "detail": {"error": repr(exc)}}

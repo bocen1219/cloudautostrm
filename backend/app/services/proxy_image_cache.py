@@ -5,11 +5,12 @@ import hashlib
 import json
 import logging
 import os
+import re
 import threading
 import time
 import uuid
 
-from urllib.parse import urljoin, urlparse
+from urllib.parse import urljoin, urlparse, urlunparse
 
 from fastapi import Response
 from fastapi.responses import FileResponse, StreamingResponse
@@ -55,12 +56,35 @@ def _is_allowed_douban_url(raw_url: str) -> bool:
     return True
 
 
-def _safe_fetch_image(
+_DOUBAN_IMG_HOST_RE = re.compile(r"^img\d+\.doubanio\.com$", re.IGNORECASE)
+_DOUBAN_IMG_MIRROR_HOSTS: tuple[str, ...] = ("img1.doubanio.com", "img2.doubanio.com", "img3.doubanio.com")
+
+
+def _douban_mirror_candidate_urls(raw_url: str) -> list[str]:
+    """当豆瓣 img9 等边缘节点触发 TencentEdgeOne HTML 挑战页时，构造同路径镜像域兜底候选。"""
+    candidates = [raw_url]
+    try:
+        parsed = urlparse(raw_url)
+    except Exception as exc:
+        logger.debug("proxy_image mirror parse skipped: %s", exc)
+        return candidates
+    host = (parsed.hostname or "").lower()
+    if not _DOUBAN_IMG_HOST_RE.match(host):
+        return candidates
+    port_suffix = f":{parsed.port}" if parsed.port else ""
+    for mirror in _DOUBAN_IMG_MIRROR_HOSTS:
+        if mirror == host:
+            continue
+        candidates.append(urlunparse(parsed._replace(netloc=f"{mirror}{port_suffix}")))
+    return candidates
+
+
+def _safe_fetch_image_single(
     session: requests.Session,
     url: str,
     headers: dict[str, str] | None = None,
 ) -> requests.Response | None:
-    """安全拉取豆瓣图片：禁用自动跳转，逐跳校验豆瓣域名与出站安全边界，防开放重定向 SSRF。"""
+    """安全拉取单条豆瓣图片 URL：禁用自动跳转，逐跳校验豆瓣域名与出站安全边界，防开放重定向 SSRF。"""
     cur_url = url
     for _ in range(_MAX_REDIRECT_HOPS + 1):
         if not _is_allowed_douban_url(cur_url):
@@ -75,6 +99,42 @@ def _safe_fetch_image(
             continue
         return res
     return None
+
+
+def _should_try_douban_mirror(res: requests.Response) -> bool:
+    if res.status_code in (403, 418, 429, 502, 503):
+        return True
+    if 200 <= res.status_code < 400:
+        ct = str(res.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
+        return "html" in ct
+    return False
+
+
+def _safe_fetch_image(
+    session: requests.Session,
+    url: str,
+    headers: dict[str, str] | None = None,
+) -> requests.Response | None:
+    """安全拉取豆瓣图片；遇 img9 等节点返回 EdgeOne HTML WAF 或 403/429 时自动回退 img1/2/3 镜像域。"""
+    candidates = _douban_mirror_candidate_urls(url)
+    res = _safe_fetch_image_single(session, candidates[0], headers=headers)
+    if res is None or len(candidates) <= 1 or not _should_try_douban_mirror(res):
+        return res
+    last_res = res
+    for mirror_url in candidates[1:]:
+        try:
+            cand_res = _safe_fetch_image_single(session, mirror_url, headers=headers)
+        except requests.RequestException as exc:
+            logger.debug("proxy_image mirror fallback failed url=%s err=%s", mirror_url, exc)
+            continue
+        if cand_res is None:
+            continue
+        if 200 <= cand_res.status_code < 400 and _is_image_content_type(cand_res.headers.get("content-type")):
+            _best_effort_close(last_res)
+            return cand_res
+        _best_effort_close(last_res)
+        last_res = cand_res
+    return last_res
 
 
 def _now_ts() -> int:

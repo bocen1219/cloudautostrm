@@ -41,6 +41,7 @@ export async function patchDL302Config(payload: {
   quark_download_api?: 'auto' | 'tv' | 'web' | null
   quark_intranet_transport?: 'auto' | 'redirect' | 'proxy' | null
   pan123_transport?: 'redirect' | 'proxy' | 'wan_proxy' | null
+  guangya_transport?: 'auto' | 'redirect' | 'proxy' | null
   quark_play_mode?: 'all_streaming' | 'wan_streaming' | 'download' | null
   quark_wan_streaming_enabled?: boolean | null
   quark_lan_default_quality?: '4k' | 'super' | 'high' | 'low' | null

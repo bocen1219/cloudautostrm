@@ -161,7 +161,47 @@ def _run_step(
             nfo_kwargs["is_local"] = is_local
         return nfo_module.write_nfo_for_items(db, items, **nfo_kwargs)
     if step == REFRESH:
-        # v2.42.0 / v3.0.0: 同时通知旧目录（清理移除残留）与新目录（扫描新入库），双路径去重刷新；
+        # v3.2.0-r15: 云盘监控整理若前序 STRM 步已成功落盘，优先使用真实本地 STRM 变动目录走精准刷新（含新作品补刷库与删源直删 Emby 条目），
+        # 彻底避免将云盘裸路径（如 /转存目录、/媒体库）直接发给 Emby 导致 204 假绿或路径映射告警。
+        is_local_src, _ = _resolve_source_context(db, task)
+        strm_res = results.get(STRM) if isinstance(results.get(STRM), dict) else None
+        if (not is_local_src) and strm_res and strm_res.get("ok") is True:
+            s_changed = list(strm_res.get("changed_dirs") or [])
+            s_removed = list(strm_res.get("removed_dirs") or [])
+            s_removed_strms = list(strm_res.get("removed_strm_paths") or [])
+            s_root = str(strm_res.get("strm_root_dir") or "").strip() or "/strm"
+            if s_changed or s_removed or s_removed_strms:
+                from app.services.dl302_strm_parts.media_refresh import refresh_media_for_strm_dirty_dirs
+
+                ref_out = refresh_media_for_strm_dirty_dirs(
+                    db,
+                    root_dir=s_root,
+                    changed_dirs=s_changed,
+                    removed_dirs=s_removed,
+                    removed_strm_paths=s_removed_strms,
+                    trigger="monitor_organize",
+                )
+                log.append(
+                    f"后处理 STRM 局部刷库：成功 {int(ref_out.get('success') or 0)} / 失败 {int(ref_out.get('failed') or 0)}"
+                )
+                return ref_out
+            if (
+                "changed_dirs" in strm_res
+                and int(strm_res.get("added_files") or strm_res.get("added") or 0) == 0
+                and int(strm_res.get("updated_files") or strm_res.get("updated") or 0) == 0
+                and int(strm_res.get("removed_files") or strm_res.get("removed") or 0) == 0
+            ):
+                log.append("后处理刷库：跳过（本次云盘整理未产生 .strm 变动，避免误发云盘裸路径给媒体服务器）")
+                return {
+                    "ok": True,
+                    "total": 0,
+                    "success": 0,
+                    "failed": 0,
+                    "targets": [],
+                    "skipped": "no_strm_changes",
+                    "message": "无 STRM 变动，已跳过刷库",
+                }
+        # v2.42.0 / v3.0.0: 纯本地整理或未启用 STRM 时，同时通知旧目录与新目录双路径去重刷新；
         # 严格禁止在存在真实 run 且无任何变动目录时回退 paths=None 触发 Emby 整库刷新！
         applied_dirs: list[str] = []
         seen_dirs: set[str] = set()

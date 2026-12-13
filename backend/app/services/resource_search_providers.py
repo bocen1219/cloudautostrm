@@ -505,7 +505,9 @@ class CloudSaverClient:
                 for cl in cloud_links:
                     if not isinstance(cl, dict):
                         continue
-                    url = str(cl.get("url") or cl.get("link") or "").strip()
+                    from app.services.resource_share_identity import sanitize_share_url
+
+                    url = sanitize_share_url(cl.get("url") or cl.get("link") or "")
                     if not url or url in link_set:
                         continue
                     drive = str(cl.get("cloudType") or cl.get("type") or "").lower()
@@ -620,10 +622,12 @@ class PanSouClient:
         pattern = r"^(.*?)(?:[【\[]?(?:简介|介绍|描述)[】\]]?[:：]?)?(.*)$"
         out: list[dict[str, Any]] = []
         link_set: set[str] = set()
+        from app.services.resource_share_identity import sanitize_share_url
+
         for item in search_results:
             if not isinstance(item, dict):
                 continue
-            url = str(item.get("url") or "").strip()
+            url = sanitize_share_url(item.get("url") or "")
             if not url or url in link_set:
                 continue
             note = str(item.get("note") or "")
@@ -1249,22 +1253,26 @@ def _juying_resource_to_item(res: dict[str, Any], *, movie_title: str = "", sour
     dt = _normalize_drive_type(rtype)
     if not dt:
         low_u = shareurl.lower()
-        if any(h in low_u for h in ("115.com", "115cdn.com", "anxia.com")):
+        if any(h in low_u for h in ("115.com", "115cdn.com", "anxia.com", "115vod.com")):
             dt = "115"
         elif "pan.quark.cn" in low_u:
             dt = "quark"
-        elif "drive.uc.cn" in low_u:
+        elif "drive.uc.cn" in low_u or "fast.uc.cn" in low_u:
             dt = "uc"
-        elif "cloud.189.cn" in low_u:
+        elif "cloud.189.cn" in low_u or "content.21cn.com" in low_u:
             dt = "cloud189"
-        elif "pan.baidu.com" in low_u:
+        elif "pan.baidu.com" in low_u or "yun.baidu.com" in low_u:
             dt = "baidu"
-        elif "alipan.com" in low_u or "aliyundrive.com" in low_u:
+        elif "alipan.com" in low_u or "alipan.cn" in low_u or "aliyundrive.com" in low_u or "aliyundrive.cn" in low_u:
             dt = "aliyun"
-        elif "123pan" in low_u or "123684" in low_u or "123865" in low_u:
+        elif any(h in low_u for h in ("123pan", "123684", "123685", "123865", "123864", "123912", "123952", "123592", "123565", "123242")):
             dt = "123pan"
-        elif "caiyun.139.com" in low_u or "yun.139.com" in low_u:
+        elif any(h in low_u for h in ("caiyun.139.com", "yun.139.com", "mcloud.139.com")):
             dt = "cloud139"
+        elif "pan.xunlei.com" in low_u:
+            dt = "xunlei"
+        elif "guangyapan.com" in low_u or "guangya.cn" in low_u:
+            dt = "guangya"
         elif low_u.startswith("magnet:?"):
             dt = "magnet"
     display_title = title or desc or shareurl
@@ -1464,8 +1472,12 @@ class JuyingProvider(SearchProvider):
 DEFAULT_RE0_SERVER = "https://re0.me"
 _RE0_SHARE_URL_RE = re.compile(
     r"(?:"
-    r"https?://(?:pan\.quark\.cn|drive\.uc\.cn|cloud\.189\.cn|pan\.baidu\.com|www\.alipan\.com|www\.aliyundrive\.com|www\.123pan\.com|www\.123684\.com|www\.123865\.com|115\.com|115cdn\.com|anxia\.com|caiyun\.139\.com|yun\.139\.com)/s/[A-Za-z0-9_\-?&=%#/.]+"
-    r"|https?://cloud\.189\.cn/(?:t|web/share)\S+"
+    r"https?://(?:pan\.quark\.cn|(?:drive|fast)\.uc\.cn|(?:pan|yun)\.baidu\.com|(?:www\.)?(?:alipan|aliyundrive)\.(?:com|cn)|(?:www\.)?(?:123pan|123684|123685|123865|123864|123912|123952|123592|123565|123242)\.(?:com|cn)|(?:[a-z0-9-]+\.)?(?:115|115cdn|anxia|115vod)\.com|pan\.xunlei\.com)/(?:s|t|ps)/[^\s\"'<>）)】]+"
+    r"|https?://(?:[a-zA-Z0-9\-]+\.)?share\.(?:123pan|123684|123685|123865|123864|123912|123952|123592|123565|123242)\.(?:com|cn)/123pan/[^\s\"'<>）)】]+"
+    r"|https?://(?:pan|yun)\.baidu\.com/(?:share|wap)/init\?[^\s\"'<>）)】]+"
+    r"|https?://(?:(?:[a-z0-9-]+\.)?cloud\.189\.cn/(?:t/|web/share\?|share\.html)|content\.21cn\.com/)[^\s\"'<>）)】]+"
+    r"|https?://(?:yun|caiyun|mcloud)\.139\.com/[^\s\"'<>）)】]+"
+    r"|https?://(?:www\.|app\.)?(?:guangyapan\.com|guangya\.cn)/(?:s|share|link|download)/[^\s\"'<>）)】]+"
     r"|magnet:\?xt=urn:btih:[A-Za-z0-9]{32,40}[^\s\"'<>]*"
     r")",
     re.IGNORECASE,
@@ -1532,8 +1544,10 @@ def _extract_re0_links_from_html(html_text: str, *, page_title: str = "", source
         return []
     out: list[dict[str, Any]] = []
     seen: set[str] = set()
+    from app.services.resource_share_identity import sanitize_share_url
+
     for m in _RE0_SHARE_URL_RE.finditer(text):
-        raw_url = m.group(0).rstrip(".,);]}\"'\\")
+        raw_url = sanitize_share_url(m.group(0))
         if not raw_url:
             continue
         snippet = text[m.end() : min(len(text), m.end() + 80)]

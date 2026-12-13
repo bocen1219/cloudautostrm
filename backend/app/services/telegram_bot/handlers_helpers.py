@@ -509,7 +509,7 @@ def task_shareurl(shareurl: str, fid: str | None = None) -> str:
     target_fid = str(fid or "").strip()
     if not raw:
         return raw
-    if "yun.139.com" in raw or "caiyun.139.com" in raw:
+    if any(h in raw.lower() for h in ("yun.139.com", "caiyun.139.com", "mcloud.139.com")) or ("cloud.189.cn" in raw.lower() and ("#/t/" in raw or "#/s/" in raw)):
         head, sep, frag = raw.partition("#")
         if sep:
             frag_path, frag_query = (frag.split("?", 1) + [""])[:2]

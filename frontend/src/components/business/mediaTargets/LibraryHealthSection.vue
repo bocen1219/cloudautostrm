@@ -88,13 +88,7 @@ async function loadLatest() {
   try {
     data.value = await fetchLibraryHealthLatest(8)
     if (!scanRootTouched.value) {
-      const latestRoot = String(data.value?.latest?.root || '').trim()
-      const candidates = data.value?.available_roots || []
-      if (latestRoot && (candidates.length === 0 || candidates.includes(latestRoot))) {
-        scanRoot.value = latestRoot
-      } else {
-        scanRoot.value = '/'
-      }
+      scanRoot.value = '/'
     }
     scanning.value = Boolean(data.value.running)
     if (data.value.running && data.value.job_id) {

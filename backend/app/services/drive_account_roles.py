@@ -12,11 +12,13 @@ from sqlalchemy.orm import Session
 
 from app.core.errors import bad_request, conflict
 from app.core.playback_contract import (
+    CAS_BACKUP_SUPPORTED_DRIVES,
     CLOUD189_STORAGE_SPACES,
     DEFAULT_REPLICA_CACHE_DIR,
     DEFAULT_REPLICA_QUOTA_GB,
     DRIVE_ACCOUNT_ROLES,
     MASTER_PLAYBACK_POLICIES,
+    NON_INGEST_DRIVE_ROLES,
     OFFLOAD_MODES,
 )
 from app.extensions.runtime.adapter_registry import AdapterRegistry
@@ -122,6 +124,11 @@ def extract_account_role_fields(raw_config: dict[str, Any] | None) -> dict[str, 
     }
 
 
+def is_non_ingest_role(role: str | None) -> bool:
+    """判断账号角色是否禁止参与追剧选号与 STRM 生成（播放子号 / 纯秒传灾备盘）。"""
+    return str(role or "standalone").strip().lower() in NON_INGEST_DRIVE_ROLES
+
+
 def get_account_role(account: Any) -> str:
     """快速读取账号角色（兼容 ORM DriveAccount 与 AccountPlayMeta）。"""
     direct = getattr(account, "account_role", None)
@@ -173,8 +180,16 @@ def normalize_and_validate_role_config(
     raw_role = config.get("account_role")
     role = str(raw_role if raw_role not in (None, "") else "standalone").strip().lower()
     if role not in DRIVE_ACCOUNT_ROLES:
-        raise bad_request("VALIDATION_ERROR", f"不支持的账号角色：{raw_role}（仅支持 standalone/master/sub_player）")
+        raise bad_request("VALIDATION_ERROR", f"不支持的账号角色：{raw_role}（仅支持 standalone/master/sub_player/cas_backup）")
+    if dt == "openlist" and role != "standalone":
+        raise bad_request("OPENLIST_ROLE_FORBIDDEN", "OpenList 边缘网盘仅支持独立账号角色（禁止设为主号/子号/灾备盘）")
+    if role == "cas_backup" and dt not in CAS_BACKUP_SUPPORTED_DRIVES:
+        raise bad_request("VALIDATION_ERROR", f"当前网盘类型（{dt}）暂不支持作为纯秒传灾备盘角色")
     config["account_role"] = role
+    if role == "cas_backup":
+        for pkey in ("default_transfer_dir", "default_library_root", "lsdir_cache_path", "static_lsdir_cache_path", "strm_scan_path", "302_path"):
+            if pkey in config:
+                config[pkey] = ""
 
     raw_policy = config.get("master_playback_policy")
     policy = str(raw_policy if raw_policy not in (None, "") else "master_fallback_only").strip().lower()
@@ -294,7 +309,7 @@ def normalize_and_validate_role_config(
                 cur_id = cur_fields["master_account_id"] if cur_fields["account_role"] == "sub_player" else None
         config["master_account_id"] = mid
     else:
-        if role == "standalone" and db is not None and account_id is not None:
+        if role in ("standalone", "cas_backup") and db is not None and account_id is not None:
             bound_subs = list_bound_sub_players(db, int(account_id))
             if bound_subs:
                 names = "、".join(s.name for s in bound_subs[:5])
@@ -423,8 +438,8 @@ def prepare_atomic_master_promotion(
         )
     t_cfg = AdapterRegistry.parse_config_json(target.drive_type, target.config_json, target.cookie)
     t_role = extract_account_role_fields(t_cfg)["account_role"]
-    if t_role == "sub_player":
-        raise bad_request("VALIDATION_ERROR", f"目标账号「{target.name}」已是播放子号，不可升格为主号")
+    if t_role in NON_INGEST_DRIVE_ROLES:
+        raise bad_request("VALIDATION_ERROR", f"目标账号「{target.name}」为播放子号或纯秒传灾备盘，不可升格为主号")
     promoted: DriveAccount | None = None
     if t_role == "standalone":
         t_cfg["account_role"] = "master"
@@ -487,4 +502,29 @@ def build_role_invalidation_accounts(
                 "account_deleted": False,
             })
     return items
+
+
+def ensure_account_allows_ingest(
+    db: Session,
+    *,
+    account_name: str | None = None,
+    account: DriveAccount | None = None,
+    scene: str = "该功能",
+) -> None:
+    """统一拦截纯秒传灾备盘（cas_backup）与只读播放子号（sub_player）参与入库/监控/离线/同步源。"""
+    row = account
+    if row is None:
+        clean_name = str(account_name or "").strip()
+        if not clean_name:
+            return
+        row = db.execute(select(DriveAccount).where(DriveAccount.name == clean_name)).scalars().first()
+    if row is None:
+        return
+    role = get_account_role(row)
+    if is_non_ingest_role(role):
+        role_label = "纯秒传灾备盘" if role == "cas_backup" else "只读播放子号"
+        raise bad_request(
+            "DRIVE_ACCOUNT_ROLE_FORBIDDEN",
+            f"账号「{row.name}」为{role_label}，不可用于{scene}；如需启用请先在网盘账号页切换为主力盘",
+        )
 

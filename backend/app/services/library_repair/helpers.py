@@ -339,9 +339,14 @@ def _run_scoped_strm_scrape(
     return res
 
 
-def _refresh_emby_targets(db: Session, *, paths: list[str]) -> dict[str, Any]:
-    """v2.66.0: 严格按指定目录局部刷新外部媒体库（空路径跳过，严禁退化为全服 /Library/Refresh）。"""
+def _refresh_emby_targets(db: Session, *, paths: list[str], account_id: int | None = None) -> dict[str, Any]:
+    """v2.66.0 / v3.2.0-r16: 严格按指定目录局部刷新外部媒体库；云盘启用 STRM 时优先映射真实本地 STRM 相对目录，严禁退化为全服 /Library/Refresh。"""
     try:
+        from app.models.drive_account import DriveAccount
+        from app.services.dl302_strm_parts.media_refresh import (
+            refresh_media_for_strm_dirty_dirs,
+            resolve_strm_refresh_dir_for_cloud_path,
+        )
         from app.services.media_post.refresh import refresh_all_enabled
         from app.services.storage_mutation_bus import emit_simple_mutation
 
@@ -349,6 +354,24 @@ def _refresh_emby_targets(db: Session, *, paths: list[str]) -> dict[str, Any]:
         if not uniq_dirs:
             return {"ok": True, "skipped": True, "reason": "no_changed_dirs"}
         emit_simple_mutation(source="library_repair", ops=["rename"], paths=uniq_dirs, rebuild_strm=False, refresh_media=False)
+        if account_id and int(account_id) > 0:
+            acc_row = db.get(DriveAccount, int(account_id))
+            if acc_row is not None:
+                strm_root = ""
+                mapped_rels: list[str] = []
+                for raw_p in paths:
+                    mapped = resolve_strm_refresh_dir_for_cloud_path(db, account=acc_row, cloud_path=str(raw_p or ""))
+                    if mapped is not None:
+                        s_root, s_rel = mapped
+                        strm_root = strm_root or s_root
+                        if s_rel and s_rel not in mapped_rels:
+                            mapped_rels.append(s_rel)
+                if mapped_rels and strm_root:
+                    res = refresh_media_for_strm_dirty_dirs(
+                        db, root_dir=strm_root, changed_dirs=mapped_rels, trigger="library_repair"
+                    )
+                    db.commit()
+                    return res
         res = refresh_all_enabled(db, paths=uniq_dirs, trigger="library_repair")
         db.commit()
         return res

@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "cloudautostrm-api",
-    "version": "v3.0.0"
+    "version": "v3.2.0"
   },
   "paths": {
     "/api/auth/login-background": {
@@ -5597,7 +5597,16 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/DriveAccountOut"
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/DriveAccountOut"
+                    },
+                    {
+                      "type": "object",
+                      "additionalProperties": true
+                    }
+                  ],
+                  "title": "Response Post Account Auth Captcha Submit Api Drive Accounts Auth  Session Id  Captcha Post"
                 }
               }
             }
@@ -7648,6 +7657,87 @@
             }
           }
         ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/extensions/builtin-modules": {
+      "get": {
+        "tags": [
+          "plugins"
+        ],
+        "summary": "Get Builtin Extension Modules",
+        "description": "纯只读获取官方内建扩展模块状态（零写锁、按 RBAC 分区过滤）。",
+        "operationId": "get_builtin_extension_modules_api_extensions_builtin_modules_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ]
+      }
+    },
+    "/api/extensions/builtin-modules/{module_key}": {
+      "patch": {
+        "tags": [
+          "plugins"
+        ],
+        "summary": "Patch Builtin Extension Module",
+        "description": "启用或停用指定官方内建扩展模块，提交后热同步关联调度任务。",
+        "operationId": "patch_builtin_extension_module_api_extensions_builtin_modules__module_key__patch",
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "module_key",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Module Key"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BuiltinExtensionToggleIn"
+              }
+            }
+          }
+        },
         "responses": {
           "200": {
             "description": "Successful Response",
@@ -11790,6 +11880,7 @@
           "openlist"
         ],
         "summary": "Get Openlist Config",
+        "description": "纯只读查询 OpenList 配置（零隐式 INSERT/flush，支持 TASK_READ 或 SYNC_READ）。",
         "operationId": "get_openlist_config_api_openlist_config_get",
         "responses": {
           "200": {
@@ -11925,6 +12016,80 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/OpenListEscapeHatchTestOut"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ]
+      }
+    },
+    "/api/openlist/drive-plugin": {
+      "get": {
+        "tags": [
+          "openlist"
+        ],
+        "summary": "Get Openlist Drive Plugin",
+        "description": "v3.2.0：OpenList 边缘网盘驱动双轨状态（恒返 200；ENABLE_OPENLIST_DRIVE_PLUGIN=0 时零读库双 False）。",
+        "operationId": "get_openlist_drive_plugin_api_openlist_drive_plugin_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OpenListDrivePluginStatusOut"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ]
+      }
+    },
+    "/api/openlist/drive-plugin/list-mounts": {
+      "post": {
+        "tags": [
+          "openlist"
+        ],
+        "summary": "Post Openlist Drive Plugin List Mounts",
+        "description": "零长 DB 会话探测 OpenList 顶层挂载目录并执行 /dav/ 自挂载回环探针（插件未启用时返 404）。",
+        "operationId": "post_openlist_drive_plugin_list_mounts_api_openlist_drive_plugin_list_mounts_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/OpenListMountListIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OpenListMountListOut"
                 }
               }
             }
@@ -17825,7 +17990,7 @@
           "library-health"
         ],
         "summary": "Export Library Health Report",
-        "description": "导出全量媒体库健康明细（CSV UTF-8 BOM / JSON 附件下载）。",
+        "description": "导出全量媒体库健康明细（CSV UTF-8 BOM / JSON 附件下载，短会话零长事务阻塞）。",
         "operationId": "export_library_health_report_api_library_health_export_get",
         "security": [
           {
@@ -22822,6 +22987,270 @@
             }
           }
         }
+      }
+    },
+    "/api/monitor-organize/learned-aliases": {
+      "get": {
+        "tags": [
+          "monitor-organize"
+        ],
+        "summary": "Get Learned Aliases Endpoint",
+        "description": "纯只读返回 AI 自动沉淀本地别名词典与禁学名单。",
+        "operationId": "get_learned_aliases_endpoint_api_monitor_organize_learned_aliases_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ]
+      }
+    },
+    "/api/monitor-organize/learned-aliases/settings": {
+      "patch": {
+        "tags": [
+          "monitor-organize"
+        ],
+        "summary": "Update Learned Aliases Settings Endpoint",
+        "operationId": "update_learned_aliases_settings_endpoint_api_monitor_organize_learned_aliases_settings_patch",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LearnedAliasesSettingsIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ]
+      }
+    },
+    "/api/monitor-organize/learned-aliases/{alias_id}/promote": {
+      "post": {
+        "tags": [
+          "monitor-organize"
+        ],
+        "summary": "Promote Learned Alias Endpoint",
+        "operationId": "promote_learned_alias_endpoint_api_monitor_organize_learned_aliases__alias_id__promote_post",
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "alias_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Alias Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/monitor-organize/learned-aliases/{alias_id}": {
+      "delete": {
+        "tags": [
+          "monitor-organize"
+        ],
+        "summary": "Delete Learned Alias Endpoint",
+        "operationId": "delete_learned_alias_endpoint_api_monitor_organize_learned_aliases__alias_id__delete",
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "alias_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Alias Id"
+            }
+          },
+          {
+            "name": "block",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": true,
+              "title": "Block"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/monitor-organize/learned-aliases/unblock": {
+      "post": {
+        "tags": [
+          "monitor-organize"
+        ],
+        "summary": "Unblock Learned Alias Endpoint",
+        "operationId": "unblock_learned_alias_endpoint_api_monitor_organize_learned_aliases_unblock_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LearnedAliasUnblockIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ]
+      }
+    },
+    "/api/monitor-organize/learned-aliases/clear": {
+      "post": {
+        "tags": [
+          "monitor-organize"
+        ],
+        "summary": "Clear Learned Aliases Endpoint",
+        "operationId": "clear_learned_aliases_endpoint_api_monitor_organize_learned_aliases_clear_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/LearnedAliasesClearIn"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Payload"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ]
       }
     },
     "/api/media-organize/tmdb/tv/{tmdb_id}/episode-groups": {
@@ -30812,6 +31241,20 @@
         ],
         "title": "Body_upload_backup_zip_api_backup_upload_post"
       },
+      "BuiltinExtensionToggleIn": {
+        "properties": {
+          "enabled": {
+            "type": "boolean",
+            "title": "Enabled"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "enabled"
+        ],
+        "title": "BuiltinExtensionToggleIn"
+      },
       "CacheClearOut": {
         "properties": {
           "cleared": {
@@ -32402,6 +32845,16 @@
             "title": "Pan123 Transport",
             "default": "wan_proxy"
           },
+          "guangya_transport": {
+            "type": "string",
+            "enum": [
+              "auto",
+              "redirect",
+              "proxy"
+            ],
+            "title": "Guangya Transport",
+            "default": "auto"
+          },
           "quark_play_mode": {
             "type": "string",
             "enum": [
@@ -32854,6 +33307,22 @@
               }
             ],
             "title": "Pan123 Transport"
+          },
+          "guangya_transport": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "auto",
+                  "redirect",
+                  "proxy"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Guangya Transport"
           },
           "quark_play_mode": {
             "anyOf": [
@@ -33931,6 +34400,11 @@
             "type": "boolean",
             "title": "Is Default",
             "default": false
+          },
+          "account_role": {
+            "type": "string",
+            "title": "Account Role",
+            "default": "standalone"
           },
           "dl2_weight": {
             "type": "integer",
@@ -39731,6 +40205,11 @@
             "type": "array",
             "title": "Candidates"
           },
+          "learned_alias_hit": {
+            "type": "boolean",
+            "title": "Learned Alias Hit",
+            "default": false
+          },
           "cache": {
             "$ref": "#/components/schemas/IdentifyCacheMetaOut"
           }
@@ -40358,6 +40837,45 @@
         },
         "type": "object",
         "title": "KeywordSubPatchIn"
+      },
+      "LearnedAliasUnblockIn": {
+        "properties": {
+          "alias_key": {
+            "type": "string",
+            "maxLength": 120,
+            "minLength": 1,
+            "title": "Alias Key"
+          }
+        },
+        "type": "object",
+        "required": [
+          "alias_key"
+        ],
+        "title": "LearnedAliasUnblockIn"
+      },
+      "LearnedAliasesClearIn": {
+        "properties": {
+          "clear_blocked": {
+            "type": "boolean",
+            "title": "Clear Blocked",
+            "default": false
+          }
+        },
+        "type": "object",
+        "title": "LearnedAliasesClearIn"
+      },
+      "LearnedAliasesSettingsIn": {
+        "properties": {
+          "auto_learn_enabled": {
+            "type": "boolean",
+            "title": "Auto Learn Enabled"
+          }
+        },
+        "type": "object",
+        "required": [
+          "auto_learn_enabled"
+        ],
+        "title": "LearnedAliasesSettingsIn"
       },
       "LibraryDeleteIn": {
         "properties": {
@@ -44974,6 +45492,22 @@
         "type": "object",
         "title": "OpenListConfigUpdateIn"
       },
+      "OpenListDrivePluginStatusOut": {
+        "properties": {
+          "feature_enabled": {
+            "type": "boolean",
+            "title": "Feature Enabled",
+            "default": false
+          },
+          "plugin_enabled": {
+            "type": "boolean",
+            "title": "Plugin Enabled",
+            "default": false
+          }
+        },
+        "type": "object",
+        "title": "OpenListDrivePluginStatusOut"
+      },
       "OpenListEscapeHatchTestIn": {
         "properties": {
           "url": {
@@ -45078,6 +45612,93 @@
           "ok"
         ],
         "title": "OpenListMappingTestResultOut"
+      },
+      "OpenListMountItemOut": {
+        "properties": {
+          "path": {
+            "type": "string",
+            "title": "Path"
+          },
+          "name": {
+            "type": "string",
+            "title": "Name"
+          },
+          "native_drive_hint": {
+            "type": "boolean",
+            "title": "Native Drive Hint",
+            "default": false
+          }
+        },
+        "type": "object",
+        "required": [
+          "path",
+          "name"
+        ],
+        "title": "OpenListMountItemOut"
+      },
+      "OpenListMountListIn": {
+        "properties": {
+          "base_url": {
+            "type": "string",
+            "maxLength": 2048,
+            "title": "Base Url",
+            "default": ""
+          },
+          "token": {
+            "type": "string",
+            "maxLength": 4096,
+            "title": "Token",
+            "default": ""
+          },
+          "username": {
+            "type": "string",
+            "maxLength": 256,
+            "title": "Username",
+            "default": ""
+          },
+          "password": {
+            "type": "string",
+            "maxLength": 1024,
+            "title": "Password",
+            "default": ""
+          },
+          "account_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Account Id"
+          }
+        },
+        "type": "object",
+        "title": "OpenListMountListIn"
+      },
+      "OpenListMountListOut": {
+        "properties": {
+          "ok": {
+            "type": "boolean",
+            "title": "Ok",
+            "default": true
+          },
+          "base_url": {
+            "type": "string",
+            "title": "Base Url",
+            "default": ""
+          },
+          "mounts": {
+            "items": {
+              "$ref": "#/components/schemas/OpenListMountItemOut"
+            },
+            "type": "array",
+            "title": "Mounts"
+          }
+        },
+        "type": "object",
+        "title": "OpenListMountListOut"
       },
       "OperationLogAckIn": {
         "properties": {

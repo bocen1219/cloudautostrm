@@ -41,7 +41,7 @@ export function getStrmStrategyMeta(strategy: StrmStrategyKey, rawRootDir: strin
       label: '按账号分目录（推荐）',
       path: `${rootDir}/账号名/电影/片名.strm`,
       note: '多盘/多号/大库首选：各账号目录独立隔离，清理互不连坐，Emby 可按账号切换多版本。',
-      detail: '与「扁平合并」均内置文件 ID 防伪锚点秒开，播放选号精准不串号。',
+      detail: '',
     }
   }
   if (strategy === 'flat') {
@@ -49,7 +49,7 @@ export function getStrmStrategyMeta(strategy: StrmStrategyKey, rawRootDir: strin
       label: '扁平合并',
       path: `${rootDir}/电影/片名.strm`,
       note: '仅适合各盘片源不重叠、只想 Emby 挂单一根目录的场景：同名文件按账号优先级覆盖，任一网盘扫盘未完成时整库暂停孤儿清理。',
-      detail: '与「按账号分目录」均内置文件 ID 防伪锚点秒开，播放选号精准不串号。',
+      detail: '',
     }
   }
   return {

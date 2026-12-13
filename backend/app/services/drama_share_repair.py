@@ -116,7 +116,7 @@ def _latest_get(latest: Any, key: str) -> Any:
 def _rewrite_shareurl_with_fid(shareurl: str, fid: str | None) -> str:
     url = str(shareurl or "").strip()
     f = str(fid or "").strip()
-    if "yun.139.com" in url or "caiyun.139.com" in url:
+    if any(h in url.lower() for h in ("yun.139.com", "caiyun.139.com", "mcloud.139.com")) or ("cloud.189.cn" in url.lower() and ("#/t/" in url or "#/s/" in url)):
         parsed = urlsplit(url)
         if parsed.fragment:
             frag_path, frag_query = (parsed.fragment.split("?", 1) + [""])[:2]

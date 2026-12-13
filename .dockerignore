@@ -23,6 +23,7 @@ audit
 .git
 frontend/node_modules
 frontend/dist
+frontend/e2e
 dl302
 Dockerfiledev
 *.tar

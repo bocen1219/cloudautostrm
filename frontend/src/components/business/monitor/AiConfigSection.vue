@@ -274,7 +274,8 @@ async function runConnectionTest() {
       }
       toast.success(res.message)
     } else {
-      toast.error(res.message)
+      // 完整报错已在右侧测试结果卡片内联展示，Toast 仅给简短提示避免双份长文案堆叠
+      toast.error('AI 连通性测试失败，请查看右侧详情')
     }
   } catch (error) {
     toast.error(extractErrorMessage(error, 'AI 连通性测试失败'))
@@ -440,6 +441,9 @@ onMounted(() => {
               @change="form.model = ($event.target as HTMLSelectElement).value"
             >
               <option value="" disabled>从已拉取的 {{ fetchedModels.length }} 个模型中选择...</option>
+              <option v-if="form.model && !fetchedModels.includes(form.model)" :value="form.model">
+                当前填写：{{ form.model }}
+              </option>
               <option v-for="m in fetchedModels" :key="m" :value="m">{{ m }}</option>
             </select>
           </div>

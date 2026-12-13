@@ -205,7 +205,7 @@ def browse_drive_directory(db: Session, payload: DriveBrowseIn) -> DriveBrowseOu
     prof = get_drive_scan_profile(drive_type)
     paths: list[DriveBrowsePathOut] = []
     if dir_path in ("/", "0"):
-        pdir_fid = "0"
+        pdir_fid = str(prof.root_fid or "0")
     elif is_fid_mode:
         pdir_fid = dir_path
     else:

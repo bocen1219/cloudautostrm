@@ -33,6 +33,9 @@ from app.services import operation_logs
 from app.services.library_episode_dedup import (
     collect_library_existing_episodes,
     collect_library_existing_episodes_detailed,
+    collect_planned_video_archive_guard,
+    is_archive_covered_by_planned_videos,
+    is_archive_file,
     is_transfer_junk,
     should_skip_by_episode_dedup,
 )
@@ -45,12 +48,62 @@ _VIDEO_EXTS = _MP_VIDEO_EXTS | frozenset({".strm"})
 
 def _format_bytes_human(num_bytes: int | float) -> str:
     val = float(max(0, num_bytes))
-    units = ("B", "KiB", "MiB", "GiB", "TiB")
+    units = ("B", "KB", "MB", "GB", "TB")
     idx = 0
     while val >= 1024.0 and idx < len(units) - 1:
         val /= 1024.0
         idx += 1
+    if idx == 0:
+        return f"{int(val)} B"
     return f"{val:.2f} {units[idx]}"
+
+
+def _dedup_same_share_companion_archives(
+    to_transfer: list[dict[str, Any]],
+    skipped_items: list[dict[str, Any]],
+    *,
+    task_tmdb_title: str,
+    media_type: str,
+) -> tuple[list[dict[str, Any]], int, int]:
+    """剔除同分享已有待转存视频覆盖的重复压缩包同伴，返回 (过滤后列表, 减少字节数, 跳过条数)。"""
+    video_pairs = [
+        (str(it.get("name") or ""), str(it.get("rel_path") or ""))
+        for it in to_transfer
+        if it.get("is_video")
+    ]
+    if not video_pairs or not any(not it.get("is_video") and is_archive_file(str(it.get("name") or "")) for it in to_transfer):
+        return to_transfer, 0, 0
+    planned_keys, planned_stems = collect_planned_video_archive_guard(
+        video_pairs, task_tmdb_title=task_tmdb_title, media_type=media_type,
+    )
+    kept: list[dict[str, Any]] = []
+    removed_bytes = 0
+    removed_count = 0
+    for it in to_transfer:
+        name = str(it.get("name") or "")
+        if not it.get("is_video") and is_archive_covered_by_planned_videos(
+            name,
+            planned_keys=planned_keys,
+            planned_stems=planned_stems,
+            full_path=str(it.get("rel_path") or ""),
+            task_tmdb_title=task_tmdb_title,
+            media_type=media_type,
+        ):
+            sz = int(it.get("size") or 0)
+            removed_bytes += sz
+            removed_count += 1
+            skipped_items.append(
+                {
+                    "name": name,
+                    "size": sz,
+                    "reason": "同分享已包含对应视频文件，跳过重复压缩包",
+                    "category": "library_dedup",
+                    "action": "skip_existing",
+                }
+            )
+            continue
+        kept.append(it)
+    return kept, removed_bytes, removed_count
 
 
 def _resolve_account_remaining_space(
@@ -147,6 +200,11 @@ def _collect_share_files_readonly(
     risk_counter: list[int] | None = None,
 ) -> list[dict[str, Any]]:
     detail = adapter.get_detail(pwd_id, stoken, pdir_fid) or {}
+    if isinstance(detail, dict):
+        detail_code = detail.get("code")
+        if detail_code is not None and str(detail_code).strip() not in ("0", "200", ""):
+            err_msg = str(detail.get("message") or detail.get("msg") or detail.get("error") or f"code={detail_code}").strip()
+            raise bad_request("TASK_SHARE_TOKEN_FAILED", f"读取源分享文件列表失败：{err_msg}")
     detail_data = detail.get("data") if isinstance(detail, dict) else None
     if isinstance(detail_data, dict) and risk_counter is not None:
         rc = int(detail_data.get("risk_file_count") or 0)
@@ -233,7 +291,10 @@ def _build_zero_link_preview_payload(
     elif top_is_magnet:
         msg = f"零链接只读预演命中 {len(items_preview)} 条候选（首位为磁力离线源，正式运行时将走 115 磁力离线兜底，本次预演未创建离线任务）"
     else:
-        top_dt = items_preview[0].get("drive_type") or "网盘"
+        from app.services.organize_records_query import DRIVE_TYPE_LABELS
+
+        top_dt_raw = str(items_preview[0].get("drive_type") or "").strip().lower()
+        top_dt = DRIVE_TYPE_LABELS.get(top_dt_raw, top_dt_raw or "网盘")
         msg = f"零链接只读预演命中 {len(items_preview)} 条候选（优先 {top_dt} 分享源），正式运行时将自动校验并转存，本次预演 0 写库"
 
     return {
@@ -368,8 +429,10 @@ def _preload_link_plan_db_context(
     """Phase 1 纯 DB 读取：一次性装配账号管理器、TMDB 缓存、库内已存集、画质策略与魔法正则，供无 DB 外网阶段复用。"""
     from app.models.tmdb_media_cache import TMDBMediaCache
     from app.services import system_settings as _tp_sys_settings
+    from app.services.drama_episode_slot import read_allow_hdr_variants_coexist
     from app.services.drama_quality_policy import normalize_quality_state, resolve_effective_quality_policy
     from app.services.magic_regex import get_enabled_magic_regex_map
+    from app.services.monitor_organize.identify_words import get_global_identify_words
     from app.services.system_settings import get_drama_quality_policy
 
     account_name = str(getattr(task, "account_name", "") or "").strip() or None
@@ -473,7 +536,51 @@ def _preload_link_plan_db_context(
         "magic_regex_map": magic_regex_map,
         "variety_mode_default": variety_mode_default,
         "fallback_remaining_bytes": fallback_remaining_bytes,
+        "allow_hdr_variants_coexist": read_allow_hdr_variants_coexist(db),
+        "global_words": get_global_identify_words(db),
     }
+
+
+def _dest_exists_or_slot_hit(
+    mr: MagicRename,
+    *,
+    origin_name: str,
+    target_name: str,
+    dest_names: list[str],
+    ignore_ext: bool,
+    is_video: bool,
+    rel_dir_hint: str,
+    full_path: str,
+    task_title: str,
+    media_type: str,
+    allow_hdr: bool,
+    global_words: Any = None,
+) -> str | None:
+    if mr.is_exists(target_name, dest_names, ignore_ext):
+        return "目标目录已存在同名文件"
+    if is_video and dest_names:
+        from app.services.drama_episode_slot import find_dest_slot_collision
+
+        hit, slot = find_dest_slot_collision(
+            origin_name, target_name, dest_file_list=dest_names,
+            parent_dir=rel_dir_hint, full_path=full_path,
+            task_tmdb_title=task_title, media_type=media_type,
+            allow_hdr_variants_coexist=allow_hdr,
+            global_words=global_words,
+        )
+        if hit is not None:
+            return f"目标目录已存在同集（异名/跨格式命中 {slot.ep_key or hit.get('file_name', '')}）"
+    return None
+
+
+def _compute_preview_same_stem_preserve(savepath: str, target_name: str, rt: Any) -> bool:
+    if rt is None or not getattr(rt, "full_path", None) or not target_name:
+        return False
+    from app.services.drama_episode_slot import classify_upgrade_strm_relation
+
+    base = "/" + str(savepath or "").strip().replace("\\", "/").strip("/")
+    planned = f"{base.rstrip('/')}/{target_name}" if base != "/" else f"/{target_name}"
+    return classify_upgrade_strm_relation(str(rt.full_path), planned) in ("exact_same_path", "same_strm_stem")
 
 
 def plan_drama_task_transfer(
@@ -567,6 +674,8 @@ def plan_drama_task_transfer(
     magic_regex_map = db_ctx["magic_regex_map"]
     variety_mode_default = db_ctx["variety_mode_default"]
     fallback_remaining_bytes = db_ctx["fallback_remaining_bytes"]
+    allow_hdr_coexist = bool(db_ctx.get("allow_hdr_variants_coexist", False))
+    from app.services.drama_episode_slot import lookup_existing_metas_unified
 
     if mgr is not None:
         mgr.init_for_tasks([task_spec])
@@ -689,9 +798,9 @@ def plan_drama_task_transfer(
             skipped_filter += 1
             skipped_items.append({"name": name, "size": size, "reason": "未命中筛选正则", "category": "filter", "action": "skip_filter"})
             continue
-        if is_transfer_junk(name, allow_archives=allow_archives):
+        if is_transfer_junk(name, allow_archives=allow_archives, file_size=size):
             skipped_junk += 1
-            skipped_items.append({"name": name, "size": size, "reason": "过滤非媒体/归档垃圾文件", "category": "junk", "action": "skip_junk"})
+            skipped_items.append({"name": name, "size": size, "reason": "过滤非媒体/归档/引流广告文件", "category": "junk", "action": "skip_junk"})
             continue
         if task_exclude_kws:
             hit_ex_kw = match_exclude_keyword(name, task_exclude_kws)
@@ -731,29 +840,22 @@ def plan_drama_task_transfer(
         if is_video and upgrade_policy_active and existing_detailed:
             if only_after_int is not None or only_after_season_int is not None:
                 skip_after, after_reason = should_skip_by_episode_dedup(
-                    name,
-                    existing_keys=set(),
-                    only_after_episode=only_after_int,
-                    only_after_season=only_after_season_int,
-                    file_size=size,
-                    task_tmdb_id=task_tmdb_id,
-                    media_type=task_media_type,
-                    taskname=taskname_str,
+                    name, existing_keys=set(), only_after_episode=only_after_int,
+                    only_after_season=only_after_season_int, file_size=size,
+                    task_tmdb_id=task_tmdb_id, media_type=task_media_type, taskname=taskname_str,
+                    full_path=str(f.get("rel_path") or ""), task_tmdb_title=tmdb_series_title or taskname_str,
                 )
                 if skip_after:
                     skipped_library += 1
-                    skipped_items.append(
-                        {
-                            "name": name,
-                            "size": size,
-                            "reason": after_reason or "集号小于设定起点",
-                            "category": "library_dedup",
-                            "action": "skip_existing",
-                        }
-                    )
+                    skipped_items.append({"name": name, "size": size, "reason": after_reason or "集号小于设定起点", "category": "library_dedup", "action": "skip_existing"})
                     continue
             ep_key = derive_episode_key(name, media_type=eff_media_type, taskname=taskname_str)
-            ep_existing_metas = existing_detailed.get(ep_key) or []
+            ep_existing_metas = lookup_existing_metas_unified(
+                existing_detailed, origin_name=name, target_name=target_name,
+                parent_dir=rel_dir_hint, full_path=str(f.get("rel_path") or ""),
+                task_tmdb_title=tmdb_series_title or taskname_str, media_type=eff_media_type,
+                allow_hdr_variants_coexist=allow_hdr_coexist, global_words=db_ctx.get("global_words"),
+            )
             if ep_existing_metas:
                 if mr.is_exists(name, dest_names, ignore_ext):
                     skipped_dest += 1
@@ -817,30 +919,24 @@ def plan_drama_task_transfer(
 
         if dedup_enabled or only_after_int is not None or only_after_season_int is not None:
             skip_ep, reason = should_skip_by_episode_dedup(
-                name,
-                existing_keys=existing_keys if dedup_enabled else set(),
-                only_after_episode=only_after_int,
-                only_after_season=only_after_season_int,
-                file_size=size,
-                task_tmdb_id=task_tmdb_id,
-                media_type=task_media_type,
-                taskname=taskname_str,
+                name, existing_keys=existing_keys if dedup_enabled else set(),
+                only_after_episode=only_after_int, only_after_season=only_after_season_int,
+                file_size=size, task_tmdb_id=task_tmdb_id, media_type=task_media_type, taskname=taskname_str,
+                full_path=str(f.get("rel_path") or ""), task_tmdb_title=tmdb_series_title or taskname_str,
             )
             if skip_ep:
                 skipped_library += 1
-                skipped_items.append(
-                    {
-                        "name": name,
-                        "size": size,
-                        "reason": reason or "目标媒体库已存在",
-                        "category": "library_dedup",
-                        "action": "skip_existing",
-                    }
-                )
+                skipped_items.append({"name": name, "size": size, "reason": reason or "目标媒体库已存在", "category": "library_dedup", "action": "skip_existing"})
                 continue
-        if mr.is_exists(target_name, dest_names, ignore_ext):
+        dest_hit_reason = _dest_exists_or_slot_hit(
+            mr, origin_name=name, target_name=target_name, dest_names=dest_names, ignore_ext=ignore_ext,
+            is_video=is_video, rel_dir_hint=rel_dir_hint, full_path=str(f.get("rel_path") or ""),
+            task_title=tmdb_series_title or taskname_str, media_type=eff_media_type, allow_hdr=allow_hdr_coexist,
+            global_words=db_ctx.get("global_words"),
+        )
+        if dest_hit_reason:
             skipped_dest += 1
-            skipped_items.append({"name": name, "size": size, "reason": "目标目录已存在同名文件", "category": "dest_exists", "action": "skip_existing"})
+            skipped_items.append({"name": name, "size": size, "reason": dest_hit_reason, "category": "dest_exists", "action": "skip_existing"})
             continue
         if is_video and effective_quality_policy.enabled:
             q_dec = evaluate_episode_quality_decision(
@@ -974,7 +1070,28 @@ def plan_drama_task_transfer(
                     rt = winner_dec.replace_target
                     item_payload["replace_old_name"] = rt.file_name if rt is not None else None
                     item_payload["replace_old_quality"] = rt.quality_label if rt is not None else None
+                    item_payload["same_stem_preserve_progress"] = _compute_preview_same_stem_preserve(
+                        str(getattr(task, "savepath", "") or ""), w_target, rt
+                    )
                 to_transfer.append(item_payload)
+
+    to_transfer, dup_arc_bytes, dup_arc_count = _dedup_same_share_companion_archives(
+        to_transfer,
+        skipped_items,
+        task_tmdb_title=tmdb_series_title or taskname_str,
+        media_type=eff_media_type,
+    )
+    if dup_arc_count:
+        transfer_bytes = max(0, transfer_bytes - dup_arc_bytes)
+        skipped_library += dup_arc_count
+
+    if to_transfer or skipped_items:
+        from natsort import natsorted
+
+        if to_transfer:
+            to_transfer = natsorted(to_transfer, key=lambda it: str(it.get("rel_path") or it.get("name") or ""))
+        if skipped_items:
+            skipped_items = natsorted(skipped_items, key=lambda it: str(it.get("name") or ""))
 
     transfer_ep_keys = {str(it.get("ep_key")) for it in to_transfer if it.get("ep_key")}
     if transfer_ep_keys and waiting_items:
@@ -1012,7 +1129,7 @@ def plan_drama_task_transfer(
         upgrade_note = f"（含洗版升级 {upgrade_count}）" if upgrade_count else ""
         message = (
             f"预演完成：源分享 {len(share_files)} 个文件 → 将转存 {len(to_transfer)} 个{upgrade_note}"
-            f"（约 {round(transfer_bytes / (1024 ** 3), 2)} GiB），跳过 {len(skipped_items)} 个"
+            f"（约 {_format_bytes_human(transfer_bytes)}），跳过 {len(skipped_items)} 个"
             f"（库内已入库 {skipped_library} / 过滤非媒体归档 {skipped_junk} / 目标已存在 {skipped_dest} / 规则过滤 {skipped_filter}{wait_note}{qual_note}）"
         )
 

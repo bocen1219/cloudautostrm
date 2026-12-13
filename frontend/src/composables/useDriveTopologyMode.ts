@@ -11,15 +11,18 @@ export interface DriveTopologySnapshot {
   singleStorageAccount: DriveAccountItem | null
   enabledDriveTypes: string[]
   has123Account: boolean
+  hasQuarkAccount: boolean
+  hasGuangyaAccount: boolean
   hasNonStandaloneRole: boolean
 }
 
 export function computeDriveTopology(accounts: DriveAccountItem[] | null | undefined): DriveTopologySnapshot {
   const list = Array.isArray(accounts) ? accounts : []
   const enabledAccounts = list.filter((acc) => Boolean(acc?.enabled))
-  const enabledStorageAccounts = enabledAccounts.filter(
-    (acc) => String(acc.account_role || 'standalone').trim().toLowerCase() !== 'sub_player',
-  )
+  const enabledStorageAccounts = enabledAccounts.filter((acc) => {
+    const r = String(acc.account_role || 'standalone').trim().toLowerCase()
+    return r !== 'sub_player' && r !== 'cas_backup'
+  })
   const driveTypeSet = new Set(
     enabledAccounts
       .map((acc) => String(acc.drive_type || '').trim().toLowerCase())
@@ -27,6 +30,11 @@ export function computeDriveTopology(accounts: DriveAccountItem[] | null | undef
   )
   const enabledDriveTypes = Array.from(driveTypeSet)
   const has123Account = list.some((acc) => String(acc?.drive_type || '').trim().toLowerCase() === '123pan')
+  const hasQuarkAccount = list.some((acc) => {
+    const dt = String(acc?.drive_type || '').trim().toLowerCase()
+    return dt === 'quark' || dt === 'uc'
+  })
+  const hasGuangyaAccount = list.some((acc) => String(acc?.drive_type || '').trim().toLowerCase() === 'guangya')
   const hasNonStandaloneRole = enabledAccounts.some(
     (acc) => String(acc.account_role || 'standalone').trim().toLowerCase() !== 'standalone',
   )
@@ -49,6 +57,8 @@ export function computeDriveTopology(accounts: DriveAccountItem[] | null | undef
     singleStorageAccount: enabledStorageAccounts.length === 1 ? enabledStorageAccounts[0] : null,
     enabledDriveTypes,
     has123Account,
+    hasQuarkAccount,
+    hasGuangyaAccount,
     hasNonStandaloneRole,
   }
 }
@@ -66,6 +76,8 @@ export function useDriveTopologyMode() {
     singleStorageAccount: computed(() => snapshot.value.singleStorageAccount),
     enabledDriveTypes: computed(() => snapshot.value.enabledDriveTypes),
     has123Account: computed(() => snapshot.value.has123Account),
+    hasQuarkAccount: computed(() => snapshot.value.hasQuarkAccount),
+    hasGuangyaAccount: computed(() => snapshot.value.hasGuangyaAccount),
     hasNonStandaloneRole: computed(() => snapshot.value.hasNonStandaloneRole),
   }
 }

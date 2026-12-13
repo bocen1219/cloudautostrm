@@ -21,6 +21,13 @@ if [ "$#" -lt 1 ] || [ -z "${1:-}" ]; then
 fi
 
 TARGET_TAG="$1"
+case "$TARGET_TAG" in
+  beta|rc)
+    echo "[FATAL] deploy.sh 仅用于本地构建并断言 APP_VERSION == 目标版本，不支持浮动内测标签 ${TARGET_TAG}。" >&2
+    echo "[HINT] 测试机拉取内测镜像请执行：CLOUDAUTOSTRM_IMAGE=ghcr.io/hufangchao123/cloudautostrm:beta docker compose pull && CLOUDAUTOSTRM_IMAGE=ghcr.io/hufangchao123/cloudautostrm:beta docker compose up -d" >&2
+    exit 2
+    ;;
+esac
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 IMAGE_NAME="${IMAGE_NAME:-cloudautostrm}"
 COMPOSE_FILE="${COMPOSE_FILE:-cloudautostrm.compose.yaml}"
@@ -60,13 +67,24 @@ if [ "$ACTUAL_VERSION" != "$TARGET_TAG" ]; then
 fi
 echo "    校验通过: APP_VERSION=${ACTUAL_VERSION}"
 
-# 确保 :latest 同步指向刚校验通过的目标镜像，防止 compose 引用 :latest 启动旧镜像
-if [ "$TARGET_TAG" != "latest" ]; then
-  $SUDO docker tag "${IMAGE_NAME}:${TARGET_TAG}" "${IMAGE_NAME}:latest"
-fi
+# 确保 :latest 同步指向刚校验通过的稳定版镜像，防止 compose 引用 :latest 启动旧镜像
+# REL-INV-1：预发布 Tag（-beta / -rc）严禁覆盖本地 :latest，改为显式以 CLOUDAUTOSTRM_IMAGE 启动本次内测镜像
+COMPOSE_IMAGE_ENV=""
+case "$TARGET_TAG" in
+  latest) ;;
+  *-beta*|*-rc*)
+    echo "    预发布 Tag ${TARGET_TAG}：不覆盖本地 ${IMAGE_NAME}:latest，本次以 CLOUDAUTOSTRM_IMAGE=${IMAGE_NAME}:${TARGET_TAG} 启动"
+    echo "    [提示] 仅测试机拉取 GHCR 内测镜像可直接执行：CLOUDAUTOSTRM_IMAGE=ghcr.io/hufangchao123/cloudautostrm:beta docker compose pull"
+    COMPOSE_IMAGE_ENV="CLOUDAUTOSTRM_IMAGE=${IMAGE_NAME}:${TARGET_TAG}"
+    ;;
+  *)
+    $SUDO docker tag "${IMAGE_NAME}:${TARGET_TAG}" "${IMAGE_NAME}:latest"
+    ;;
+esac
 
 echo "==> [3/4] 重建并启动容器（compose: ${COMPOSE_FILE}）"
-$SUDO docker compose -f "$COMPOSE_FILE" up -d --force-recreate
+# shellcheck disable=SC2086
+$SUDO env $COMPOSE_IMAGE_ENV docker compose -f "$COMPOSE_FILE" up -d --force-recreate
 
 echo "==> [4/4] 轮询健康检查 ${HEALTH_URL}，等待 build_tag == ${TARGET_TAG}（超时 ${HEALTH_TIMEOUT}s）"
 DEADLINE=$(( $(date +%s) + HEALTH_TIMEOUT ))

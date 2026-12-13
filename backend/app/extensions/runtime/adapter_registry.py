@@ -16,7 +16,7 @@ class AdapterRegistry:
 
     @staticmethod
     def _adapter_class(drive_type: str):
-        return AdapterFactory.ADAPTER_MAP.get(drive_type)
+        return AdapterFactory.get_adapter_class(drive_type, include_plugins=True)
 
     @classmethod
     def get_drive_type_meta(cls, drive_type: str) -> dict[str, Any]:
@@ -39,11 +39,11 @@ class AdapterRegistry:
         }
 
     @staticmethod
-    def supported_drive_types() -> list[dict[str, Any]]:
-        return [
-            AdapterRegistry.get_drive_type_meta(key)
-            for key in AdapterFactory.ADAPTER_MAP.keys()
-        ]
+    def supported_drive_types(*, include_openlist_plugin: bool = False) -> list[dict[str, Any]]:
+        keys = list(AdapterFactory.ADAPTER_MAP.keys())
+        if include_openlist_plugin and "openlist" in AdapterFactory.PLUGIN_ADAPTER_MAP:
+            keys.append("openlist")
+        return [AdapterRegistry.get_drive_type_meta(key) for key in keys]
 
     @staticmethod
     def detect_drive_type(url: str) -> str | None:
@@ -69,6 +69,10 @@ class AdapterRegistry:
         "dl2_max_qps",
         "dl2_daily_redirect_limit",
         "account_group",
+        "base_url",
+        "mount_whitelist",
+        "transport_mode",
+        "link_ttl_sec",
     }
     _ALT_CREDENTIAL_KEYS = (
         "refresh_token",

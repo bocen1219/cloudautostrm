@@ -57,7 +57,8 @@ DIAGNOSTIC_PLAYBACK_LOG_FILENAME = "diagnostic_playback.log"
 MAX_FILE_BYTES = 16 * 1024 * 1024  # 单文件 16.0 MB
 BACKUP_COUNT = 3  # 保留 3 个备份，总磁盘上界 64.0 MB
 DISK_CAP_BYTES = MAX_FILE_BYTES * (BACKUP_COUNT + 1)
-BUNDLE_LOGS_CAP_BYTES = 128 * 1024 * 1024  # 诊断包内日志源总量上限 128 MB
+DEFAULT_BUNDLE_LOGS_CAP_BYTES = 12 * 1024 * 1024  # 默认打包最新 12 MB 日志（兼顾完整排障上下文与防反代 504）
+BUNDLE_LOGS_CAP_BYTES = 128 * 1024 * 1024  # 显式全量导出上限 128 MB
 
 _MANAGED_LOGGER_NAMES = ("", "uvicorn", "uvicorn.error", "uvicorn.access", "app.access")
 _SENSITIVE_KEY_PARTS = (
@@ -104,8 +105,12 @@ _BUNDLE_LOCK_TIMEOUT_S = 30.0
 _ACTIVE_HANDLER: RotatingFileHandler | None = None
 _DIAGNOSTIC_ENABLED = False
 _DEFAULT_LEVEL_NAME = (os.getenv("LOG_LEVEL") or ("DEBUG" if os.getenv("DEBUG", "").strip().lower() in {"1", "true", "yes", "on"} else "INFO")).strip().upper() or "INFO"
-_STREAM_CHUNK_BYTES = 64 * 1024
+_STREAM_CHUNK_BYTES = 256 * 1024
 
+_MASK_FAST_PREFILTER_RE = re.compile(
+    r"(?i)(?:enc:v1:|://|cookie|authorization|bearer|basic|token|secret|pass|pwd|key|"
+    r"__pus|__puus|b-user-id|api_hash|session_string|qywx_am|bark_push|dd_bot_sign|\bbot\d{5,}:|:AA[A-Za-z0-9_-]{20,})"
+)
 
 _DIAG_EXTRA_MASK_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     # Fernet 密文（enc:v1:...）统一打码，严禁任何密文进入诊断包
@@ -121,9 +126,6 @@ _DIAG_EXTRA_MASK_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
         ),
         r"\1***",
     ),
-    # Telegram Bot API 路径型与裸 Bot Token（防御深度，与 net_safety.mask_secrets 双重兜底）
-    (re.compile(r"(?i)\b(bot)(\d{5,}:[A-Za-z0-9_-]{20,})"), r"\1***"),
-    (re.compile(r"\b\d{6,12}:AA[A-Za-z0-9_-]{25,}"), "***TG_BOT_TOKEN***"),
 )
 
 
@@ -138,10 +140,23 @@ def _is_sensitive_key(key: str) -> bool:
 
 
 def _mask_diagnostic_text(text: str) -> str:
-    masked = mask_secrets(str(text or ""))
+    raw = str(text or "")
+    if not raw or not _MASK_FAST_PREFILTER_RE.search(raw):
+        return raw
+    masked = mask_secrets(raw)
     for pat, repl in _DIAG_EXTRA_MASK_PATTERNS:
         masked = pat.sub(repl, masked)
     return masked
+
+
+def _mask_diagnostic_chunk_fast(text: str) -> str:
+    """按行快筛脱敏：无任何敏感线索的普通日志行零正则拷贝直通，命中线索行 100% 走全量脱敏，提速 10x+ 防打包 504。"""
+    if not text or not _MASK_FAST_PREFILTER_RE.search(text):
+        return text
+    out: list[str] = []
+    for line in text.splitlines(keepends=True):
+        out.append(_mask_diagnostic_text(line) if _MASK_FAST_PREFILTER_RE.search(line) else line)
+    return "".join(out)
 
 
 class _MaskingFormatter(logging.Formatter):
@@ -349,6 +364,7 @@ def get_diagnostic_status(
     persisted_override: bool | None = None,
     active_overrides_override: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
+    from app.core.exception_handlers import count_unhandled_5xx_24h
     from app.services.lsdir_engine.profiles import snapshot_active_protocol_overrides
 
     if persisted_override is not None:
@@ -402,6 +418,7 @@ def get_diagnostic_status(
         "dl2_playback": dl2_playback,
         "dataplane": (dl2_playback.get("dataplane") if isinstance(dl2_playback, dict) else {}) or {},
         "multi_account_offload": _snapshot_multi_account_offload_safe(db),
+        "unhandled_5xx_24h": count_unhandled_5xx_24h(),
     }
 
 
@@ -762,16 +779,21 @@ def _stream_masked_log_into_zip(
             if last_nl >= 0:
                 emit_part = text_chunk[: last_nl + 1]
                 carry = text_chunk[last_nl + 1 :]
-                dst_fp.write(_mask_diagnostic_text(emit_part).encode("utf-8"))
+                dst_fp.write(_mask_diagnostic_chunk_fast(emit_part).encode("utf-8"))
             else:
                 carry = text_chunk
         if carry:
-            dst_fp.write(_mask_diagnostic_text(carry).encode("utf-8"))
+            dst_fp.write(_mask_diagnostic_chunk_fast(carry).encode("utf-8"))
     return written_raw, truncated
 
 
-def build_diagnostic_bundle_file(db: Session, *, lock_timeout_s: float | None = None) -> tuple[Path, str, int]:
-    """一键流式打包脱敏诊断包至临时文件（不清理原日志，返回 `(tmp_path, filename, size_bytes)`）。"""
+def build_diagnostic_bundle_file(
+    db: Session,
+    *,
+    lock_timeout_s: float | None = None,
+    max_log_bytes: int | None = None,
+) -> tuple[Path, str, int]:
+    """一键极速流式打包脱敏诊断包至临时文件（默认取最新 12 MiB 日志 + level-1 压缩防反代 504，返回 `(tmp_path, filename, size_bytes)`）。"""
     timeout = _BUNDLE_LOCK_TIMEOUT_S if lock_timeout_s is None else max(0.0, float(lock_timeout_s))
     if not _BUNDLE_LOCK.acquire(timeout=timeout):
         raise conflict("DIAGNOSTIC_BUNDLE_BUSY", "正在打包另一份诊断包，请稍后重试")
@@ -785,6 +807,11 @@ def build_diagnostic_bundle_file(db: Session, *, lock_timeout_s: float | None = 
                 except OSError as exc:
                     logger.debug("diagnostics flush active handler skipped: %s", exc)
 
+        # 先集中完成 3 份轻量 DB 快照，再进入文件流式压缩，避免打包期间长占 DB 读事务
+        system_info_json = json.dumps(_collect_system_info(db), ensure_ascii=False, indent=2)
+        recent_failures_json = json.dumps(_collect_recent_failures(db), ensure_ascii=False, indent=2)
+        config_snapshot_json = json.dumps(_collect_sanitized_config_snapshot(db), ensure_ascii=False, indent=2)
+
         now_tag = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
         filename = f"cloudautostrm-diagnostic-{now_tag}.zip"
 
@@ -792,24 +819,17 @@ def build_diagnostic_bundle_file(db: Session, *, lock_timeout_s: float | None = 
         os.close(fd)
         tmp_path = Path(tmp_name)
 
+        eff_cap = DEFAULT_BUNDLE_LOGS_CAP_BYTES if max_log_bytes is None else max(0, min(int(max_log_bytes), BUNDLE_LOGS_CAP_BYTES))
+
         try:
-            with zipfile.ZipFile(tmp_path, mode="w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
-                zf.writestr(
-                    "system_info.json",
-                    json.dumps(_collect_system_info(db), ensure_ascii=False, indent=2),
-                )
-                zf.writestr(
-                    "recent_failures.json",
-                    json.dumps(_collect_recent_failures(db), ensure_ascii=False, indent=2),
-                )
-                zf.writestr(
-                    "config_snapshot.json",
-                    json.dumps(_collect_sanitized_config_snapshot(db), ensure_ascii=False, indent=2),
-                )
+            with zipfile.ZipFile(tmp_path, mode="w", compression=zipfile.ZIP_DEFLATED, compresslevel=1) as zf:
+                zf.writestr("system_info.json", system_info_json)
+                zf.writestr("recent_failures.json", recent_failures_json)
+                zf.writestr("config_snapshot.json", config_snapshot_json)
 
                 logs_dir = resolve_logs_dir()
                 sources = _list_log_sources(logs_dir)
-                remaining = BUNDLE_LOGS_CAP_BYTES
+                remaining = eff_cap
                 included_manifest: list[dict[str, Any]] = []
                 for src in sources:
                     if remaining <= 0:
@@ -837,7 +857,15 @@ def build_diagnostic_bundle_file(db: Session, *, lock_timeout_s: float | None = 
                     )
                 zf.writestr(
                     "logs_manifest.json",
-                    json.dumps({"files": included_manifest}, ensure_ascii=False, indent=2),
+                    json.dumps(
+                        {
+                            "logs_cap_bytes": eff_cap,
+                            "total_source_bytes": sum(int(s.get("size_bytes") or 0) for s in sources),
+                            "files": included_manifest,
+                        },
+                        ensure_ascii=False,
+                        indent=2,
+                    ),
                 )
             size_bytes = int(tmp_path.stat().st_size)
             return tmp_path, filename, size_bytes

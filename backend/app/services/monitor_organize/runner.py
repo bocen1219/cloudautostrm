@@ -754,19 +754,10 @@ def apply_item_override(
 ) -> MonitorOrganizePlanItem:
     """对单条计划项应用人工修正并落库到 monitor_organize_overrides，立即重算目标路径。"""
     fields = provided_fields if provided_fields is not None else {
-        k
-        for k, v in (
-            ("media_type", media_type),
-            ("title", title),
-            ("year", year),
-            ("season", season),
-            ("episode", episode),
-            ("tmdb_id", tmdb_id),
-            ("category", category),
-            ("skip", skip),
-            ("note", note),
-        )
-        if v is not None
+        k for k, v in (
+            ("media_type", media_type), ("title", title), ("year", year), ("season", season), ("episode", episode),
+            ("tmdb_id", tmdb_id), ("category", category), ("skip", skip), ("note", note),
+        ) if v is not None
     }
 
     override = db.scalars(
@@ -843,14 +834,12 @@ def apply_item_override(
     target_root = (task.target_root or "").strip() or (source.dir_path if source else "")
     apply_root = (source.dir_path if source else target_root) if action_type == "rename" else target_root
 
-    item.media_type = eff_media_type or item.media_type
-    item.title = (override.title or item.title or "")[:500]
-    item.year = override.year
-    item.season = override.season
-    item.episode = override.episode
-    item.tmdb_id = override.tmdb_id
-    item.identify_stage = "manual"
-    item.is_override = True
+    prev_tmdb_id, prev_title = item.tmdb_id, item.title
+    item.media_type, item.title, item.year, item.season, item.episode, item.tmdb_id = eff_media_type or item.media_type, (override.title or item.title or "")[:500], override.year, override.season, override.episode, override.tmdb_id
+    item.identify_stage, item.is_override = "manual", True
+    if "tmdb_id" in fields and not override.skip:
+        from app.services.monitor_organize.learned_aliases import reconcile_learned_alias_on_manual_rematch
+        reconcile_learned_alias_on_manual_rematch(db, file_name=str(item.origin_name or ""), parent_dir=(str(item.origin_path or "").rsplit("/", 1)[0] if "/" in str(item.origin_path or "") else ""), old_tmdb_id=prev_tmdb_id, old_title=prev_title, new_tmdb_id=override.tmdb_id, new_media_type=eff_media_type, new_title=override.title, new_year=override.year)
 
     if override.skip:
         item.action = "skip"
@@ -1130,7 +1119,8 @@ def load_context(
     if task_mode:
         if task_mode in episode_seq.VARIETY_EPISODE_MODES:
             variety_episode_mode = task_mode
-            mode_log = f"综艺集号策略：{task_mode}（任务级覆盖）"
+            mode_label = {"slot": "Emby 槽位编号", "tmdb_season": "TMDB 全季对齐", "per_file": "每文件顺延", "per_period": "每期同号"}.get(task_mode, task_mode)
+            mode_log = f"综艺集号策略：{mode_label}（任务级覆盖）"
         else:
             mode_log = f"综艺集号策略：任务配置 {task_mode!r} 非法，已回落全局 {variety_episode_mode}"
 
@@ -1500,11 +1490,7 @@ def _is_stop_requested_throttled(
 
 
 def _build_identify_stage_callables(
-    db: Session,
-    *,
-    use_parallel: bool,
-    global_words: list[dict[str, Any]],
-    skip_ai_fids: set[str] | None = None,
+    db: Session, *, use_parallel: bool, global_words: list[dict[str, Any]], skip_ai_fids: set[str] | None = None, persist_learned: bool = False,
 ) -> tuple[Any, Any]:
     override_details_cache: dict[tuple[str, int], dict[str, Any] | None] = {}
     override_details_lock = threading.Lock()
@@ -1517,7 +1503,7 @@ def _build_identify_stage_callables(
                 kw["ai_enabled"] = False
             with worker_session_factory() as wdb:
                 try:
-                    res = identify.identify_file(wdb, global_words=global_words, **kw)
+                    res = identify.identify_file(wdb, global_words=global_words, persist_learned=persist_learned, **kw)
                     try:
                         wdb.commit()
                     except Exception as commit_exc:
@@ -1570,7 +1556,7 @@ def _build_identify_stage_callables(
     def _identify_serial(**kw: Any) -> Any:
         if skip_ai_fids and str(kw.get("current_fid") or "") in skip_ai_fids:
             kw["ai_enabled"] = False
-        return identify.identify_file(db, global_words=global_words, **kw)
+        return identify.identify_file(db, global_words=global_words, persist_learned=persist_learned, **kw)
 
     def _fetch_override_serial(
         *, media_type: str | None = None, tmdb_id: int | None = None
@@ -1638,7 +1624,8 @@ def _run_scan_and_plan_stage(
 
     todo = _collect_settled_todo(db, ctx, outcome, stats=stats, log=log)
     cfg = ctx.plan_config
-    log.append(f"整理方式：{'原地改名（不改目录结构）' if cfg.action_type == 'rename' else '移动+改名'}｜目录布局：{cfg.layout}")
+    layout_label = {"auto": "自动按类分层", "flat": "平铺", "by_category": "按分类目录", "by_type": "按电影/剧集"}.get(str(cfg.layout), str(cfg.layout))
+    log.append(f"整理方式：{'原地改名（不改目录结构）' if cfg.action_type == 'rename' else '移动+改名'}｜目录布局：{layout_label}")
     if ctx.overrides_by_fid:
         log.append(f"已加载 {len(ctx.overrides_by_fid)} 条人工锁定覆盖")
 
@@ -1664,7 +1651,7 @@ def _run_scan_and_plan_stage(
     max_workers = 3 if use_parallel else 1
     changed_ids = {id(r) for r in outcome.todo}
     skip_ai_fids = {str(r.fid) for r in todo if id(r) not in changed_ids and (r.status or "") == "needs_confirm" and str(r.fid or "") not in ctx.overrides_by_fid} if trigger == "schedule" else set()
-    eff_identify_fn, eff_fetch_override = _build_identify_stage_callables(db, use_parallel=use_parallel, global_words=global_words, skip_ai_fids=skip_ai_fids)
+    eff_identify_fn, eff_fetch_override = _build_identify_stage_callables(db, use_parallel=use_parallel, global_words=global_words, skip_ai_fids=skip_ai_fids, persist_learned=(str(run.mode or "") == "apply"))
     identify_progress_count = [0]
 
     def _on_identify_progress(done_cnt: int, total_cnt: int, fname: str) -> None:
@@ -1797,32 +1784,6 @@ def _record_item_apply_outcome(
             stats["redundant_moved"] = int(stats.get("redundant_moved", 0)) + 1
             if result.message:
                 item.reason = (item.reason + "；" if item.reason else "") + result.message
-            try:
-                operation_logs.write_operation_log(
-                    db,
-                    module="organize_redundant",
-                    action="move",
-                    status="success",
-                    trigger="apply",
-                    target_type="file",
-                    target_id=str(result.old_redundant_fid or item.fid),
-                    target_name=result.old_origin_name or item.target_name or item.origin_name,
-                    summary=f"智能洗版旧版移入冗余区：{result.dest_path} → {result.old_redundant_path}",
-                    detail={
-                        "task_id": int(ctx.task.id),
-                        "source_id": int(ctx.source.id),
-                        "account_name": ctx.source.account_name,
-                        "origin_name": result.old_origin_name or os.path.basename(result.dest_path or ""),
-                        "src_path": result.dest_path or "",
-                        "src_fid": str(result.old_redundant_fid or ""),
-                        "dst_fid": str(result.old_redundant_fid or ""),
-                        "dst_path": result.old_redundant_path,
-                        "redundant_root": effective_redundant_root or "/冗余",
-                        "size": int(result.old_size or 0),
-                    },
-                )
-            except Exception:
-                logger.warning("写入智能洗版旧版冗余台账失败", exc_info=True)
         if move_sidecars and item.origin_path:
             src_dir = os.path.dirname(item.origin_path.replace("\\", "/"))
             sc_conflict = "replace" if (ctx.task.conflict_policy or "") == "upgrade" else (ctx.task.conflict_policy or "skip")
@@ -2023,8 +1984,15 @@ def _execute_single_plan_item(
     cas_renamed_items: list[tuple[str, str]],
     progress_state: dict[str, float] | None,
     hb: Any,
+    allow_hdr_variants_coexist: bool = False,
+    superseded_fids: set[str] | None = None,
 ) -> tuple[int, int]:
-    """执行单条计划项（含冲突去重、CAS 标记、逐项 commit 与节流进度刷新），返回 (ops_done, consecutive_failures)。"""
+    """执行单条计划项（含冲突去重、跨格式洗版、CAS 标记、逐项 commit 与节流进度刷新），返回 (ops_done, consecutive_failures)。"""
+    if superseded_fids and str(item.fid or "") in superseded_fids:
+        item.status, item.reason = "skipped", "该文件已被同批更高画质版本洗版移入冗余区，自动跳过"
+        stats["skipped"] += 1
+        db.commit()
+        return ops_done, consecutive_failures
     target_key = applier.norm_join(item.target_dir or "", item.target_name or "")
     force_redundant = item.action == "redundant"
     if force_redundant and not effective_redundant_root and redundant_block_reason:
@@ -2054,87 +2022,42 @@ def _execute_single_plan_item(
 
     target_record = db.get(MonitorFileRecord, item.file_record_id) if item.file_record_id else None
     src_size = int(getattr(target_record, "size", 0) or 0) if target_record is not None else None
-    existing_origin_name: str | None = None
-    if eff_conflict_policy == "upgrade":
-        expected_dest = applier.norm_join(
-            applier.norm_join(apply_root, item.target_dir or "") if item.target_dir else applier.norm_join(apply_root),
-            item.target_name or item.origin_name,
-        )
-        prev_rec = db.scalars(
-            select(MonitorFileRecord)
-            .where(
-                MonitorFileRecord.source_id == ctx.task.source_id,
-                MonitorFileRecord.dest_path == expected_dest,
-                MonitorFileRecord.status == "applied",
-            )
-            .order_by(MonitorFileRecord.id.desc())
-            .limit(1)
-        ).first()
-        if prev_rec is not None and str(prev_rec.name or "").strip():
-            existing_origin_name = str(prev_rec.name).strip()
+    from app.services.monitor_organize import cross_format_wash as cfw
+
+    expected_dest = applier.norm_join(applier.norm_join(apply_root, item.target_dir or "") if item.target_dir else applier.norm_join(apply_root), item.target_name or item.origin_name)
+    lookup_origin = (lambda old_dp, old_f: cfw.lookup_existing_record_origin_name(db, source_id=int(ctx.task.source_id), old_dest_path=old_dp, old_fid=old_f)) if eff_conflict_policy == "upgrade" else None
+    existing_origin_name = lookup_origin(expected_dest, "") if callable(lookup_origin) else None
     result = applier.execute_item(
-        ctx.adapter,
-        fid=item.fid,
-        origin_name=item.origin_name,
-        target_name=item.target_name or item.origin_name,
-        rel_dir=item.target_dir or "",
-        target_root=apply_root,
-        conflict_policy=eff_conflict_policy or "skip",
-        dry_run=False,
-        no_new_dirs=bool(ctx.task.no_new_dirs),
-        dir_cache=ctx.dir_cache,
-        in_place=action_type == "rename",
-        source_size=src_size,
-        redundant_root=effective_redundant_root,
-        redundant_layout=str(redundant_cfg.get("layout") or "month"),
-        redundant_task_name=ctx.task.name,
-        dedupe_by=list(redundant_cfg.get("dedupe_by") or ["target_name", "size"]),
-        force_redundant=force_redundant,
-        wash_rules=task_wash_rules,
-        existing_origin_name=existing_origin_name,
-        source_root=source_root_str,
+        ctx.adapter, fid=item.fid, origin_name=item.origin_name, target_name=item.target_name or item.origin_name,
+        rel_dir=item.target_dir or "", target_root=apply_root, conflict_policy=eff_conflict_policy or "skip",
+        dry_run=False, no_new_dirs=bool(ctx.task.no_new_dirs), dir_cache=ctx.dir_cache, in_place=action_type == "rename",
+        source_size=src_size, redundant_root=effective_redundant_root, redundant_layout=str(redundant_cfg.get("layout") or "month"),
+        redundant_task_name=ctx.task.name, dedupe_by=list(redundant_cfg.get("dedupe_by") or ["target_name", "size"]),
+        force_redundant=force_redundant, wash_rules=task_wash_rules, existing_origin_name=existing_origin_name,
+        source_root=source_root_str, allow_hdr_variants_coexist=allow_hdr_variants_coexist, lookup_origin_name_fn=lookup_origin,
     )
     ops_done += 1
     failed_this = _record_item_apply_outcome(
-        db,
-        ctx,
-        item=item,
-        result=result,
-        target_record=target_record,
-        src_size=src_size,
-        target_key=target_key,
-        claimed=claimed,
-        moved_source_dirs=moved_source_dirs,
-        move_sidecars=move_sidecars,
-        sidecar_exts=sidecar_exts,
-        source_entries_cache=source_entries_cache,
-        effective_redundant_root=effective_redundant_root,
-        stats=stats,
+        db, ctx, item=item, result=result, target_record=target_record, src_size=src_size, target_key=target_key,
+        claimed=claimed, moved_source_dirs=moved_source_dirs, move_sidecars=move_sidecars, sidecar_exts=sidecar_exts,
+        source_entries_cache=source_entries_cache, effective_redundant_root=effective_redundant_root, stats=stats,
     )
     next_failures = (consecutive_failures + 1) if failed_this else 0
+    if result.status == "applied" and result.old_redundant_path:
+        cfw.finalize_runner_wash_outcome(
+            db, ctx, item=item, result=result, acc_id_meta=acc_id_meta, effective_redundant_root=effective_redundant_root,
+            src_size=src_size, cas_upgraded_paths=cas_upgraded_paths, superseded_fids=(superseded_fids if superseded_fids is not None else set()),
+        )
     if not ctx.is_local and acc_id_meta > 0:
         from app.services import core_client
 
-        if (
-            result.status == "applied"
-            and result.dest_path
-            and (result.old_redundant_path or eff_conflict_policy == "replace")
-        ):
-            core_client.mark_media_replicas_orphaned(
-                db,
-                account_id=acc_id_meta,
-                rel_paths=[str(result.dest_path)],
-            )
+        if result.status == "applied" and result.dest_path and eff_conflict_policy == "replace" and not result.old_redundant_path:
+            core_client.mark_media_replicas_orphaned(db, account_id=acc_id_meta, rel_paths=[str(result.dest_path)])
             cas_upgraded_paths.append(str(result.dest_path))
         if result.status in ("applied", "redundant") and item.origin_path:
-            orig_p = str(item.origin_path)
-            dest_p = str(result.dest_path or "")
+            orig_p, dest_p = str(item.origin_path), str(result.dest_path or "")
             if not dest_p or orig_p != dest_p:
-                core_client.mark_media_replicas_orphaned(
-                    db,
-                    account_id=acc_id_meta,
-                    rel_paths=[orig_p],
-                )
+                core_client.mark_media_replicas_orphaned(db, account_id=acc_id_meta, rel_paths=[orig_p])
                 cas_renamed_items.append((orig_p, dest_p))
     hb.beat("apply", progress=f"已处理 {ops_done}/{planned_total}: {item.origin_name[:40]}", done=ops_done, total=planned_total)
     flushed = _flush_run_progress(
@@ -2214,6 +2137,13 @@ def execute_plan(
     stopped = False
     cas_renamed_items: list[tuple[str, str]] = []
     cas_upgraded_paths: list[str] = []
+    superseded_fids: set[str] = set()
+    from app.services.drama_episode_slot import read_allow_hdr_variants_coexist
+    from app.services.monitor_organize import cross_format_wash as cfw
+
+    allow_hdr_coexist = read_allow_hdr_variants_coexist(db)
+    if eff_conflict_policy == "upgrade":
+        cfw.preselect_batch_wash_winners(items, db=db, wash_rules=task_wash_rules, allow_hdr_variants_coexist=allow_hdr_coexist)
 
     _flush_run_progress(
         db,
@@ -2294,6 +2224,8 @@ def execute_plan(
                 cas_renamed_items=cas_renamed_items,
                 progress_state=progress_state,
                 hb=hb,
+                allow_hdr_variants_coexist=allow_hdr_coexist,
+                superseded_fids=superseded_fids,
             )
 
     _finalize_execute_plan_cas_and_dirs(

@@ -78,6 +78,12 @@ def _random_sleep(max_seconds: int, label: str) -> float:
     return seconds
 
 
+def _resolve_playback_log_ingest_interval_sec() -> int:
+    """v3.0+ Go 原生数据面播放记录经 UDS 上报且官方镜像已退场 Nginx；Go 模式下固定降频至 300s 消噪（兼容 v2.x 升级残留旧 dl302_access.log）。"""
+    has_go_dp = bool(os.getenv("DATAPLANE_UDS_ADDR")) or os.path.exists("/usr/local/bin/cloudautostrm-dataplane")
+    return 300 if has_go_dp else 10
+
+
 class TaskSchedulerManager:
     def __init__(self):
         self.scheduler: BackgroundScheduler | None = None
@@ -102,16 +108,17 @@ class TaskSchedulerManager:
                 misfire_grace_time=60,
                 jitter=20,
             )
-            # P2-0 / R3-2: 仅短间隔（<20s）的 IntervalTrigger 延迟 20s 首发，jitter 直接传入 trigger 生效
-            interval_start_at = datetime.now(timezone.utc) + timedelta(seconds=20)
+            # P2-0 / R3-2 + r18: Go 数据面模式降频至 300s，非 Go/存量 Nginx 日志保 10s
+            _ingest_sec = _resolve_playback_log_ingest_interval_sec()
+            interval_start_at = datetime.now(timezone.utc) + timedelta(seconds=max(20, min(_ingest_sec, 60)))
             self.scheduler.add_job(
                 run_playback_log_ingest,
-                trigger=IntervalTrigger(seconds=10, start_date=interval_start_at, jitter=3),
+                trigger=IntervalTrigger(seconds=_ingest_sec, start_date=interval_start_at, jitter=3),
                 id="playback_log_ingest",
                 replace_existing=True,
                 max_instances=1,
                 coalesce=True,
-                misfire_grace_time=10,
+                misfire_grace_time=min(_ingest_sec, 30),
             )
             self.scheduler.add_job(
                 run_subscriptions_auto_sync,
@@ -197,12 +204,9 @@ class TaskSchedulerManager:
                 misfire_grace_time=3600,
                 jitter=90,
             )
-            # v3.3.2: 默认静音媒体库健康周报（移交插件化）；仅 ENABLE_LIBRARY_HEALTH_PLUGIN=1 时注册
-            if str(os.getenv("ENABLE_LIBRARY_HEALTH_PLUGIN") or "0").strip() == "1":
-                self.scheduler.add_job(
-                    run_library_health_weekly, trigger=CronTrigger(day_of_week="mon", hour="8", minute="7", timezone="Asia/Shanghai"),
-                    id="library_health_weekly", replace_existing=True, max_instances=1, coalesce=True, misfire_grace_time=600, jitter=25,
-                )
+            # v3.1.0: 按官方内建扩展配置热同步媒体库健康周报（默认关闭，支持界面实时启停）
+            from app.services.builtin_extensions import apply_builtin_extension_schedules
+            apply_builtin_extension_schedules(self)
             # v2.15.4 / F-071 / T6: 每 5 分钟错峰（4-59/5）检查静默聚合窗口
             self.scheduler.add_job(
                 run_flush_quiet_notifications,
@@ -1178,8 +1182,11 @@ def run_hdhive_daily_checkin() -> None:
         return
     with SessionLocal() as db:
         try:
+            from app.services.builtin_extensions import is_builtin_module_enabled
             from app.services.hdhive import run_due_hdhive_checkins
 
+            if not is_builtin_module_enabled(db, "site_checkin"):
+                return
             res = run_due_hdhive_checkins(db)
             if int(res.get("checked") or 0) > 0:
                 db.commit()
@@ -1316,9 +1323,12 @@ def run_offline_download_poll() -> None:
 
 
 def run_library_health_weekly() -> None:
-    """v2.15.2 / F-072: 每周一 08:07 执行只读媒体库健康五类扫描并发送周报通知（v3.3.2 需 ENABLE_LIBRARY_HEALTH_PLUGIN=1 开启）。"""
-    if str(os.getenv("ENABLE_LIBRARY_HEALTH_PLUGIN") or "0").strip() != "1":
-        return
+    """v2.15.2 / v3.1.0: 每周一 08:07 执行只读媒体库健康五类扫描并发送周报通知（按官方内建扩展开关控制）。"""
+    from app.services.builtin_extensions import is_builtin_module_enabled
+
+    with SessionLocal() as _chk_db:
+        if not is_builtin_module_enabled(_chk_db, "library_health"):
+            return
     if _skip_if_scheduler_paused("媒体库健康周报扫描"):
         return
     from app.services import task_heartbeat
@@ -1405,8 +1415,11 @@ def run_daily_site_checkins() -> None:
         return
     with SessionLocal() as db:
         try:
+            from app.services.builtin_extensions import is_builtin_module_enabled
             from app.services.resource_search import run_due_site_checkins
 
+            if not is_builtin_module_enabled(db, "site_checkin"):
+                return
             res = run_due_site_checkins(db)
             logger.info("每日站点自动签到完成: %s", res)
         except Exception as exc:

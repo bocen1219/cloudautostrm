@@ -38,9 +38,11 @@ const sameDrivePrimaryCandidate = computed<DriveAccountItem | null>(() => {
   const dt = normalizedDrive.value
   if (!dt) return null
   const cands = enabledExistingAccounts.value.filter(
-    (a) =>
-      String(a.drive_type || '').trim().toLowerCase() === dt
-      && String(a.account_role || 'standalone').trim().toLowerCase() !== 'sub_player',
+    (a) => {
+      if (String(a.drive_type || '').trim().toLowerCase() !== dt) return false
+      const r = String(a.account_role || 'standalone').trim().toLowerCase()
+      return r !== 'sub_player' && r !== 'cas_backup'
+    },
   )
   // 优先复用已有 master，其次取同盘首个启用 standalone
   return (
@@ -116,7 +118,7 @@ function choose(kind: SecondDriveIntentKind) {
           <span>推荐 · 播放分流子号</span>
         </div>
         <p class="text-[11px] leading-relaxed text-[hsl(var(--muted-foreground))]">
-          主号专注存片、子号扛 302 播放并发，保存时单事务自动升格原主号，<strong>0 条 .strm 变动、Emby 零重扫</strong>。
+          主号专注存片，新号分担 302 播放流量防限速；保存后自动关联原主号，<strong>不改动现有 .strm、Emby 无需重扫</strong>。
         </p>
         <p
           v-if="normalizedDrive === 'cloud189' && !sameDriveCandidateFamilyId"
@@ -142,7 +144,7 @@ function choose(kind: SecondDriveIntentKind) {
           <span>第 2 个独立存片盘</span>
         </div>
         <p class="text-[11px] leading-relaxed text-[hsl(var(--muted-foreground))]">
-          保持独立账号角色，拥有自己的默认影视目录与 STRM 输出，适合分区存储不同类型影片。
+          作为独立网盘单独管理影视目录与 STRM，适合按类型分区存片。
         </p>
       </button>
     </div>

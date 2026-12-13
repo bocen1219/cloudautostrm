@@ -576,21 +576,126 @@ find_matching_strm_files = _find_matching_strm_files
 find_related_drama_tasks = _find_related_drama_tasks
 
 
-def invalidate_lsdir_cache_for_paths(db: Session, *, account_id: int | None, paths: list[str]) -> int:
-    """站内写操作（删/移/改名）后当场定向清理对应目录与文件缓存，杜绝幽灵记录（转义 LIKE 通配符）。"""
-    if not account_id or not paths:
-        return 0
-    deleted_total = 0
-    for raw in paths:
-        norm = _norm_path(raw)
-        if not norm or norm == "/":
+def _collect_fid_descendant_rows(
+    db: Session,
+    *,
+    account_id: int,
+    seed_fids: set[str],
+) -> list[tuple[int, str, bool, str]]:
+    """按 fid / parent_fid 有界 BFS 收集全部后代缓存行，兜底 115 等网盘目录/文件名含 `/` 导致前缀不匹配的孤儿缓存。"""
+    clean_seeds = {str(f or "").strip() for f in seed_fids if str(f or "").strip() and str(f or "").strip() not in ("0", "root", "/")}
+    if not clean_seeds:
+        return []
+    visited_fids: set[str] = set()
+    frontier = list(clean_seeds)
+    collected: dict[int, tuple[int, str, bool, str]] = {}
+    for _depth in range(16):
+        batch_fids = [f for f in frontier if f not in visited_fids]
+        if not batch_fids:
+            break
+        visited_fids.update(batch_fids)
+        next_frontier: list[str] = []
+        for idx in range(0, len(batch_fids), 200):
+            chunk = batch_fids[idx : idx + 200]
+            rows = db.execute(
+                select(
+                    DriveAccountLsdirCache.id,
+                    DriveAccountLsdirCache.full_path,
+                    DriveAccountLsdirCache.is_dir,
+                    DriveAccountLsdirCache.fid,
+                ).where(
+                    DriveAccountLsdirCache.account_id == int(account_id),
+                    (DriveAccountLsdirCache.fid.in_(chunk))
+                    | (DriveAccountLsdirCache.parent_fid.in_(chunk)),
+                )
+            ).all()
+            for row_id, fpath, is_dir, rfid in rows:
+                rid = int(row_id)
+                rfid_s = str(rfid or "").strip()
+                if rid not in collected:
+                    collected[rid] = (rid, str(fpath or ""), bool(is_dir), rfid_s)
+                if rfid_s and rfid_s not in visited_fids and rfid_s not in ("0", "root", "/"):
+                    next_frontier.append(rfid_s)
+        frontier = next_frontier
+    return list(collected.values())
+
+
+def collect_lsdir_cache_cascade_items(
+    db: Session,
+    *,
+    account_id: int | None,
+    paths: list[str],
+    fids: list[str] | None = None,
+) -> list[dict[str, Any]]:
+    """在清理缓存前找出仅靠 `full_path` 前缀无法命中的 `fid/parent_fid` 级联后代项，供 O(1) STRM 同步一并清理。"""
+    if not account_id or (not paths and not fids):
+        return []
+    norm_paths = [_norm_path(p) for p in (paths or []) if _norm_path(p) and _norm_path(p) != "/"]
+    seed_fids: set[str] = {str(f or "").strip() for f in (fids or []) if str(f or "").strip()}
+    for norm in norm_paths:
+        rows = db.execute(
+            select(DriveAccountLsdirCache.fid).where(
+                DriveAccountLsdirCache.account_id == int(account_id),
+                DriveAccountLsdirCache.full_path == norm,
+            )
+        ).scalars().all()
+        seed_fids.update(str(x or "").strip() for x in rows if str(x or "").strip())
+    if not seed_fids:
+        return []
+    desc = _collect_fid_descendant_rows(db, account_id=int(account_id), seed_fids=seed_fids)
+    extra: list[dict[str, Any]] = []
+    seen_paths: set[str] = set(norm_paths)
+    for _rid, fpath, is_dir, rfid in desc:
+        np = _norm_path(fpath)
+        if not np or np == "/" or np in seen_paths:
             continue
+        if any(np == p or np.startswith(p.rstrip("/") + "/") for p in norm_paths):
+            continue
+        seen_paths.add(np)
+        extra.append({"path": np, "is_dir": is_dir, "fid": rfid})
+    return extra
+
+
+def invalidate_lsdir_cache_for_paths(
+    db: Session,
+    *,
+    account_id: int | None,
+    paths: list[str],
+    fids: list[str] | None = None,
+) -> int:
+    """站内写操作（删/移/改名）后当场定向清理对应目录与文件缓存（路径前缀 + fid/parent_fid 双级联，杜绝含 `/` 文件名残条）。"""
+    if not account_id or (not paths and not fids):
+        return 0
+    acc_id = int(account_id)
+    seed_fids: set[str] = {str(f or "").strip() for f in (fids or []) if str(f or "").strip()}
+    norm_paths = [_norm_path(raw) for raw in (paths or []) if _norm_path(raw) and _norm_path(raw) != "/"]
+    for norm in norm_paths:
+        hit_fids = db.execute(
+            select(DriveAccountLsdirCache.fid).where(
+                DriveAccountLsdirCache.account_id == acc_id,
+                DriveAccountLsdirCache.full_path == norm,
+            )
+        ).scalars().all()
+        seed_fids.update(str(x or "").strip() for x in hit_fids if str(x or "").strip())
+
+    cascade_ids = [rid for rid, _fp, _d, _fid in _collect_fid_descendant_rows(db, account_id=acc_id, seed_fids=seed_fids)]
+    deleted_total = 0
+    for norm in norm_paths:
         escaped_prefix = _escape_like(norm.rstrip("/") + "/")
         res = db.execute(
             delete(DriveAccountLsdirCache).where(
-                DriveAccountLsdirCache.account_id == int(account_id),
+                DriveAccountLsdirCache.account_id == acc_id,
                 (DriveAccountLsdirCache.full_path == norm)
                 | (DriveAccountLsdirCache.full_path.like(escaped_prefix + "%", escape="\\")),
+            )
+        )
+        deleted_total += int(res.rowcount or 0)
+    for idx in range(0, len(cascade_ids), 300):
+        chunk = cascade_ids[idx : idx + 300]
+        res = db.execute(
+            delete(DriveAccountLsdirCache).where(
+                DriveAccountLsdirCache.account_id == acc_id,
+                DriveAccountLsdirCache.id.in_(chunk),
             )
         )
         deleted_total += int(res.rowcount or 0)
@@ -1320,33 +1425,10 @@ def _apply_manual_organize_locked(
     account_name = str(payload.get("account_name") or "").strip()
     target_root = _norm_path(payload.get("target_root") or "")
 
-    # 可选同步保存为全局片名纠正规则
-    if payload.get("save_as_identify_word") and payload.get("tmdb_id"):
-        raw_pat = str(payload.get("identify_word_pattern") or "").strip()
-        if not raw_pat and plan_res["items"]:
-            op = plan_res["items"][0]["origin_path"].strip("/")
-            segs = [s for s in op.split("/") if s]
-            raw_pat = segs[-2] if len(segs) >= 2 else os.path.splitext(plan_res["items"][0]["origin_name"])[0]
-        if raw_pat:
-            escaped = re.escape(raw_pat)
-            existing = identify_words.get_global_identify_words(db)
-            if not any(r.get("rule_type") == "tmdb_bind" and r.get("pattern") == escaped for r in existing):
-                existing.append(
-                    {
-                        "enabled": True,
-                        "rule_type": "tmdb_bind",
-                        "pattern": escaped,
-                        "replacement": "",
-                        "tmdb_id": int(payload["tmdb_id"]),
-                        "media_type": str(payload.get("media_type") or "tv"),
-                        "season": int(payload["season"]) if payload.get("season") not in (None, "") else None,
-                        "episode_offset": 0,
-                        "note": f"手动整理沉淀→{payload.get('title') or raw_pat}",
-                    }
-                )
-                identify_words.save_global_identify_words(db, existing)
-                # v2.41.3: 沉淀识别词后立即提交释放 SQLite 写锁，避免后续云盘 API 循环期间长期锁库
-                db.commit()
+    # 可选同步保存为全局片名纠正规则并联动纠偏本地学习别名与 identify_cache
+    from app.services.monitor_organize.learned_aliases import persist_manual_organize_word_and_reconcile
+
+    persist_manual_organize_word_and_reconcile(db, payload, plan_res)
 
     succeeded = 0
     skipped = 0
@@ -1634,82 +1716,7 @@ def _apply_manual_organize_locked(
 
 
 def build_library_status_index(db: Session) -> dict[str, Any]:
-    """v2.39.13 / v2.39.14: 供「影视发现」页交叉核对已入库（绿色对勾）与追更中（蓝色徽标），
-    同步核验云盘 lsdir_cache / 本地文件是否存在，避免已删作品残留虚假「✓ 已入库」徽标（零 DB 迁移）。"""
-    records = _collect_unified_records(db, limit_per_table=1500)
+    """v2.39.13 / v3.2.0: 供「影视发现」页交叉核对已入库（整理台账 + STRM 刮削库 + 云盘 [tmdb=xxx] 存量片库）与追更中徽标。"""
+    from app.services.library_status_index import build_library_status_index_impl
 
-    # 预加载具备 lsdir_cache 的云盘账号与实时文件路径集合，用于剔除已删除作品的历史记录
-    accounts_with_cache: set[int] = set()
-    cached_paths_by_acc: dict[int, set[str]] = {}
-    try:
-        cache_aids = db.execute(select(DriveAccountLsdirCache.account_id).distinct()).scalars().all()
-        for aid_val in cache_aids:
-            accounts_with_cache.add(int(aid_val))
-            cached_paths_by_acc.setdefault(int(aid_val), set())
-        if accounts_with_cache:
-            crows = db.execute(
-                select(DriveAccountLsdirCache.account_id, DriveAccountLsdirCache.full_path).where(
-                    DriveAccountLsdirCache.is_dir.is_(False),
-                )
-            ).all()
-            for r_aid, r_fp in crows:
-                norm_p = _norm_path(r_fp).lower()
-                if norm_p:
-                    cached_paths_by_acc.setdefault(int(r_aid), set()).add(norm_p)
-    except Exception as exc:
-        logger.debug("build_library_status_index 加载 lsdir_cache 失败: %s", exc)
-
-    in_library: dict[str, dict[str, Any]] = {}
-    for rec in records:
-        if rec.get("status") != "success":
-            continue
-        tid = rec.get("tmdb_id")
-        if not tid:
-            continue
-        tp = str(rec.get("target_path") or "").strip()
-        if rec.get("storage_kind") == "local":
-            if tp and not Path(tp).is_file():
-                continue
-        else:
-            rec_aid = rec.get("account_id")
-            if rec_aid is not None and int(rec_aid) in accounts_with_cache:
-                norm_tp = _norm_path(tp).lower()
-                if not norm_tp or norm_tp not in cached_paths_by_acc.get(int(rec_aid), set()):
-                    continue
-
-        mt = "movie" if str(rec.get("media_type") or "").lower() == "movie" else "tv"
-        key = f"{mt}:{int(tid)}"
-        if key not in in_library:
-            in_library[key] = {
-                "tmdb_id": int(tid),
-                "media_type": mt,
-                "title": rec.get("title") or "",
-                "storage_label": rec.get("storage_label") or "云盘",
-                "target_dir": rec.get("target_dir") or "",
-                "category": rec.get("category") or "",
-                "item_count": 1,
-            }
-        else:
-            in_library[key]["item_count"] = int(in_library[key].get("item_count") or 0) + 1
-
-    tracking: dict[str, dict[str, Any]] = {}
-    tasks = db.execute(select(Task)).scalars().all()
-    for t in tasks:
-        tid = getattr(t, "tmdb_id", None)
-        if not tid:
-            continue
-        mt = "movie" if str(getattr(t, "tmdb_media_type", "") or "").lower() == "movie" else "tv"
-        key = f"{mt}:{int(tid)}"
-        tracking[key] = {
-            "task_id": int(t.id),
-            "taskname": str(getattr(t, "taskname", "") or ""),
-            "enabled": bool(getattr(t, "enabled", True)),
-            "savepath": str(getattr(t, "savepath", "") or ""),
-            "account_name": str(getattr(t, "account_name", "") or ""),
-        }
-    return {
-        "in_library": in_library,
-        "tracking": tracking,
-        "in_library_count": len(in_library),
-        "tracking_count": len(tracking),
-    }
+    return build_library_status_index_impl(db, collect_unified_records=_collect_unified_records)

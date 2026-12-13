@@ -22,7 +22,6 @@ import {
   FolderSync,
   Zap,
   CheckCircle2,
-  FolderTree,
   ChevronDown,
   X,
   HardDrive,
@@ -42,7 +41,7 @@ import CreateSyncSheet from '@/components/business/sync/CreateSyncSheet.vue'
 import SyncLogDialog from '@/components/business/sync/SyncLogDialog.vue'
 import OpenListSection from '@/components/business/settings/system/OpenListSection.vue'
 import { extractErrorMessage } from '@/lib/driveAuth'
-import { SYNC_RUN, SYNC_WRITE, TASK_READ } from '@/constants/permissions'
+import { SYNC_READ, SYNC_RUN, SYNC_WRITE, TASK_READ } from '@/constants/permissions'
 import { useAuthStore } from '@/stores/auth'
 
 const route = useRoute()
@@ -50,10 +49,12 @@ const router = useRouter()
 const auth = useAuthStore()
 const canWriteSync = computed(() => auth.permissions.includes(SYNC_WRITE))
 const canRunSync = computed(() => auth.permissions.includes(SYNC_RUN))
-const canReadTask = computed(() => auth.permissions.includes(TASK_READ))
+const canReadOpenList = computed(
+  () => auth.permissions.includes(SYNC_READ) || auth.permissions.includes(TASK_READ),
+)
 const { toast } = useToast()
 const { data: tasks, isLoading, refetch: refetchTasks } = useSyncTasksQuery()
-const { data: openlistCfg, refetch: refetchOpenListCfg } = useOpenListConfigQuery(() => canReadTask.value)
+const { data: openlistCfg, refetch: refetchOpenListCfg } = useOpenListConfigQuery(() => canReadOpenList.value)
 const deleteMutation = useDeleteSyncTaskMutation()
 const updateMutation = useUpdateSyncTaskMutation()
 const cancelMutation = useCancelSyncExecutionMutation()
@@ -69,18 +70,19 @@ const openlistConfigured = computed(() => Boolean(openlistCfg.value?.url?.trim()
 watch(
   () => route.query.openlist,
   (val) => {
-    if (String(val || '') === '1' && canReadTask.value) {
-      openlistModalOpen.value = true
-      const nextQuery = { ...route.query }
-      delete nextQuery.openlist
-      void router.replace({ path: route.path, query: nextQuery })
+    if (String(val || '') === '1' && canReadOpenList.value) {
+      void router.replace({ path: '/settings', query: { section: 'plugins', builtin: 'openlist_bridge' } })
     }
   },
   { immediate: true },
 )
 
+function openOpenListExtension() {
+  void router.push({ path: '/settings', query: { section: 'plugins', builtin: 'openlist_bridge' } })
+}
+
 function openOpenListModal() {
-  openlistModalOpen.value = true
+  openOpenListExtension()
 }
 
 function closeOpenListModal() {
@@ -325,22 +327,16 @@ function execStatusClass(status: string): string {
     >
       <template #actions>
         <div class="flex items-center gap-2">
-          <Button
-            v-if="canReadTask"
-            variant="outline"
-            size="sm"
-            class="gap-1.5"
-            title="配置 OpenList 地址与 Token（仅 OpenList 同步任务需要）"
-            @click="openOpenListModal"
+          <button
+            v-if="canReadOpenList && openlistConfigured"
+            type="button"
+            class="inline-flex items-center gap-1.5 rounded-full border border-emerald-500/35 bg-emerald-500/10 px-2.5 py-1 text-xs font-medium text-emerald-700 transition hover:bg-emerald-500/15 dark:text-emerald-300 cursor-pointer"
+            title="前往插件扩展管理 OpenList 辅助连接"
+            @click="openOpenListExtension"
           >
-            <FolderTree class="h-3.5 w-3.5 text-sky-500" />
-            <span>OpenList 配置</span>
-            <span
-              class="h-2 w-2 rounded-full"
-              :class="openlistConfigured ? 'bg-emerald-500' : 'bg-amber-400'"
-              :title="openlistConfigured ? '已配置 OpenList 地址' : '未配置 OpenList'"
-            />
-          </Button>
+            <span class="h-1.5 w-1.5 rounded-full bg-emerald-500" />
+            <span>OpenList 已连接</span>
+          </button>
           <Button v-if="canWriteSync" size="sm" @click="openCreateSheet">
             <Plus class="mr-1.5 h-4 w-4" />
             新建同步任务

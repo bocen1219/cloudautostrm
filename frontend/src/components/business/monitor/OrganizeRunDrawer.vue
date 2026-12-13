@@ -87,6 +87,15 @@ const stopping = ref(false)
 const applyingNow = ref(false)
 const polling = ref(false)
 const viewMode = ref<'board' | 'table' | 'overrides'>('board')
+const hideZeroChangeRuns = ref(false)
+const visibleRuns = computed(() => {
+  if (!hideZeroChangeRuns.value) return runs.value
+  return runs.value.filter((r) => {
+    if (detail.value?.id === r.id) return true
+    const msg = String(r.message || '')
+    return !(msg.includes('成功 0 / 跳过 0 / 失败 0') && r.status === 'success')
+  })
+})
 const filterFlag = ref<'all' | 'needs_confirm' | 'unmatched' | 'ambiguous' | 'mismatch' | 'override'>('all')
 const selectedIds = ref<number[]>([])
 const inspectItemsRequested = ref(false)
@@ -694,52 +703,61 @@ onBeforeUnmount(() => {
         刷新
       </Button>
     </template>
-          <!-- 运行列表 -->
-          <div class="overflow-x-auto overflow-hidden rounded-lg border border-[hsl(var(--border))]">
-            <table class="mp-table-lg w-full text-xs">
-              <thead class="bg-[hsl(var(--muted))]/60 text-left text-[hsl(var(--muted-foreground))]">
-                <tr>
-                  <th class="px-3 py-2 font-medium">ID</th>
-                  <th class="px-3 py-2 font-medium">模式</th>
-                  <th class="px-3 py-2 font-medium">状态</th>
-                  <th class="px-3 py-2 font-medium">触发</th>
-                  <th class="px-3 py-2 font-medium">开始时间</th>
-                  <th class="px-3 py-2 font-medium">耗时</th>
-                  <th class="px-3 py-2 font-medium">消息</th>
-                </tr>
-              </thead>
-              <tbody>
-                <tr v-if="loading && !runs.length">
-                  <td colspan="7" class="px-3 py-6">
-                    <Skeleton class="h-6 w-full" />
-                  </td>
-                </tr>
-                <tr v-else-if="!runs.length">
-                  <td colspan="7" class="px-3 py-8 text-center text-[hsl(var(--muted-foreground))]">
-                    还没有运行记录，先「生成计划」或「执行」一次
-                  </td>
-                </tr>
-                <tr
-                  v-for="run in runs"
-                  :key="run.id"
-                  class="cursor-pointer border-t border-[hsl(var(--border))] transition-colors hover:bg-[hsl(var(--muted))]/40"
-                  :class="detail?.id === run.id ? 'bg-[hsl(var(--primary))]/5' : ''"
-                  @click="loadRunDetail(run.id)"
-                >
-                  <td class="px-3 py-2 font-medium">#{{ run.id }}</td>
-                  <td class="px-3 py-2">{{ modeText(run.mode) }}</td>
-                  <td class="px-3 py-2">
-                    <span class="pill" :class="runStatusPill(run.status)">{{ runStatusText(run.status) }}</span>
-                  </td>
-                  <td class="px-3 py-2">{{ triggerText(run.trigger) }}</td>
-                  <td class="px-3 py-2">{{ formatTime(run.started_at) }}</td>
-                  <td class="px-3 py-2">{{ formatDuration(run.started_at, run.finished_at) }}</td>
-                  <td class="max-w-[240px] truncate px-3 py-2" :title="run.message || ''">
-                    {{ run.message || '—' }}
-                  </td>
-                </tr>
-              </tbody>
-            </table>
+          <!-- 运行列表（独立限高滚动 + 吸顶表头 + 水平可滚动防硬裁切） -->
+          <div class="space-y-1.5">
+            <div v-if="runs.length > 3" class="flex items-center justify-between gap-2 text-[11px] text-[hsl(var(--muted-foreground))]">
+              <span>最近运行记录（共 {{ runs.length }} 条，当前显示 {{ visibleRuns.length }} 条）</span>
+              <label class="inline-flex cursor-pointer items-center gap-1.5 select-none">
+                <input v-model="hideZeroChangeRuns" type="checkbox" class="rounded border-[hsl(var(--border))]" />
+                隐藏 0 变更空跑
+              </label>
+            </div>
+            <div class="max-h-56 overflow-auto rounded-lg border border-[hsl(var(--border))]">
+              <table class="w-full min-w-[640px] text-xs">
+                <thead class="sticky top-0 z-[1] bg-[hsl(var(--muted))]/95 text-left text-[hsl(var(--muted-foreground))] backdrop-blur-sm">
+                  <tr>
+                    <th class="whitespace-nowrap px-3 py-2 font-medium">ID</th>
+                    <th class="whitespace-nowrap px-3 py-2 font-medium">模式</th>
+                    <th class="whitespace-nowrap px-3 py-2 font-medium">状态</th>
+                    <th class="whitespace-nowrap px-3 py-2 font-medium">触发</th>
+                    <th class="whitespace-nowrap px-3 py-2 font-medium">开始时间</th>
+                    <th class="whitespace-nowrap px-3 py-2 font-medium">耗时</th>
+                    <th class="px-3 py-2 font-medium">消息</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr v-if="loading && !runs.length">
+                    <td colspan="7" class="px-3 py-6">
+                      <Skeleton class="h-6 w-full" />
+                    </td>
+                  </tr>
+                  <tr v-else-if="!visibleRuns.length">
+                    <td colspan="7" class="px-3 py-8 text-center text-[hsl(var(--muted-foreground))]">
+                      {{ runs.length ? '当前已隐藏全部 0 变更空跑记录，取消勾选上方过滤可查看' : '还没有运行记录，先「生成计划」或「执行」一次' }}
+                    </td>
+                  </tr>
+                  <tr
+                    v-for="run in visibleRuns"
+                    :key="run.id"
+                    class="cursor-pointer border-t border-[hsl(var(--border))] transition-colors hover:bg-[hsl(var(--muted))]/40"
+                    :class="detail?.id === run.id ? 'bg-[hsl(var(--primary))]/8 font-medium' : ''"
+                    @click="loadRunDetail(run.id)"
+                  >
+                    <td class="whitespace-nowrap px-3 py-2 font-medium">#{{ run.id }}</td>
+                    <td class="whitespace-nowrap px-3 py-2">{{ modeText(run.mode) }}</td>
+                    <td class="whitespace-nowrap px-3 py-2">
+                      <span class="pill" :class="runStatusPill(run.status)">{{ runStatusText(run.status) }}</span>
+                    </td>
+                    <td class="whitespace-nowrap px-3 py-2">{{ triggerText(run.trigger) }}</td>
+                    <td class="whitespace-nowrap px-3 py-2">{{ formatTime(run.started_at) }}</td>
+                    <td class="whitespace-nowrap px-3 py-2">{{ formatDuration(run.started_at, run.finished_at) }}</td>
+                    <td class="max-w-[320px] truncate px-3 py-2" :title="run.message || ''">
+                      {{ run.message || '—' }}
+                    </td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
           </div>
 
           <!-- 运行详情 -->
@@ -1050,7 +1068,7 @@ onBeforeUnmount(() => {
               >
                 当前任务没有人工锁定记录
               </div>
-              <div v-else class="overflow-x-auto overflow-hidden rounded-lg border border-[hsl(var(--border))]">
+              <div v-else class="overflow-x-auto rounded-lg border border-[hsl(var(--border))]">
                 <table class="mp-table w-full text-xs">
                   <thead class="bg-[hsl(var(--muted))]/60 text-left text-[hsl(var(--muted-foreground))]">
                     <tr>

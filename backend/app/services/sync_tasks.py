@@ -174,6 +174,10 @@ def create_sync_task(
     addition: dict[str, Any] | None = None,
 ) -> SyncTask:
     st, sp, sa = _validate_endpoint(db, source.get("type"), source.get("path"), source.get("account_id"), source.get("account_name", ""))
+    if st == "netdisk" and sa:
+        from app.services.drive_account_roles import ensure_account_allows_ingest
+
+        ensure_account_allows_ingest(db, account=db.get(DriveAccount, int(sa)), scene="跨盘同步源账号")
     tt, tp, ta = _validate_endpoint(db, target.get("type"), target.get("path"), target.get("account_id"), target.get("account_name", ""))
     _validate_endpoint_combo(st, tt)
     mode = str(mode or "one_way").strip() or "one_way"

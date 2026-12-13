@@ -34,3 +34,28 @@ class OpenListEscapeHatchTestOut(BaseModel):
     root_ok: bool
     message: str
     mappings: list[OpenListMappingTestResultOut] = Field(default_factory=list)
+
+
+class OpenListDrivePluginStatusOut(BaseModel):
+    feature_enabled: bool = False
+    plugin_enabled: bool = False
+
+
+class OpenListMountListIn(BaseModel):
+    base_url: str = Field(default="", max_length=2048)
+    token: str = Field(default="", max_length=4096)
+    username: str = Field(default="", max_length=256)
+    password: str = Field(default="", max_length=1024)
+    account_id: int | None = None
+
+
+class OpenListMountItemOut(BaseModel):
+    path: str
+    name: str
+    native_drive_hint: bool = False
+
+
+class OpenListMountListOut(BaseModel):
+    ok: bool = True
+    base_url: str = ""
+    mounts: list[OpenListMountItemOut] = Field(default_factory=list)

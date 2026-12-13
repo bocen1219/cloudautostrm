@@ -219,12 +219,17 @@ def normalize_prepared_groups(prepared: list[dict[str, Any]], *, log: list[str] 
         d_cat = donor.get("category")
         d_cat_dir = donor.get("category_dir")
         d_details = donor.get("details")
+        from app.services.monitor_organize.dir_consensus import _has_conflicting_foreign_title, normalize_title_key
+        d_title_keys = {k for k in (normalize_title_key(d_title), normalize_title_key(str(d_state.get("alt_title") or ""))) if k}
         inherited_cnt = 0
         for m in d_members:
             m_st = m.get("state") or {}
             if m_st.get("is_extra"):
                 continue
             if str(m_st.get("tmdb_id") or "").strip():
+                continue
+            m_rec_name = str(getattr(m.get("record"), "name", "") or "").strip()
+            if m_rec_name and _has_conflicting_foreign_title(m_rec_name, d_title_keys):
                 continue
             m_st["title"] = d_title
             m_st["tmdb_id"] = win_tid
@@ -551,8 +556,21 @@ def _build_name_plan_for_entry(
     if not (state.get("title") and media_type):
         return None
     tags: list[str] = []
-    if config.period_tag and period_no is not None and period_no > 0:
-        tags.append(f"第{period_no}期")
+    if config.period_tag:
+        if period_no is not None and period_no > 0:
+            tags.append(f"第{period_no}期")
+        else:
+            date_period_val = to_int(state.get("date_period"))
+            if date_period_val is None and payload is not None:
+                date_period_val = to_int(getattr(payload, "date_period", None))
+            if date_period_val is not None and date_period_val > 0:
+                if date_period_val >= 10000000:
+                    dp_y = date_period_val // 10000
+                    dp_m = (date_period_val // 100) % 100
+                    dp_d = date_period_val % 100
+                    tags.append(f"{dp_y:04d}-{dp_m:02d}-{dp_d:02d}期")
+                elif 101 <= date_period_val <= 1231:
+                    tags.append(f"第{date_period_val:04d}期")
     if payload is not None:
         tags.extend(identify.suffix_tags(payload))
     if config.allow_hdr_variants_coexist:
@@ -1017,7 +1035,10 @@ def plan_prepared_entries(
     log: list[str] | None = None,
     fetch_override_details: Callable[..., Any] | None = None,
 ) -> list[PlannedFileDecision]:
-    """纯内存规划核心（零 DB 写锁）：组级归一 → 集号/槽位分配 → 加更策略 → 目标命名。"""
+    """纯内存规划核心（零 DB 写锁）：目录共识投票 → 组级归一 → 集号/槽位分配 → 加更策略 → 目标命名。"""
+    from app.services.monitor_organize.dir_consensus import apply_prepared_directory_consensus
+
+    apply_prepared_directory_consensus(prepared, source_root=config.source_dir_path, log=log)
     normalize_prepared_groups(prepared, log=log)
 
     seq_map = episode_seq.assign_sequences(

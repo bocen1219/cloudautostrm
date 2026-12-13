@@ -1089,39 +1089,7 @@ class XunleiAdapter(BaseCloudDriveAdapter):
         return results
 
     def extract_url(self, url: str) -> Tuple[Optional[str], str, Any, List]:
-        """
-        解析迅雷网盘分享链接
+        """解析迅雷网盘分享链接（委托单一真相源 extract_share_url_for_adapter）。"""
+        from app.services.resource_share_identity import extract_share_url_for_adapter
 
-        支持格式:
-        - https://pan.xunlei.com/s/{share_id}
-        - https://pan.xunlei.com/s/{share_id}#/list/{folder_id}
-        - https://pan.xunlei.com/s/{share_id}?pwd=xxxx
-        """
-        pwd_id = None
-        passcode = ""
-        pdir_fid = "0"
-        paths = []
-
-        # 提取分享 ID
-        match_s = re.search(r"pan\.xunlei\.com/s/([a-zA-Z0-9_-]+)", url)
-        if match_s:
-            pwd_id = match_s.group(1)
-            # 去除 query string
-            if "?" in pwd_id:
-                pwd_id = pwd_id.split("?")[0]
-            if "#" in pwd_id:
-                pwd_id = pwd_id.split("#")[0]
-
-        # 提取提取码
-        match_pwd = re.search(r"(?:pwd|password)=([a-zA-Z0-9]+)", url)
-        if match_pwd:
-            passcode = match_pwd.group(1)
-
-        # 提取子目录 ID
-        if "#/list/share/" in url:
-            raw_fid = url.split("#/list/share/")[-1]
-            match_fid = re.match(r"(\w+)", raw_fid)
-            if match_fid:
-                pdir_fid = match_fid.group(1)
-
-        return pwd_id, passcode, pdir_fid, paths
+        return extract_share_url_for_adapter(url, drive_type="xunlei", default_pdir_fid="0")

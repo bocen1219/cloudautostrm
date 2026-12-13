@@ -657,8 +657,11 @@ def _write_single_scrape_files(
         is_flat_multi = _is_flat_multi_movie_dir(parent_dir)
         nfo_path = (parent_dir / ep_nfo_name) if is_flat_multi else (parent_dir / "movie.nfo")
         if overwrite or not nfo_path.exists():
-            nfo_path.parent.mkdir(parents=True, exist_ok=True)
+            from app.core.path_utils import ensure_world_readable_dir, ensure_world_readable_file
+
+            ensure_world_readable_dir(nfo_path.parent, stop_at=root_resolved)
             nfo_path.write_bytes(nfo_service.render_movie_nfo(proxy_item, details))
+            ensure_world_readable_file(nfo_path)
         if download_images:
             nfo_service.download_artwork_for_dir(
                 parent_dir,
@@ -677,14 +680,20 @@ def _write_single_scrape_files(
         tvshow_written_dirs is None or show_dir_key not in tvshow_written_dirs
     ) and (overwrite or not tvshow_nfo.exists())
     if should_write_tvshow:
-        tvshow_nfo.parent.mkdir(parents=True, exist_ok=True)
+        from app.core.path_utils import ensure_world_readable_dir, ensure_world_readable_file
+
+        ensure_world_readable_dir(tvshow_nfo.parent, stop_at=root_resolved)
         tvshow_nfo.write_bytes(nfo_service.render_tvshow_nfo(proxy_item, details))
+        ensure_world_readable_file(tvshow_nfo)
     if tvshow_written_dirs is not None:
         tvshow_written_dirs.add(show_dir_key)
     ep_nfo = parent_dir / ep_nfo_name
     if overwrite or not ep_nfo.exists():
-        ep_nfo.parent.mkdir(parents=True, exist_ok=True)
+        from app.core.path_utils import ensure_world_readable_dir, ensure_world_readable_file
+
+        ensure_world_readable_dir(ep_nfo.parent, stop_at=root_resolved)
         ep_nfo.write_bytes(nfo_service.render_episode_nfo(proxy_item, details))
+        ensure_world_readable_file(ep_nfo)
     if download_images:
         should_dl_show_art = artwork_done_dirs is None or show_dir_key not in artwork_done_dirs
         if should_dl_show_art:
@@ -1011,8 +1020,10 @@ def rematch_item(
     item = db.get(StrmScrapeItem, int(item_id))
     if item is None:
         return None, "not_found"
-    item.media_type = media_type
-    item.tmdb_id = int(tmdb_id)
+    old_tid_before_rematch = item.tmdb_id
+    item.media_type, item.tmdb_id = media_type, int(tmdb_id)
+    from app.services.monitor_organize.learned_aliases import reconcile_learned_alias_on_manual_rematch
+    reconcile_learned_alias_on_manual_rematch(db, file_name=str(item.file_name or ""), parent_dir=str(item.dir_rel or ""), old_tmdb_id=old_tid_before_rematch, new_tmdb_id=int(tmdb_id), new_media_type=media_type, new_title=title, new_year=year)
     if title is not None and title.strip():
         item.title = title.strip()[:500]
     if year is not None:

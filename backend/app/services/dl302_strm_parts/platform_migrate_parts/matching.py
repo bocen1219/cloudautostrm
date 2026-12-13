@@ -149,14 +149,18 @@ def _facade():
 
     return dl302_strm
 
+from app.core.path_utils import ensure_world_readable_dir, ensure_world_readable_file
+
+
 def _now_utc_z() -> str:
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 
 def _atomic_write_text(path: Path, text: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
+    ensure_world_readable_dir(path.parent)
     tmp = path.with_name(f".migtmp.{uuid.uuid4().hex[:12]}")
     try:
         with open(tmp, "w", encoding="utf-8", newline="") as fh:
+            ensure_world_readable_file(fh.fileno())
             fh.write(text)
         os.replace(tmp, path)
     except OSError:
@@ -168,10 +172,11 @@ def _atomic_write_text(path: Path, text: str) -> None:
         raise
 
 def _atomic_write_bytes(path: Path, raw: bytes) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
+    ensure_world_readable_dir(path.parent)
     tmp = path.with_name(f".migtmp.{uuid.uuid4().hex[:12]}")
     try:
         tmp.write_bytes(raw)
+        ensure_world_readable_file(tmp)
         os.replace(tmp, path)
     except OSError:
         try:
@@ -182,10 +187,11 @@ def _atomic_write_bytes(path: Path, raw: bytes) -> None:
         raise
 
 def _atomic_copy_file(src: Path, dst: Path) -> None:
-    dst.parent.mkdir(parents=True, exist_ok=True)
+    ensure_world_readable_dir(dst.parent)
     tmp = dst.with_name(f".migtmp.{uuid.uuid4().hex[:12]}")
     try:
         shutil.copy2(src, tmp)
+        ensure_world_readable_file(tmp)
         os.replace(tmp, dst)
     except OSError:
         try:

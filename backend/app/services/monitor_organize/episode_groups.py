@@ -65,7 +65,18 @@ def _tmdb_get_json(path: str, *, api_key: str, language: str) -> dict[str, Any]:
         timeout=(8, 15),
         allow_redirects=False,
     )
-    resp.raise_for_status()
+    if resp.status_code == 404:
+        return {}
+    if resp.status_code >= 400:
+        err = RuntimeError(f"TMDB 上游返回 HTTP {resp.status_code}（{path}）")
+        setattr(err, "status_code", int(resp.status_code))
+        ra = resp.headers.get("Retry-After")
+        if ra:
+            try:
+                setattr(err, "retry_after_seconds", float(ra))
+            except (TypeError, ValueError) as exc:
+                logger.debug("ignore invalid Retry-After header %r: %s", ra, exc)
+        raise err
     data = resp.json()
     return data if isinstance(data, dict) else {}
 

@@ -156,6 +156,50 @@ def count_existing_dir_cache_entries(
     return int(cnt or 0)
 
 
+def is_cliff_drop_exempt_path(
+    db: Session | None,
+    *,
+    account_id: int,
+    parent_path: str,
+) -> bool:
+    """判定目录是否属于动态暂存/转存目录（监控整理迁出后归零属正常状态，豁免断崖冻结与协议改版误报）。"""
+    from app.services.dl302_strm import is_staging_path
+
+    norm_path = _normalize_parent_path(parent_path)
+    if not norm_path or norm_path == "/":
+        return False
+    if is_staging_path(norm_path):
+        return True
+    if db is None or int(account_id or 0) <= 0:
+        return False
+    try:
+        from app.models.drive_account import DriveAccount
+        from app.services.drive_accounts import resolve_drive_account_config
+
+        acc = db.get(DriveAccount, int(account_id))
+        if acc is None:
+            return False
+        cfg = resolve_drive_account_config(acc)
+        if not isinstance(cfg, dict):
+            return False
+        raw_transfer = str(cfg.get("default_transfer_dir") or "").strip()
+        if not raw_transfer:
+            return False
+        transfer_dir = _normalize_parent_path(raw_transfer)
+        if not transfer_dir or transfer_dir == "/":
+            return False
+        raw_media = str(cfg.get("default_media_dir") or "").strip()
+        media_dir = _normalize_parent_path(raw_media) if raw_media else ""
+        if media_dir and media_dir != "/" and (
+            media_dir == transfer_dir or media_dir.startswith(f"{transfer_dir}/")
+        ):
+            return False
+        return norm_path == transfer_dir or norm_path.startswith(f"{transfer_dir}/")
+    except Exception as exc:
+        logger.debug("is_cliff_drop_exempt_path check skipped account_id=%s path=%s err=%s", account_id, norm_path, exc)
+        return False
+
+
 def should_freeze_cliff_drop(
     db: Session,
     *,
@@ -171,10 +215,13 @@ def should_freeze_cliff_drop(
     仅当：
     1. 本次拉取返回 0 条；
     2. 未显式启用人工放行 `force_empty_overwrite=True`；
-    3. 该目录原缓存条目数 >= `min_existing`（默认 10 条）；
+    3. 非动态暂存/转存目录（`/转存目录/...` 与账号自定义 `default_transfer_dir` 迁空属正常）；
+    4. 该目录原缓存条目数 >= `min_existing`（默认 10 条）；
     时返回 `(True, existing_count)`，冻结缓存清空并交上层锁死孤儿删除与发出告警。
     """
     if int(incoming_count or 0) > 0 or bool(force_empty_overwrite):
+        return False, 0
+    if is_cliff_drop_exempt_path(db, account_id=int(account_id), parent_path=parent_path):
         return False, 0
     eff_min = max(1, int(min_existing or CLIFF_DROP_MIN_EXISTING_ITEMS))
     existing = count_existing_dir_cache_entries(

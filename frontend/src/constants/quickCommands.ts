@@ -63,6 +63,7 @@ export type SettingsSearchShortcut = {
   section: string
   sub?: string
   channel?: string
+  builtin?: string
   path?: string
   keywords: string[]
   permission?: string | string[] | null
@@ -110,10 +111,13 @@ export const QUICK_COMMANDS: QuickCommandEntry[] = [
   { id: 'set-tmdb', group: '系统设置', label: '设置 · TMDB 刮削接口', desc: '配置 TMDB API Key 与默认刮削语言', to: '/settings?section=engines&sub=tmdb', keywords: ['tmdb', 'api key', '模板', '刮削key'], icon: Clapperboard, permission: TASK_READ },
   { id: 'set-ai', group: '系统设置', label: '设置 · AI 模型配置（OpenCode / OpenAI）', desc: '配置整理兜底、AI 看图识片与 AI 智能体模型', to: '/settings?section=engines&sub=ai', keywords: ['ai', 'llm', 'opencode', 'deepseek', 'openai', '模型', '看图'], icon: Bot, permission: TASK_READ },
   { id: 'set-notify', group: '系统设置', label: '设置 · 通知渠道与企微应用', desc: '企业微信应用（推送+双向AI+自定义菜单）、TG/飞书/Bark 等通知', to: '/settings?section=notifications', keywords: ['通知', '企微', '企业微信', '菜单', '飞书', 'bark', '推送'], icon: Bell, permission: [NOTIFY_READ, TASK_READ] },
-  { id: 'set-search', group: '系统设置', label: '设置 · 资源搜索与 HDHive', desc: '配置聚影、RE0、盘搜等网盘资源搜索接口与 HDHive 账号签到', to: '/settings?section=engines&sub=search', keywords: ['资源搜索', '聚影', 're0', 'hdhive', '盘搜', '签到'], icon: Search, permission: TASK_READ },
+  { id: 'set-search', group: '系统设置', label: '设置 · 资源搜索源', desc: '配置聚影、RE0、盘搜与 Telegram 频道资源搜索接口', to: '/settings?section=engines&sub=search', keywords: ['资源搜索', '聚影', 're0', '盘搜', 'search'], icon: Search, permission: TASK_READ },
   { id: 'set-proxy', group: '系统设置', label: '设置 · 出站网络代理', desc: '统一管理 TMDB、Telegram、AI、通知的出站代理', to: '/settings?section=system&sub=network', keywords: ['代理', '出站代理', 'proxy', 'socks5', '科学', '网络'], icon: Network, permission: TASK_READ },
-  { id: 'sync-openlist', group: '网盘同步', label: '跨盘同步 · OpenList 地址配置', desc: '在跨盘/本地同步页配置 OpenList 服务地址与 Token', to: '/sync?openlist=1', keywords: ['openlist', 'alist', '挂载', '跨盘同步'], icon: Network, permission: SYNC_READ },
-  { id: 'set-plugins', group: '系统设置', label: '设置 · 插件管理', desc: '查看、启停或上传自定义扩展插件', to: '/settings?section=plugins', keywords: ['插件', 'plugin', '扩展'], icon: Puzzle, permission: PLUGIN_READ },
+  { id: 'set-plugins', group: '系统设置', label: '设置 · 插件扩展中心', desc: '管理官方内建扩展模块、自定义扩展插件与精选配方市场（含 Emby 观影周报）', to: '/settings?section=plugins', keywords: ['插件', 'plugin', '扩展', '观影周报', 'emby', 'jellyfin'], icon: Puzzle, permission: [PLUGIN_READ, TASK_READ, SYNC_READ] },
+  { id: 'ext-edge-gateway', group: '系统设置', label: '扩展 · 外部 302 边缘网关 (strmedge)', desc: '配对与管理外部边缘网关节点、心跳监测与失效推送', to: '/settings?section=plugins&builtin=edge_gateway', keywords: ['边缘网关', 'strmedge', 'edge', '节点', '配对', '302'], icon: Network, permission: TASK_READ },
+  { id: 'ext-site-checkin', group: '系统设置', label: '扩展 · 站点每日自动签到（聚影 / RE0 / HDHive）', desc: '集中管理聚影、RE0 与 HDHive 多账号每日自动签到', to: '/settings?section=plugins&builtin=site_checkin', keywords: ['签到', '自动签到', 'hdhive', '聚影', 're0', 'checkin'], icon: CalendarClock, permission: TASK_READ },
+  { id: 'ext-library-health', group: '系统设置', label: '扩展 · 媒体库健康巡检与周报', desc: '只读体检重复、低码率、无字幕、无封面与命名规范，支持导出与周报', to: '/settings?section=plugins&builtin=library_health', keywords: ['健康', '健康周报', '巡检', '体检', '低码率', '缺字幕', 'library_health'], icon: Activity, permission: TASK_READ },
+  { id: 'sync-openlist', group: '系统设置', label: '扩展 · OpenList 辅助连接', desc: '配置 OpenList 服务地址、Token 与播放逃生舱映射', to: '/settings?section=plugins&builtin=openlist_bridge', keywords: ['openlist', 'alist', '挂载', '跨盘同步', '逃生舱'], icon: Network, permission: [SYNC_READ, TASK_READ] },
   { id: 'set-login-bg', group: '系统设置', label: '设置 · 登录页外观', desc: '自定义登录页豆瓣剧照背景、模糊度与轮播', to: '/settings?section=system&sub=appearance', keywords: ['登录页', '背景', '外观', '壁纸'], icon: ImageIcon, permission: TASK_READ },
   { id: 'users', group: '系统设置', label: '用户与 RBAC 权限管理', desc: '管理多用户账号、角色与细粒度权限', to: '/users', keywords: ['用户', '权限', 'rbac', '角色', 'users'], icon: Users, permission: USER_READ },
   { id: 'docs', group: '帮助', label: '说明文档与使用手册', desc: '查看正则、TMDB、302、CAS、网盘路径与 AI 助手完整文档', to: '/docs', keywords: ['文档', '帮助', '说明', '教程', 'docs'], icon: BookOpen, permission: null },
@@ -137,11 +141,11 @@ export const SETTINGS_SEARCH_SHORTCUTS: SettingsSearchShortcut[] = [
   },
   {
     id: 'dl302_quark',
-    label: '夸克全场景转码 302 防限速策略',
+    label: '网盘专属播放策略（123 传输 / 夸克转码防限速）',
     tabLabel: '播放与 302',
     section: 'dl302',
     sub: 'quark',
-    keywords: ['夸克', 'quark', '转码', 'tv', '防限速', '原画', '302'],
+    keywords: ['网盘专属', '123', '123pan', '中转', '夸克', 'quark', '转码', 'tv', '防限速', '原画', '302'],
   },
   {
     id: 'dl302_cas',
@@ -214,18 +218,55 @@ export const SETTINGS_SEARCH_SHORTCUTS: SettingsSearchShortcut[] = [
   },
   {
     id: 'engine_search',
-    label: '资源搜索源与 HDHive 签到',
+    label: '资源搜索源连接与探活',
     tabLabel: 'TMDB、搜源与 AI',
     section: 'engines',
     sub: 'search',
-    keywords: ['搜索', '聚影', 're0', 'hdhive', '盘搜', '签到', 'search'],
+    keywords: ['搜索', '聚影', 're0', '盘搜', 'search'],
   },
   {
     id: 'plugins',
-    label: '插件管理与自定义扩展',
+    label: '插件管理与精选扩展市场（含观影周报）',
     tabLabel: '插件扩展',
     section: 'plugins',
-    keywords: ['插件', 'plugin', '扩展', '自定义'],
+    keywords: ['插件', 'plugin', '扩展', '自定义', '观影周报', 'emby', 'jellyfin'],
+    permission: [PLUGIN_READ, TASK_READ, SYNC_READ],
+  },
+  {
+    id: 'builtin_edge_gateway',
+    label: '外部 302 边缘网关 (strmedge)',
+    tabLabel: '插件扩展',
+    section: 'plugins',
+    builtin: 'edge_gateway',
+    keywords: ['边缘网关', 'edge', 'strmedge', '节点', '302'],
+    permission: TASK_READ,
+  },
+  {
+    id: 'builtin_site_checkin',
+    label: '站点每日自动签到（聚影 / RE0 / HDHive）',
+    tabLabel: '插件扩展',
+    section: 'plugins',
+    builtin: 'site_checkin',
+    keywords: ['签到', 'hdhive', '聚影', 're0', '自动签到'],
+    permission: TASK_READ,
+  },
+  {
+    id: 'builtin_library_health',
+    label: '媒体库健康巡检与周报',
+    tabLabel: '插件扩展',
+    section: 'plugins',
+    builtin: 'library_health',
+    keywords: ['健康', '巡检', '体检', '周报', '低码率', '无字幕'],
+    permission: TASK_READ,
+  },
+  {
+    id: 'builtin_openlist_bridge',
+    label: 'OpenList 辅助连接配置',
+    tabLabel: '插件扩展',
+    section: 'plugins',
+    builtin: 'openlist_bridge',
+    keywords: ['openlist', 'alist', '挂载', '跨盘同步'],
+    permission: [SYNC_READ, TASK_READ],
   },
   {
     id: 'sys_network',

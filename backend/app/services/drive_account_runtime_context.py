@@ -59,6 +59,9 @@ _NON_CREDENTIAL_PREVIEW_KEYS: frozenset[str] = frozenset(PREVIEW_STRIP_PATH_KEYS
         "pan123_transport",
         "quark_play_mode",
         "quark_download_api",
+        "mount_whitelist",
+        "transport_mode",
+        "link_ttl_sec",
         "enabled",
         "is_default",
     }
@@ -141,10 +144,7 @@ def build_account_runtime_context(
       确保任何旋转令牌（`refresh_token` / `__puus` / `SSON`）均正常持久化。
     """
     dt = str(drive_type or "").strip()
-    if dt not in AdapterFactory.get_supported_types():
-        raise bad_request("DRIVE_TYPE_INVALID", "不支持的驱动类型")
-
-    adapter_class = AdapterFactory.ADAPTER_MAP.get(dt)
+    adapter_class = AdapterFactory.get_adapter_class(dt)
     if adapter_class is None:
         raise bad_request("DRIVE_TYPE_INVALID", "不支持的驱动类型")
 

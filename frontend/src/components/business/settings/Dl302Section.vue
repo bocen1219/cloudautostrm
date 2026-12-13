@@ -13,7 +13,6 @@ import Dl302QuarkPanel from './dl302/Dl302QuarkPanel.vue'
 import Dl302CasPanel from './dl302/Dl302CasPanel.vue'
 import Dl302WebDavPanel from './dl302/Dl302WebDavPanel.vue'
 import Dl302ReverseProxyPanel from './dl302/Dl302ReverseProxyPanel.vue'
-import Dl302EdgeGatewayPanel from './dl302/Dl302EdgeGatewayPanel.vue'
 import Dl302StrmOpsPanel from './dl302/Dl302StrmOpsPanel.vue'
 import { DL302_CTX_KEY, useDl302State, type Dl302Mode } from './dl302/useDl302State'
 import { registerSettingsDirtyChecker } from '@/composables/useSettingsDirtyGuard'
@@ -50,11 +49,10 @@ const {
 
 const POLICY_SUB_DESCRIPTIONS: Record<string, string> = {
   routes: '8 大网盘直链路由、负载均衡与片头首段 LRU 缓存',
-  quark: '夸克全场景转码与防限速策略',
+  quark: '123 云盘播放传输策略与夸克全场景转码/防限速策略',
   webdav: '只读媒体库 /dav/ 与多子账号 302 直连',
   cas: '跨盘零流量秒传备源，主盘限速或失效时自动切盘播放',
   proxy: '不改内网 .strm，让外网 Emby/Jellyfin 经 8097 自动 302 直连网盘',
-  edge: 'External Edge Protocol v1：外部 302 边缘网关配对、HMAC 解析与失效推送',
 }
 
 const policyRailItems = computed<SettingsSubRailItem[]>(() =>
@@ -146,7 +144,7 @@ const policyRailItems = computed<SettingsSubRailItem[]>(() =>
     <div v-if="props.mode === 'policy'" class="mb-5">
       <h2 class="text-base font-semibold text-[hsl(var(--foreground))]">播放与 302</h2>
       <p class="mt-0.5 text-xs text-[hsl(var(--muted-foreground))]">
-        管理 8 大直连/反代网盘直链路由、多账号负载均衡、夸克转码策略，以及跨盘秒传与播放器反代进阶能力
+        管理 8 大直连/反代网盘直链路由、多账号负载均衡、网盘专属策略，以及跨盘秒传与播放器反代进阶能力
       </p>
     </div>
 
@@ -217,9 +215,6 @@ const policyRailItems = computed<SettingsSubRailItem[]>(() =>
 
         <!-- ================= 反代设置 ================= -->
         <Dl302ReverseProxyPanel v-if="props.mode === 'policy' || props.mode === 'full'" />
-
-        <!-- ================= 外部边缘网关（External Edge Protocol v1） ================= -->
-        <Dl302EdgeGatewayPanel v-if="props.mode === 'policy' && policySubTab === 'edge'" />
 
         <!-- ================= STRM 运维与播放会话日志 ================= -->
         <Dl302StrmOpsPanel v-if="props.mode === 'strm' || props.mode === 'full'" />

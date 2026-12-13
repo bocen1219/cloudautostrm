@@ -31,7 +31,7 @@ import {
   ToastDescription,
   ToastClose,
 } from 'radix-vue'
-import { copyDiagnosticText } from '@/lib/errorCatalog'
+import { copyToClipboard } from '@/lib/clipboard'
 import { cn } from '@/lib/utils'
 import type { ToastVariant } from '@/composables/useToast'
 
@@ -60,7 +60,7 @@ const rootClass = computed(() =>
 
 async function handleCopyDiagnostic() {
   if (!props.diagnostic) return
-  const ok = await copyDiagnosticText(props.diagnostic)
+  const ok = await copyToClipboard(props.diagnostic)
   if (ok) {
     copied.value = true
     setTimeout(() => {
@@ -77,11 +77,11 @@ async function handleCopyDiagnostic() {
     :class="rootClass"
     @update:open="(val) => emit('update:open', val)"
   >
-    <div class="grid gap-1">
-      <ToastTitle class="text-sm font-semibold">
+    <div class="grid min-w-0 flex-1 gap-1">
+      <ToastTitle class="break-words text-sm font-semibold [overflow-wrap:anywhere]">
         {{ title }}
       </ToastTitle>
-      <ToastDescription v-if="description" class="text-xs opacity-90">
+      <ToastDescription v-if="description" class="break-words text-xs opacity-90 [overflow-wrap:anywhere]">
         {{ description }}
       </ToastDescription>
       <div v-if="diagnostic" class="mt-1">
@@ -90,7 +90,7 @@ async function handleCopyDiagnostic() {
           class="inline-flex items-center rounded-md border border-white/30 bg-white/10 px-2 py-0.5 text-[11px] font-medium hover:bg-white/20 transition cursor-pointer"
           @click.stop="handleCopyDiagnostic"
         >
-          {{ copied ? '已复制诊断信息' : '复制诊断' }}
+          {{ copied ? '已复制脱敏摘要' : '复制排障摘要' }}
         </button>
       </div>
     </div>

@@ -34,6 +34,7 @@ import { fetchOrganizeRecords, fetchOrganizeWorkItems } from '@/api/organizeHub'
 import { useAgentDrawer } from '@/composables/useAgentDrawer'
 import { useDriveTopologyMode } from '@/composables/useDriveTopologyMode'
 import { useToast } from '@/composables/useToast'
+import { useUiPreferences } from '@/composables/useUiPreferences'
 import { TASK_WRITE } from '@/constants/permissions'
 import { formatBytes } from '@/lib/capacity'
 import { extractErrorMessage } from '@/lib/driveAuth'
@@ -50,6 +51,7 @@ const router = useRouter()
 const auth = useAuthStore()
 const canWrite = computed(() => auth.permissions.includes(TASK_WRITE))
 const { toast } = useToast()
+const { prefs: uiPrefs, syncedFromServer: uiPrefsSynced, patchPrefs: patchUiPrefs } = useUiPreferences()
 const { openDrawer: openAgentDrawer } = useAgentDrawer()
 const topology = useDriveTopologyMode()
 const showAccountFilter = computed(
@@ -172,13 +174,51 @@ const abnormalOnPageCount = computed(
   () => items.value.filter((r) => r.status === 'failed' || r.status === 'needs_confirm').length,
 )
 
-function persistPref() {
+function writeLocalPref() {
   try {
     localStorage.setItem(PREF_KEY, JSON.stringify({ group_by: filters.group_by, page_size: filters.page_size }))
   } catch {
     // ignore
   }
 }
+
+function persistPref() {
+  writeLocalPref()
+  void patchUiPrefs({
+    organize_view_prefs: {
+      group_by: filters.group_by,
+      page_size: filters.page_size,
+    },
+  })
+}
+
+let organizeMounted = false
+watch(
+  () => [uiPrefsSynced.value, uiPrefs.organize_view_prefs] as const,
+  ([synced, remote]) => {
+    if (!synced || !remote || typeof remote !== 'object') return
+    const nextGroup = remote.group_by === 'work' ? 'work' : remote.group_by === 'item' ? 'item' : null
+    const rawPageSize = Number(remote.page_size)
+    const nextPageSize = [20, 30, 50, 100].includes(rawPageSize) ? rawPageSize : null
+    let changed = false
+    if (nextGroup && nextGroup !== filters.group_by) {
+      filters.group_by = nextGroup
+      changed = true
+    }
+    if (nextPageSize && nextPageSize !== filters.page_size) {
+      filters.page_size = nextPageSize
+      changed = true
+    }
+    if (changed) {
+      writeLocalPref()
+      if (organizeMounted) {
+        filters.page = 1
+        void loadRecords()
+      }
+    }
+  },
+  { immediate: true, deep: true },
+)
 
 let searchDebounce: ReturnType<typeof setTimeout> | null = null
 let loadSeq = 0
@@ -491,12 +531,14 @@ watch(
 )
 
 onMounted(() => {
+  organizeMounted = true
   void loadRecords()
   window.addEventListener('keydown', handleGlobalKeydown)
   window.addEventListener('click', handleGlobalClick)
 })
 
 onBeforeUnmount(() => {
+  organizeMounted = false
   window.removeEventListener('keydown', handleGlobalKeydown)
   window.removeEventListener('click', handleGlobalClick)
   if (searchDebounce) {

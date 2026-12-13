@@ -93,7 +93,8 @@ def _resolve_drive_account_id(db: Session, account_name: str) -> int | None:
 
 def _resolve_dir_fid(adapter: Any, savepath: str) -> str | None:
     if savepath == "/":
-        return "0"
+        from app.services.lsdir_engine.profiles import get_drive_scan_profile
+        return str(get_drive_scan_profile(str(getattr(adapter, "DRIVE_TYPE", "") or "")).root_fid or "0")
     fid_list = adapter.get_fids([savepath]) or []
     match = None
     for item in fid_list:

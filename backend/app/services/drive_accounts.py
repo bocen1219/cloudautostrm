@@ -25,6 +25,7 @@ from app.models.task import Task
 from app.services.drive_account_auth_sessions import create_auth_session
 from app.services.drive_account_roles import prepare_atomic_master_promotion
 from app.services.playback_sync import clear_account_error_cooldown_on_probe_ok
+from app.services.openlist_drive_plugin import guard_openlist_account_payload, is_openlist_account_dormant, is_openlist_drive_plugin_active, validate_drive_type_for_write, validate_openlist_account_before_save, verify_openlist_probe_no_dav_loop
 
 logger = logging.getLogger(__name__)
 
@@ -146,8 +147,8 @@ def resolve_account_for_drive_type(db: Session, drive_type: str) -> DriveAccount
         .scalars()
         .all()
     )
-    from app.services.drive_account_roles import get_account_role
-    non_sub = [r for r in rows if get_account_role(r) != "sub_player"]
+    from app.services.drive_account_roles import get_account_role, is_non_ingest_role
+    non_sub = [r for r in rows if not is_non_ingest_role(get_account_role(r))]
     pool = non_sub or rows
     active_rows = [r for r in pool if str(r.runtime_status or "").strip().lower() in ("", "active")]
     return active_rows[0] if active_rows else (pool[0] if pool else None)
@@ -306,8 +307,8 @@ def get_drive_account(db: Session, account_id: int) -> DriveAccount:
 
 
 def create_drive_account(db: Session, **payload) -> DriveAccount:
-    if payload['drive_type'] not in AdapterFactory.get_supported_types():
-        raise bad_request('DRIVE_TYPE_INVALID', '不支持的驱动类型')
+    validate_drive_type_for_write(payload['drive_type'], db)
+    validate_openlist_account_before_save(payload['drive_type'], payload.get('config'), db=db)
     exists = db.execute(select(DriveAccount.id).where(DriveAccount.name == payload['name'])).first()
     if exists:
         raise bad_request('DRIVE_ACCOUNT_EXISTS', '驱动账号名称已存在')
@@ -344,6 +345,10 @@ def create_drive_account(db: Session, **payload) -> DriveAccount:
 
 def update_drive_account(db: Session, account_id: int, **payload) -> DriveAccount:
     account = get_drive_account(db, account_id)
+    if str(account.drive_type or "").strip().lower() == "openlist":
+        validate_drive_type_for_write("openlist", db)
+        if 'config' in payload or 'cookie' in payload:
+            validate_openlist_account_before_save("openlist", payload.get('config'), existing_config=AdapterRegistry.parse_config_json("openlist", account.config_json, account.cookie), db=db)
     old_name = str(account.name or "")
     new_name = str(payload.get("name") or "").strip() if payload.get("name") is not None else old_name
     if new_name and new_name != old_name:
@@ -536,6 +541,7 @@ def probe_drive_account(db: Session, account_id: int) -> DriveAccount:
     _rollback_clean_session_transaction(db)
     with SessionLocal() as rdb:
         snapshot = _load_drive_account_snapshot(rdb, account_id)
+    if is_openlist_account_dormant(snapshot.drive_type): return get_drive_account(db, account_id)
     runtime_config = AdapterRegistry.parse_config_json(snapshot.drive_type, snapshot.config_json, snapshot.cookie)
     outcome = _probe_drive_account_snapshot(snapshot)
     with SessionLocal() as wdb:
@@ -671,7 +677,7 @@ def _rollback_clean_session_transaction(db: Session) -> None:
 
 
 def supported_drive_types() -> list[dict[str, str]]:
-    return AdapterRegistry.supported_drive_types()
+    return AdapterRegistry.supported_drive_types(include_openlist_plugin=is_openlist_drive_plugin_active())
 
 
 def resolve_drive_account_config(account: DriveAccount) -> dict:
@@ -1381,6 +1387,9 @@ def _probe_drive_account_snapshot(snapshot: DriveAccountSnapshot) -> DriveAccoun
         if adapter is not None:
             try:
                 ok = adapter.init()
+                if ok and snapshot.drive_type == "openlist":
+                    try: verify_openlist_probe_no_dav_loop(adapter, runtime_config)
+                    except ApiError as loop_exc: ok, adapter.last_init_error = False, loop_exc.message
                 runtime_status = "active" if ok else "inactive"
                 adapter_err = str(getattr(adapter, "last_init_error", "") or "").strip()
                 if adapter_err:
@@ -1559,7 +1568,7 @@ def _normalize_account_payload(
     existing_config: dict[str, Any] = {}
     if current_config_json is not None or current_cookie is not None:
         existing_config = AdapterRegistry.parse_config_json(drive_type, current_config_json, current_cookie)
-
+    config, existing_config = guard_openlist_account_payload(drive_type, config, existing_config)
     if config is not None:
         # R2-46: 真正按键合并——未提交的键一律从 existing_config 继承，显式传 "" 才清空，传 **** 保留原密文
         merged_incoming: dict[str, Any] = dict(existing_config) if existing_config else {}
@@ -1743,8 +1752,7 @@ def preview_browse_drive_account_dirs(
     from app.services.monitor_organize import applier
 
     dt = str(drive_type or "").strip()
-    if dt not in AdapterFactory.get_supported_types():
-        raise bad_request("DRIVE_TYPE_INVALID", "不支持的驱动类型")
+    validate_drive_type_for_write(dt)
 
     norm_path = _normalize_preview_cloud_path(path)
 
@@ -1802,7 +1810,7 @@ def preview_browse_drive_account_dirs(
         try:
             with drive_op_priority(PRIORITY_INTERACTIVE):
                 if norm_path == "/":
-                    dir_fid = "0"
+                    dir_fid = prof.root_fid or "0"
                 elif prof.dir_id_mode == "path":
                     dir_fid = norm_path
                 else:

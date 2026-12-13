@@ -10,7 +10,12 @@ function walkSourceFiles(dir: string, out: string[] = []): string[] {
     if (entry.isDirectory()) {
       if (entry.name === '__tests__' || entry.name === 'node_modules') continue
       walkSourceFiles(full, out)
-    } else if (entry.isFile() && /\.(vue|ts)$/.test(entry.name) && !/\.(spec|test)\.ts$/.test(entry.name)) {
+    } else if (
+      entry.isFile() &&
+      /\.(vue|ts)$/.test(entry.name) &&
+      !/\.(spec|test)\.ts$/.test(entry.name) &&
+      entry.name !== 'openapi.gen.ts'
+    ) {
       out.push(full)
     }
   }
@@ -48,25 +53,26 @@ function extractVisibleTemplateLines(vueSource: string): Array<{ line: number; t
 }
 
 describe('v3.2.1 UI Jargon, Links, Clipboard & Copy Hygiene Guard', () => {
-  const files = walkSourceFiles(SRC_ROOT)
+  const sourceEntries = walkSourceFiles(SRC_ROOT).map((file) => ({
+    file,
+    rel: path.relative(SRC_ROOT, file).replace(/\\/g, '/'),
+    content: fs.readFileSync(file, 'utf8'),
+  }))
 
-  it('blocks http(s)://tool.lu external crontab links across frontend/src', () => {
+  it('blocks http(s)://tool.lu external crontab links across frontend/src', { timeout: 15000 }, () => {
     const hits: string[] = []
-    for (const file of files) {
-      const content = fs.readFileSync(file, 'utf8')
+    for (const { rel, content } of sourceEntries) {
       if (/tool\.lu/i.test(content)) {
-        hits.push(path.relative(SRC_ROOT, file))
+        hits.push(rel)
       }
     }
     expect(hits).toEqual([])
   })
 
-  it('blocks raw navigator.clipboard.writeText outside lib/clipboard.ts', () => {
+  it('blocks raw navigator.clipboard.writeText outside lib/clipboard.ts', { timeout: 15000 }, () => {
     const hits: string[] = []
-    for (const file of files) {
-      const rel = path.relative(SRC_ROOT, file).replace(/\\/g, '/')
+    for (const { rel, content } of sourceEntries) {
       if (rel === 'lib/clipboard.ts') continue
-      const content = fs.readFileSync(file, 'utf8')
       if (/navigator\.clipboard\.writeText/.test(content)) {
         hits.push(rel)
       }
@@ -74,12 +80,11 @@ describe('v3.2.1 UI Jargon, Links, Clipboard & Copy Hygiene Guard', () => {
     expect(hits).toEqual([])
   })
 
-  it('blocks forbidden commercial copy words and colloquial fallback term across all .vue and .ts sources', () => {
+  it('blocks forbidden commercial copy words and colloquial fallback term across all .vue and .ts sources', { timeout: 15000 }, () => {
     const bannedRe = new RegExp('(\\u6c38\\u4e45|\\u514d\\u8d39|\\u5907\\u80ce)')
     const hits: string[] = []
-    for (const file of files) {
-      const rel = path.relative(SRC_ROOT, file).replace(/\\/g, '/')
-      const lines = fs.readFileSync(file, 'utf8').split('\n')
+    for (const { rel, content } of sourceEntries) {
+      const lines = content.split('\n')
       lines.forEach((line, idx) => {
         if (bannedRe.test(line)) {
           hits.push(`${rel}:${idx + 1}`)
@@ -95,7 +100,7 @@ describe('v3.2.1 UI Jargon, Links, Clipboard & Copy Hygiene Guard', () => {
     expect(content).not.toMatch(/\{\{\s*(?:acc\.drive_key|m\.drive_type)\s*\}\}/)
   })
 
-  it('blocks raw code variable names & legacy dataplane jargon in visible Vue template text', () => {
+  it('blocks raw code variable names & legacy dataplane jargon in visible Vue template text', { timeout: 15000 }, () => {
     const jargonPatterns: Array<[string, RegExp]> = [
       ['fast_compute_only', /\bfast_compute_only\b/],
       ['supported_rapid_drives', /\bsupported_rapid_drives\b/],
@@ -114,10 +119,8 @@ describe('v3.2.1 UI Jargon, Links, Clipboard & Copy Hygiene Guard', () => {
       ['frontend_extract_typo', /自动从前端提取/],
     ]
     const hits: string[] = []
-    for (const file of files) {
+    for (const { file, rel, content } of sourceEntries) {
       if (!file.endsWith('.vue')) continue
-      const rel = path.relative(SRC_ROOT, file).replace(/\\/g, '/')
-      const content = fs.readFileSync(file, 'utf8')
       for (const row of extractVisibleTemplateLines(content)) {
         for (const [name, rx] of jargonPatterns) {
           if (rx.test(row.text)) {

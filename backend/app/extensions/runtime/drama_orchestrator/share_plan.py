@@ -22,13 +22,14 @@ from app.extensions.runtime.drama_orchestrator.common import (
     _is_video_name,
     _normalize_name,
 )
+from app.extensions.runtime.drama_orchestrator.share_plan_stage import DramaSharePlanStageMixin
 from app.extensions.runtime.magic_rename import MagicRename
 from app.services.media_parser import extract_existing_dest_episodes, summarize_directory_episodes
 
 logger = logging.getLogger(__name__)
 
 
-class DramaSharePlanMixin:
+class DramaSharePlanMixin(DramaSharePlanStageMixin):
     def _allow_archives_for_task(self) -> bool:
         extra = self.task_data.get("extra") if isinstance(self.task_data.get("extra"), dict) else {}
         addition = self.task_data.get("addition") if isinstance(self.task_data.get("addition"), dict) else {}
@@ -221,6 +222,7 @@ class DramaSharePlanMixin:
         candidates = self._plan_transfer_collect_candidates(
             share_files=share_files,
             dest_filename_list=dest_filename_list,
+            dest_file_list=dest_file_list,
             mr=mr,
             taskname=taskname,
             pattern=pattern,
@@ -256,11 +258,66 @@ class DramaSharePlanMixin:
             to_ts=_to_ts,
         )
 
+    def _should_filter_out_root_file(
+        self,
+        origin_name: str,
+        *,
+        file_size: Any = None,
+        selected_fids: set[str] | None,
+        allow_archives: bool,
+        task_exclude_kws: list[str],
+        pattern: str,
+        v_extra_pol: str,
+        v_extra_kws: Any,
+        tmdb_media_type: str,
+        tmdb_tv_seasons_full: list[Any] | None,
+        tmdb_series_title: str | None,
+    ) -> bool:
+        from app.services.library_episode_dedup import is_transfer_junk
+
+        if selected_fids is None and is_transfer_junk(origin_name, allow_archives=allow_archives, file_size=file_size):
+            self._line(f"跳过: 过滤非媒体/归档/引流广告文件 {origin_name}")
+            return True
+        if selected_fids is None and task_exclude_kws:
+            from app.services.monitor_organize.episode_seq import match_exclude_keyword
+
+            hit_ex_kw = match_exclude_keyword(origin_name, task_exclude_kws)
+            if hit_ex_kw:
+                self._line(f"跳过: 命中任务排除关键词「{hit_ex_kw}」 {origin_name}")
+                return True
+        if selected_fids is None and v_extra_pol == "exclude" and not pattern.strip():
+            from app.extensions.runtime.guessit_fallback import check_variety_extra_excluded
+
+            ex_hit, ex_kw = check_variety_extra_excluded(
+                origin_name,
+                variety_extra_policy=v_extra_pol,
+                variety_extra_keywords=v_extra_kws if isinstance(v_extra_kws, (list, tuple)) else None,
+            )
+            if ex_hit:
+                self._line(f"跳过: 已按同步综艺加更排除策略跳过（命中 {ex_kw}） {origin_name}")
+                return True
+        if (
+            selected_fids is None
+            and _is_video_name(origin_name)
+            and self._should_skip_tmdb_season_unmatched(
+                origin_name,
+                parent_dir=str(self.task_data.get("taskname") or ""),
+                variety_episode_mode=str(self.task_data.get("variety_episode_mode") or "").strip() or None,
+                tmdb_media_type=tmdb_media_type,
+                tv_seasons_full=tmdb_tv_seasons_full,
+                tmdb_title=str(tmdb_series_title or ""),
+            )
+        ):
+            self._line(f"跳过: TMDB 全季未匹配到任何候选剧集（已开启跳过未匹配） {origin_name}")
+            return True
+        return False
+
     def _plan_transfer_collect_candidates(
         self,
         *,
         share_files: list[dict[str, Any]],
         dest_filename_list: list[str],
+        dest_file_list: list[dict[str, Any]] | None = None,
         mr: MagicRename,
         taskname: str,
         pattern: str,
@@ -285,6 +342,10 @@ class DramaSharePlanMixin:
         to_ts: Any,
     ) -> list[dict[str, Any]]:
         task_exclude_kws = self._task_exclude_keywords()
+        allow_archives = self._allow_archives_for_task()
+        v_extra_pol = str(self.task_data.get("variety_extra_policy") or "").strip().lower()
+        v_extra_kws = self.task_data.get("variety_extra_keywords")
+        flat_parent_hint = str(getattr(self, "_share_title", "") or "").replace("\\", "/").replace("/", " ").strip()
         candidates: list[dict[str, Any]] = []
         for raw in share_files:
             fid = _get_fid(raw)
@@ -304,46 +365,19 @@ class DramaSharePlanMixin:
                 continue
             file_name_re = origin_name
             if not _is_dir(raw):
-                from app.services.library_episode_dedup import is_transfer_junk
-
-                allow_archives = self._allow_archives_for_task()
-                if selected_fids is None and is_transfer_junk(origin_name, allow_archives=allow_archives):
-                    self._line(f"跳过: 过滤非媒体/归档文件 {origin_name}")
-                    continue
-                is_archive = _is_archive_name(origin_name)
-                if selected_fids is None and task_exclude_kws:
-                    from app.services.monitor_organize.episode_seq import match_exclude_keyword
-
-                    hit_ex_kw = match_exclude_keyword(origin_name, task_exclude_kws)
-                    if hit_ex_kw:
-                        self._line(f"跳过: 命中任务排除关键词「{hit_ex_kw}」 {origin_name}")
-                        continue
-                v_extra_pol = str(self.task_data.get("variety_extra_policy") or "").strip().lower()
-                v_extra_kws = self.task_data.get("variety_extra_keywords")
-                if selected_fids is None and v_extra_pol == "exclude" and not pattern.strip():
-                    from app.extensions.runtime.guessit_fallback import check_variety_extra_excluded
-
-                    ex_hit, ex_kw = check_variety_extra_excluded(
-                        origin_name,
-                        variety_extra_policy=v_extra_pol,
-                        variety_extra_keywords=v_extra_kws if isinstance(v_extra_kws, (list, tuple)) else None,
-                    )
-                    if ex_hit:
-                        self._line(f"跳过: 已按同步综艺加更排除策略跳过（命中 {ex_kw}） {origin_name}")
-                        continue
-                if (
-                    selected_fids is None
-                    and _is_video_name(origin_name)
-                    and self._should_skip_tmdb_season_unmatched(
-                        origin_name,
-                        parent_dir=str(self.task_data.get("taskname") or ""),
-                        variety_episode_mode=str(self.task_data.get("variety_episode_mode") or "").strip() or None,
-                        tmdb_media_type=tmdb_media_type,
-                        tv_seasons_full=tmdb_tv_seasons_full,
-                        tmdb_title=str(tmdb_series_title or ""),
-                    )
+                if self._should_filter_out_root_file(
+                    origin_name,
+                    file_size=raw.get("size"),
+                    selected_fids=selected_fids,
+                    allow_archives=allow_archives,
+                    task_exclude_kws=task_exclude_kws,
+                    pattern=pattern,
+                    v_extra_pol=v_extra_pol,
+                    v_extra_kws=v_extra_kws,
+                    tmdb_media_type=tmdb_media_type,
+                    tmdb_tv_seasons_full=tmdb_tv_seasons_full,
+                    tmdb_series_title=tmdb_series_title,
                 ):
-                    self._line(f"跳过: TMDB 全季未匹配到任何候选剧集（已开启跳过未匹配） {origin_name}")
                     continue
                 file_name_re = self._resolve_root_file_target_name(
                     origin_name=origin_name,
@@ -361,7 +395,7 @@ class DramaSharePlanMixin:
                     tmdb_media_type=tmdb_media_type,
                     selected_fids=selected_fids,
                     allow_archives=allow_archives,
-                    is_archive=is_archive,
+                    is_archive=_is_archive_name(origin_name),
                     v_extra_pol=v_extra_pol,
                     v_extra_kws=v_extra_kws,
                     root_parent_ctx=root_parent_ctx,
@@ -370,8 +404,15 @@ class DramaSharePlanMixin:
                 )
                 if file_name_re is None:
                     continue
+            cand_full_path = f"{root_parent_ctx}/{origin_name}" if root_parent_ctx else origin_name
             existing_metas = (
-                self._lookup_library_existing_metas(origin_name)
+                self._lookup_library_existing_metas(
+                    origin_name,
+                    target_name=file_name_re,
+                    parent_dir=root_parent_ctx,
+                    full_path=cand_full_path,
+                    dest_file_list=dest_file_list,
+                )
                 if selected_fids is None and not _is_dir(raw)
                 else []
             )
@@ -381,12 +422,14 @@ class DramaSharePlanMixin:
                 raw=raw,
                 existing_metas=existing_metas,
                 dest_filename_list=dest_filename_list,
+                dest_file_list=dest_file_list,
+                parent_dir=root_parent_ctx,
+                full_path=cand_full_path,
                 mr=mr,
                 ignore_extension=ignore_extension,
                 selected_fids=selected_fids,
             ):
                 continue
-            flat_parent_hint = str(getattr(self, "_share_title", "") or "").replace("\\", "/").replace("/", " ").strip()
             q_decision = (
                 self._precheck_quality_gate(
                     origin_name=origin_name,
@@ -438,6 +481,9 @@ class DramaSharePlanMixin:
         raw: dict[str, Any],
         existing_metas: list[Any],
         dest_filename_list: list[str],
+        dest_file_list: list[dict[str, Any]] | None = None,
+        parent_dir: str = "",
+        full_path: str = "",
         mr: MagicRename,
         ignore_extension: bool,
         selected_fids: set[str] | None,
@@ -449,7 +495,7 @@ class DramaSharePlanMixin:
                     self._line(f"跳过: 历史已转存 origin={origin_name}")
                     return True
                 skip_after, after_reason = self._check_library_episode_dedup(
-                    origin_name, file_name_re, file_size=raw.get("size"), only_after_only=True
+                    origin_name, file_name_re, file_size=raw.get("size"), only_after_only=True, full_path=full_path,
                 )
                 if skip_after:
                     self._line(f"跳过: {after_reason} origin={origin_name}")
@@ -458,11 +504,31 @@ class DramaSharePlanMixin:
             if self._is_history_transferred(origin_name=origin_name, target_name=file_name_re):
                 self._line(f"跳过: 历史已转存 origin={origin_name} target={file_name_re}")
                 return True
-            skip_ep, skip_ep_reason = self._check_library_episode_dedup(origin_name, file_name_re, file_size=raw.get("size"))
+            skip_ep, skip_ep_reason = self._check_library_episode_dedup(
+                origin_name, file_name_re, file_size=raw.get("size"), full_path=full_path,
+            )
             if skip_ep:
                 self._line(f"跳过: {skip_ep_reason} origin={origin_name}")
                 return True
-            return bool(mr.is_exists(file_name_re, dest_filename_list, ignore_ext))
+            if mr.is_exists(file_name_re, dest_filename_list, ignore_ext):
+                return True
+            if not _is_dir(raw) and _is_video_name(origin_name) and (dest_file_list or dest_filename_list):
+                from app.services.drama_episode_slot import find_dest_slot_collision
+
+                hit_dest, hit_slot = find_dest_slot_collision(
+                    origin_name,
+                    file_name_re,
+                    dest_file_list=(dest_file_list if dest_file_list is not None else dest_filename_list),
+                    parent_dir=parent_dir,
+                    full_path=full_path,
+                    task_tmdb_title=str(self.task_data.get("tmdb_series_title") or self.task_data.get("taskname") or ""),
+                    media_type=str(self.task_data.get("tmdb_media_type") or ""),
+                    allow_hdr_variants_coexist=bool(self.task_data.get("allow_hdr_variants_coexist", False)),
+                )
+                if hit_dest is not None:
+                    self._line(f"跳过: 目标目录已存在同集（异名/跨格式命中 {hit_slot.ep_key or hit_dest.get('file_name', '')}） origin={origin_name}")
+                    return True
+            return False
         if mr.is_exists(file_name_re, dest_filename_list, ignore_ext):
             self._line(f"跳过: 目标目录已存在同名文件 {file_name_re}")
             return True
@@ -538,205 +604,3 @@ class DramaSharePlanMixin:
                 logger.debug("drama guessit/AI target skipped %s: %s", origin_name, exc)
                 return mr.sub(pattern, replace, origin_name)
         return mr.sub(pattern, replace, origin_name)
-
-    def _plan_transfer_finalize_plan(
-        self,
-        *,
-        candidates: list[dict[str, Any]],
-        dest_file_list: list[dict[str, Any]],
-        mr: MagicRename,
-        taskname: str,
-        replace: str,
-        ignore_extension: bool,
-        start_index: int,
-        selected_fids: set[str] | None,
-        to_ts: Any,
-    ) -> list[DramaPlanItem]:
-        if selected_fids is None and self.quality_policy is not None and self.quality_policy.enabled and candidates:
-            candidates = self._select_best_quality_entries(
-                candidates,
-                label_fn=lambda item: str(item.get("file_name") or ""),
-            )
-            committed_candidates: list[dict[str, Any]] = []
-            flat_parent_hint = str(getattr(self, "_share_title", "") or "").replace("\\", "/").replace("/", " ").strip()
-            for item in candidates:
-                if self._commit_quality_decision(
-                    item.get("q_decision"),
-                    origin_name=str(item.get("file_name") or ""),
-                    file_size=item.get("size"),
-                    context_label=str(item.get("file_name") or ""),
-                    parent_path=flat_parent_hint,
-                    context_hint=taskname,
-                ):
-                    committed_candidates.append(item)
-            candidates = committed_candidates
-
-        def _to_size(v):
-            try:
-                return int(v)
-            except Exception as exc:
-                logger.debug("解析文件大小失败 %r: %s", v, exc)
-                return None
-
-        best: dict[str, tuple[tuple[float, float], int]] = {}
-        for idx, f in enumerate(candidates):
-            target = str(f.get("file_name_re") or "")
-            if not target:
-                continue
-            key = os.path.splitext(target)[0] if ignore_extension else target
-            sz = _to_size(f.get("size"))
-            ts = to_ts(f.get("updated_at"))
-            score = (float(sz) if sz is not None else float("-inf"), ts if ts is not None else float("-inf"))
-            prev = best.get(key)
-            if prev is None or score > prev[0] or (score == prev[0] and idx > prev[1]):
-                best[key] = (score, idx)
-        keep_idx = set(v[1] for v in best.values())
-        candidates = [f for idx, f in enumerate(candidates) if idx in keep_idx]
-
-        if re.search(r"\{I+\}", replace or ""):
-            dest_for_index = [{"file_name": _get_name(raw), "dir": _is_dir(raw)} for raw in dest_file_list if _get_name(raw)]
-            mr.set_dir_file_list(dest_for_index, replace, start_index=start_index)
-            mr.sort_file_list(candidates, start_index=start_index)
-
-        plan: list[DramaPlanItem] = []
-        for f in candidates:
-            plan.append(
-                DramaPlanItem(
-                    fid=str(f["fid"]),
-                    fid_token=(str(f.get("fid_token")) if f.get("fid_token") is not None else None),
-                    origin_name=str(f["file_name"]),
-                    target_name=str(f["file_name_re"]),
-                    ep_key=f.get("ep_key"),
-                    quality_fallback=bool(f.get("quality_fallback") or False),
-                    replace_target=f.get("replace_target"),
-                    quality_label=str(f.get("quality_label") or ""),
-                )
-            )
-        return plan
-
-    def _sync_share_dir_stage_items(
-        self,
-        *,
-        sorted_items: list[dict[str, Any]],
-        share_dir_name: str,
-        effective_share_parent: str,
-        share_ctx_hint: str,
-        dest_file_names: set[str],
-        ignore_extension: bool,
-        allow_archives: bool,
-        file_pattern: re.Pattern[str] | None,
-        rename_cfg: dict[str, Any],
-        sibling_video_names: list[str],
-        subdir_summary: Any,
-        bypass_library_dedup: bool,
-    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-        from app.services.library_episode_dedup import is_transfer_junk
-
-        dir_raws: list[dict[str, Any]] = []
-        staged_files: list[dict[str, Any]] = []
-        selected_fids = self._selected_fid_set()
-        task_exclude_kws = self._task_exclude_keywords()
-
-        for raw in sorted_items:
-            name = _get_name(raw)
-            fid = _get_fid(raw)
-            if not name or not fid:
-                continue
-            if _is_dir(raw):
-                dir_raws.append(raw)
-                continue
-            if file_pattern and not file_pattern.search(name):
-                self._line(f"跳过: 未命中过滤规则 {share_dir_name}/{name}")
-                continue
-            if is_transfer_junk(name, allow_archives=allow_archives):
-                self._line(f"跳过: 过滤非媒体/归档文件 {share_dir_name}/{name}")
-                continue
-            if not _has_file_extension(name):
-                self._line(f"跳过: 无扩展名文件 {name}")
-                continue
-            is_video_or_archive = _is_video_name(name) or (allow_archives and _is_archive_name(name))
-            if selected_fids is None and task_exclude_kws:
-                from app.services.monitor_organize.episode_seq import match_exclude_keyword
-
-                hit_ex_kw = match_exclude_keyword(name, task_exclude_kws)
-                if hit_ex_kw:
-                    self._line(f"跳过: 命中任务排除关键词「{hit_ex_kw}」 {share_dir_name}/{name}")
-                    continue
-            if (
-                rename_cfg["variety_extra_policy"] == "exclude"
-                and not rename_cfg["conv_pattern"].strip()
-                and is_video_or_archive
-            ):
-                from app.extensions.runtime.guessit_fallback import check_variety_extra_excluded
-
-                ex_hit, ex_kw = check_variety_extra_excluded(
-                    name,
-                    variety_extra_policy=rename_cfg["variety_extra_policy"],
-                    variety_extra_keywords=rename_cfg["variety_extra_keywords"],
-                )
-                if ex_hit:
-                    self._line(f"跳过: 已按同步综艺加更排除策略跳过（命中 {ex_kw}） {share_dir_name}/{name}")
-                    continue
-            if (
-                selected_fids is None
-                and _is_video_name(name)
-                and self._should_skip_tmdb_season_unmatched(
-                    name,
-                    parent_dir=str(share_dir_name or self.task_data.get("taskname") or ""),
-                    variety_episode_mode=rename_cfg.get("variety_episode_mode"),
-                    tmdb_media_type=rename_cfg.get("tmdb_media_type"),
-                    tv_seasons_full=rename_cfg.get("tmdb_tv_seasons_full"),
-                    tmdb_title=str(rename_cfg.get("tmdb_series_title") or ""),
-                )
-            ):
-                self._line(f"跳过: TMDB 全季未匹配到任何候选剧集（已开启跳过未匹配） {share_dir_name}/{name}")
-                continue
-            target_name = (
-                self._resolve_subdir_target_name(name, cfg=rename_cfg, sibling_names=sibling_video_names, parent_dir=effective_share_parent, dir_summary=subdir_summary, existing_dest_episodes=extract_existing_dest_episodes(dest_file_names))
-                if is_video_or_archive
-                else name
-            )
-            existing_metas = [] if bypass_library_dedup else self._lookup_library_existing_metas(name)
-            if existing_metas:
-                if _normalize_name(name, ignore_extension) in dest_file_names:
-                    continue
-                if self._is_history_transferred(origin_name=name, target_name=""):
-                    self._line(f"跳过: 历史已转存 origin={name}")
-                    continue
-                skip_after, after_reason = self._check_library_episode_dedup(
-                    name, target_name, file_size=raw.get("size"), only_after_only=True
-                )
-                if skip_after:
-                    self._line(f"跳过: {after_reason} file={share_dir_name}/{name}")
-                    continue
-            else:
-                if (
-                    _normalize_name(name, ignore_extension) in dest_file_names
-                    or _normalize_name(target_name, ignore_extension) in dest_file_names
-                ):
-                    continue
-                if not bypass_library_dedup:
-                    if self._is_history_transferred(origin_name=name, target_name=target_name):
-                        self._line(f"跳过: 历史已转存 origin={name} target={target_name}")
-                        continue
-                    skip_ep, skip_ep_reason = self._check_library_episode_dedup(
-                        name, target_name, file_size=raw.get("size")
-                    )
-                    if skip_ep:
-                        self._line(f"跳过: {skip_ep_reason} file={share_dir_name}/{name}")
-                        continue
-            q_decision = self._precheck_quality_gate(
-                origin_name=name,
-                file_size=raw.get("size"),
-                context_label=f"{share_dir_name}/{name}",
-                existing_metas=existing_metas or None,
-                parent_path=effective_share_parent,
-                context_hint=share_ctx_hint,
-            )
-            if q_decision is not None and q_decision.action in (
-                "skip_cam_blocked", "skip_oversize", "skip_dv_excluded",
-                "skip_already_saved_ep", "skip_existing", "skip_existing_quality_ok",
-            ):
-                continue
-            staged_files.append({"raw": raw, "name": name, "fid": fid, "target_name": target_name, "q_decision": q_decision})
-        return dir_raws, staged_files

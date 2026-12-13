@@ -241,7 +241,7 @@ describe('v3.1.0 Multi-account offloading UI contracts', () => {
     expect(html).toContain('按访问 IP 固定子号')
     expect(html).toContain('按播放器设备固定子号')
     expect(html).toContain('临时转存等待超时 (3–30 秒)')
-    expect(html).toContain('复用片头缓存')
+    expect(html).not.toContain('123 云盘播放传输策略')
     expect(html).not.toContain('自动均衡（历史兼容开关）')
     expect(html).toContain('夸克主库')
     expect(html).toContain('夸克播放子号1')

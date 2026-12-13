@@ -82,7 +82,7 @@ export type DriveAccountLsdirCacheStatus = {
   last_error?: string | null
 }
 
-export type DriveAccountRole = 'standalone' | 'master' | 'sub_player'
+export type DriveAccountRole = 'standalone' | 'master' | 'sub_player' | 'cas_backup'
 export type MasterPlaybackPolicy = 'master_fallback_only' | 'master_storage_only' | 'master_active'
 export type OffloadMode = 'auto' | 'post_ingest_mirror' | 'jit' | 'mirror_only'
 export type Cloud189StorageSpace = 'personal' | 'family'

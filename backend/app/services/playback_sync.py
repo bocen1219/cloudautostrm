@@ -23,6 +23,7 @@ DL302_CACHE_INVALIDATING_KEYS: frozenset[str] = frozenset(
         "dl2_strm_drives",
         "intranet_cidrs",
         "pan123_transport",
+        "guangya_transport",
         "quark_download_api",
         "quark_intranet_transport",
         "quark_play_mode",

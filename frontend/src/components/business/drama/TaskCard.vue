@@ -784,6 +784,13 @@ async function handleAutoSearchNow() {
                     ✨ 洗版 {{ it.replace_old_quality || '旧版' }} → {{ it.quality_label || it.quality || '高画质' }}
                   </span>
                   <span
+                    v-if="it.action === 'upgrade_replace' && it.same_stem_preserve_progress"
+                    class="shrink-0 rounded-full bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700 dark:text-emerald-300"
+                    title="同文件名跨封装（如 .mp4 → .mkv）原地更新 .strm，完整保留播放器观看进度"
+                  >
+                    保留播放进度
+                  </span>
+                  <span
                     v-else-if="(it.quality_label || it.quality) && (it.quality_label || it.quality) !== 'unknown'"
                     class="shrink-0 rounded-full bg-[hsl(var(--primary)/0.12)] px-1.5 py-0.5 text-[10px] font-medium text-[hsl(var(--primary))]"
                   >
@@ -793,6 +800,12 @@ async function handleAutoSearchNow() {
                 <span class="shrink-0 text-[hsl(var(--muted-foreground))]">{{ formatBytes(it.size) }}</span>
               </div>
             </div>
+          </div>
+          <div
+            v-else-if="!(transferPlanResult.waiting_items?.length) && !transferPlanResult.zero_link_preview && Number(transferPlanResult.total_share_files ?? 0) === 0"
+            class="rounded-xl border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-amber-700 dark:text-amber-300"
+          >
+            当前源分享未读取到任何文件（链接可能已失效、为空目录或提取码异常），请先验证链接或切换其他分享源。
           </div>
           <div v-else-if="!(transferPlanResult.waiting_items?.length)" class="rounded-xl bg-emerald-500/10 px-3 py-2 text-emerald-600 dark:text-emerald-400">
             所有集数均已入库或已存在，本次运行无需转存任何新文件。

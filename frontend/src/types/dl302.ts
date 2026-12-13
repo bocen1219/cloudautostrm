@@ -54,6 +54,7 @@ export type DL302SupportedAccount = {
   drive_name: string
   enabled: boolean
   is_default: boolean
+  account_role?: string
   runtime_status?: string | null
   nickname?: string | null
   username?: string | null
@@ -156,6 +157,7 @@ export type DL302Config = {
   quark_download_api?: 'auto' | 'tv' | 'web'
   quark_intranet_transport?: 'auto' | 'redirect' | 'proxy'
   pan123_transport?: 'redirect' | 'proxy' | 'wan_proxy'
+  guangya_transport?: 'auto' | 'redirect' | 'proxy'
   quark_play_mode?: 'all_streaming' | 'wan_streaming' | 'download'
   quark_wan_streaming_enabled?: boolean
   quark_lan_default_quality?: '4k' | 'super' | 'high' | 'low'

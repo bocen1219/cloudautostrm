@@ -536,20 +536,23 @@ class UCAdapter(AlibabaWebTvAdapterBase):
         runtime_config = cls.normalize_config(config)
         device_id = cls._ensure_tv_device_id(runtime_config)
         proxy_url = str(runtime_config.get("proxy_url") or "").strip() or None
-        payload = cls._tv_api_request(
-            "GET",
-            "/oauth/authorize",
-            device_id=device_id,
-            proxy_url=proxy_url,
-            params={
-                "auth_type": "code",
-                "client_id": cls.TV_CLIENT_ID,
-                "scope": "netdisk",
-                "qrcode": "1",
-                "qr_width": "460",
-                "qr_height": "460",
-            },
-        )
+        try:
+            payload = cls._tv_api_request(
+                "GET",
+                "/oauth/authorize",
+                device_id=device_id,
+                proxy_url=proxy_url,
+                params={
+                    "auth_type": "code",
+                    "client_id": cls.TV_CLIENT_ID,
+                    "scope": "netdisk",
+                    "qrcode": "1",
+                    "qr_width": "460",
+                    "qr_height": "460",
+                },
+            )
+        except Exception as exc:
+            return {"success": False, "message": str(exc) or "生成 UC TV 二维码失败"}
         data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
         qr_data = str(payload.get("qr_data") or data.get("qr_data") or data.get("qrData") or "").strip()
         query_token = str(payload.get("query_token") or data.get("query_token") or data.get("queryToken") or "").strip()
@@ -1472,34 +1475,12 @@ class UCAdapter(AlibabaWebTvAdapterBase):
         return fids
 
     def extract_url(self, url: str) -> Tuple[Optional[str], str, Any, List]:
-        """
-        解析UC网盘分享链接
-        
-        支持格式:
-        - https://drive.uc.cn/s/{share_id}
-        - https://drive.uc.cn/s/{share_id}?password=xxxx
-        """
-        import urllib.parse
+        """解析UC网盘分享链接（委托单一真相源 extract_share_url_for_adapter）。"""
+        from app.services.resource_share_identity import extract_share_url_for_adapter
 
-        # pwd_id
-        match_id = re.search(r"/s/(\w+)", url)
-        pwd_id = match_id.group(1) if match_id else None
-        
-        # passcode
-        match_pwd = re.search(r"(?:pwd|password)=(\w+)", url)
-        passcode = match_pwd.group(1) if match_pwd else ""
-        
-        # path: fid-name
-        paths = []
-        matches = re.findall(r"/(\w{32})-?([^/]+)?", url)
-        for match in matches:
-            fid = match[0]
-            name = urllib.parse.unquote(match[1]).replace("*101", "-") if match[1] else ""
-            paths.append({"fid": fid, "name": name})
-        
-        pdir_fid = paths[-1]["fid"] if matches else 0
-
-        return pwd_id, passcode, pdir_fid, paths
+        return extract_share_url_for_adapter(
+            url, drive_type="uc", default_pdir_fid=0, include_quark_paths=True
+        )
 
     def export_runtime_config(self) -> dict[str, Any]:
         payload = dict(self.config)

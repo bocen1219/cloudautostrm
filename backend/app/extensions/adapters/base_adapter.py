@@ -259,6 +259,8 @@ class BaseCloudDriveAdapter(ABC):
     delete_semantics: str = "unknown"
     supports_recycle: bool = False
     # v3.1.0: 临时加密分享创建与撤链能力位（子类按真实支持度覆盖；阿里云盘保持 False）
+    supports_soft_delete: bool = True
+    supports_share_transfer: bool = True
     supports_create_share: bool = False
     default_config: dict[str, Any] = {"cookie": ""}
     config_fields: list[dict[str, Any]] = [
@@ -899,6 +901,8 @@ class BaseCloudDriveAdapter(ABC):
             "config_fields": list(getattr(cls, "config_fields", []) or []),
             "supports_sign_in": cls.supports_sign_in_capability(),
             "sign_in_note": str(getattr(cls, "SIGN_IN_NOTE", "") or ""),
+            "supports_soft_delete": bool(getattr(cls, "supports_soft_delete", True)),
+            "supports_share_transfer": bool(getattr(cls, "supports_share_transfer", True)),
         }
 
     @classmethod
@@ -935,6 +939,10 @@ class BaseCloudDriveAdapter(ABC):
         "recycle_password",
         "default_transfer_dir",
         "default_library_root",
+        "base_url",
+        "mount_whitelist",
+        "transport_mode",
+        "link_ttl_sec",
     }
 
     @classmethod

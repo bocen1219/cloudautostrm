@@ -358,13 +358,26 @@ def _normalize_backend(raw: str | None) -> str:
     return val
 
 
+def _resolve_local_dl_base_url() -> str:
+    """v3.0.0+ 解析容器内本机 `/dl/` 入口：优先 MIGRATE_DL_BASE_URL，否则解析 DATAPLANE_LISTEN 端口（默认 :5115，绝不误用宿主机 WEB_PORT）。"""
+    import os
+
+    raw = str(getattr(settings, "migrate_dl_base_url", "") or "").strip().rstrip("/")
+    if raw:
+        return raw
+    listen_raw = str(os.getenv("DATAPLANE_LISTEN") or ":5115").strip()
+    port_part = listen_raw.rsplit(":", 1)[-1].strip() if ":" in listen_raw else listen_raw
+    port = port_part if port_part.isdigit() and 1 <= int(port_part) <= 65535 else "5115"
+    return f"http://127.0.0.1:{port}"
+
+
 def _build_source_dl_urls(src_row: DriveAccount, full_path: str) -> list[str]:
-    """按账号 302_path 构造本机 `/dl/<drive>/...` 候选读取地址（优先相对路径，次选完整路径）。"""
+    """按账号 302_path 构造本机 `/dl/<drive>/...` 候选读取地址（优先相对路径，次选完整路径；默认附加 mode=proxy 经 Go 数据面流代）。"""
     drive_type = str(getattr(src_row, "drive_type", "") or "").strip()
     route = DRIVE_TYPE_ROUTE_MAP.get(drive_type)
     if not route:
         return []
-    base_url = str(getattr(settings, "migrate_dl_base_url", "http://127.0.0.1:8000") or "http://127.0.0.1:8000").rstrip("/")
+    base_url = _resolve_local_dl_base_url()
     clean_full = _clean(full_path)
     candidates: list[str] = []
     for base in extract_dl302_cache_base_paths(src_row):
@@ -372,10 +385,10 @@ def _build_source_dl_urls(src_row: DriveAccount, full_path: str) -> list[str]:
         if clean_base != "/" and clean_full.startswith(clean_base + "/"):
             rel = clean_full[len(clean_base) :].lstrip("/")
             if rel:
-                candidates.append(f"{base_url}{route}/{quote(rel, safe='/')}")
+                candidates.append(f"{base_url}{route}/{quote(rel, safe='/')}?mode=proxy")
     full_rel = clean_full.lstrip("/")
     if full_rel:
-        full_url = f"{base_url}{route}/{quote(full_rel, safe='/')}"
+        full_url = f"{base_url}{route}/{quote(full_rel, safe='/')}?mode=proxy"
         if full_url not in candidates:
             candidates.append(full_url)
     return candidates
@@ -399,17 +412,132 @@ def _load_local_dl2_token() -> str:
         return ""
 
 
-def _resolve_adapter_direct_url(src_adapter: Any, fid: str) -> str:
-    get_dl = getattr(src_adapter, "get_download_url_by_fid", None)
-    if not callable(get_dl) or not fid:
+def _lookup_cached_pick_code(src_row: Any, fid: str, full_path: str) -> str:
+    """从本地 lsdir_cache 快速反查 115 pick_code，避免适配器直链回退时重复查盘或丢失 pick_code。"""
+    acc_id = int(getattr(src_row, "id", 0) or 0)
+    if acc_id <= 0 or (not fid and not full_path):
         return ""
     try:
-        sig = inspect.signature(get_dl)
-        if "user_agent" in sig.parameters:
-            return str(get_dl(fid, user_agent=_STREAM_USER_AGENT) or "").strip()
+        from app.db.session import SessionLocal
+        from app.models.drive_account_lsdir_cache import DriveAccountLsdirCache
+
+        with SessionLocal() as s:
+            if fid:
+                pc = s.execute(
+                    select(DriveAccountLsdirCache.pick_code).where(
+                        DriveAccountLsdirCache.account_id == acc_id,
+                        DriveAccountLsdirCache.fid == str(fid),
+                    ).limit(1)
+                ).scalar_one_or_none()
+                if pc and str(pc).strip():
+                    return str(pc).strip()
+            if full_path:
+                pc = s.execute(
+                    select(DriveAccountLsdirCache.pick_code).where(
+                        DriveAccountLsdirCache.account_id == acc_id,
+                        DriveAccountLsdirCache.full_path == _clean(full_path),
+                    ).limit(1)
+                ).scalar_one_or_none()
+                if pc and str(pc).strip():
+                    return str(pc).strip()
+    except Exception as exc:
+        logger.debug("migrate lookup cached pick_code skipped fid=%s err=%s", fid, exc)
+    return ""
+
+
+def _resolve_adapter_direct_stream_spec(
+    src_row: Any,
+    src_adapter: Any,
+    fid: str,
+    full_path: str = "",
+) -> tuple[str, dict[str, str], str]:
+    """统一解析适配器直链回退（兼容 get_download_info_by_fid 与 get_download_url_by_fid，保留 Cookie/UA/Referer 必需头与 115 pick_code）。"""
+    if not fid:
+        return "", {}, "缺少源文件 fid"
+    merged_headers: dict[str, str] = {"User-Agent": _STREAM_USER_AGENT}
+    errs: list[str] = []
+
+    get_info = getattr(src_adapter, "get_download_info_by_fid", None)
+    if callable(get_info):
+        try:
+            sig = inspect.signature(get_info)
+            kw: dict[str, Any] = {}
+            if "user_agent" in sig.parameters:
+                kw["user_agent"] = _STREAM_USER_AGENT
+            info = get_info(fid, **kw)
+            if isinstance(info, dict):
+                dl_url = str(info.get("url") or info.get("download_url") or "").strip()
+                raw_hdrs = info.get("headers") if isinstance(info.get("headers"), dict) else {}
+                for k, v in raw_hdrs.items():
+                    if k and v is not None and str(v).strip():
+                        merged_headers[str(k)] = str(v).strip()
+                if dl_url:
+                    return dl_url, merged_headers, ""
+                errs.append("get_download_info_by_fid 未返回有效 URL")
+        except Exception as exc:
+            errs.append(f"get_download_info_by_fid: {type(exc).__name__}: {exc}")
+
+    get_dl = getattr(src_adapter, "get_download_url_by_fid", None)
+    if callable(get_dl):
+        try:
+            sig = inspect.signature(get_dl)
+            kw2: dict[str, Any] = {}
+            if "user_agent" in sig.parameters:
+                kw2["user_agent"] = _STREAM_USER_AGENT
+            if "pickcode" in sig.parameters:
+                pc = _lookup_cached_pick_code(src_row, fid, full_path)
+                if pc:
+                    kw2["pickcode"] = pc
+            dl_url = str(get_dl(fid, **kw2) or "").strip()
+            if dl_url:
+                return dl_url, merged_headers, ""
+            errs.append("get_download_url_by_fid 返回空直链")
+        except Exception as exc:
+            errs.append(f"get_download_url_by_fid: {type(exc).__name__}: {exc}")
+    elif not callable(get_info):
+        errs.append("适配器未实现直链下载接口")
+
+    return "", merged_headers, "；".join(errs)
+
+
+def _resolve_adapter_direct_url(src_adapter: Any, fid: str) -> str:
+    url, _, _ = _resolve_adapter_direct_stream_spec(None, src_adapter, fid)
+    return url
+
+
+def _requests_get_stream(
+    url: str,
+    *,
+    headers: dict[str, str],
+    timeout: tuple[int, int],
+    strip_token_on_redirect: bool = False,
+) -> requests.Response:
+    """兼容单测轻量 requests.get stub 的流式请求，并在 302 跳转第三方 CDN 时自动剥离站内 X-DL2-Token。"""
+    kwargs: dict[str, Any] = {}
+    supports_no_redirect = False
+    try:
+        get_sig = inspect.signature(requests.get)
+        has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in get_sig.parameters.values())
+        if "headers" in get_sig.parameters or has_var_kw:
+            kwargs["headers"] = dict(headers)
+        if strip_token_on_redirect and ("allow_redirects" in get_sig.parameters or has_var_kw):
+            kwargs["allow_redirects"] = False
+            supports_no_redirect = True
     except (TypeError, ValueError) as sig_exc:
-        logger.debug("inspect get_download_url_by_fid signature skipped: %s", sig_exc)
-    return str(get_dl(fid) or "").strip()
+        logger.debug("inspect requests.get signature skipped: %s", sig_exc)
+        kwargs["headers"] = dict(headers)
+        if strip_token_on_redirect:
+            kwargs["allow_redirects"] = False
+            supports_no_redirect = True
+
+    resp = requests.get(url, stream=True, timeout=timeout, **kwargs)
+    if supports_no_redirect and resp.status_code in (301, 302, 303, 307, 308):
+        loc = str((getattr(resp, "headers", None) or {}).get("Location") or (getattr(resp, "headers", None) or {}).get("location") or "").strip()
+        if loc:
+            resp.close()
+            cdn_headers = {k: v for k, v in headers.items() if k.lower() != "x-dl2-token"}
+            return requests.get(loc, stream=True, timeout=timeout, headers=cdn_headers)
+    return resp
 
 
 def _open_source_stream(
@@ -419,8 +547,10 @@ def _open_source_stream(
     full_path: str,
     fid: str,
 ) -> requests.Response:
-    """打开源文件下载流：优先本机 `/dl/<drive>/`（零落盘），失败时回退适配器直链（统一 UA 兼容 115 绑定）。"""
-    last_err = ""
+    """打开源文件下载流：优先本机 `/dl/<drive>/?mode=proxy`（零落盘），失败时回退适配器直链并保留双通道脱敏诊断。"""
+    from app.core.net_safety import scrub_sensitive_text
+
+    dl_errs: list[str] = []
     try:
         dl_urls = _build_source_dl_urls(src_row, full_path)
     except DetachedInstanceError as exc:
@@ -435,39 +565,46 @@ def _open_source_stream(
     dl2_token = _load_local_dl2_token()
     if dl2_token:
         local_dl_headers["X-DL2-Token"] = dl2_token
-    req_hdr_kwargs: dict[str, Any] = {}
-    local_hdr_kwargs: dict[str, Any] = {}
-    try:
-        get_sig = inspect.signature(requests.get)
-        if "headers" in get_sig.parameters or any(
-            p.kind == inspect.Parameter.VAR_KEYWORD for p in get_sig.parameters.values()
-        ):
-            req_hdr_kwargs["headers"] = stream_headers
-            local_hdr_kwargs["headers"] = local_dl_headers
-    except (TypeError, ValueError) as sig_exc:
-        logger.debug("inspect requests.get signature skipped: %s", sig_exc)
-        req_hdr_kwargs["headers"] = stream_headers
-        local_hdr_kwargs["headers"] = local_dl_headers
 
     for url in dl_urls:
         try:
-            resp = requests.get(url, stream=True, timeout=(15, 180), **local_hdr_kwargs)
+            resp = _requests_get_stream(url, headers=local_dl_headers, timeout=(15, 180), strip_token_on_redirect=True)
             if resp.status_code == 200:
                 return resp
-            last_err = f"HTTP {resp.status_code} ({url})"
+            body_snippet = ""
+            try:
+                body_snippet = str(getattr(resp, "text", "") or "").strip()[:160]
+            except Exception as read_exc:
+                logger.debug("migrate read error body skipped: %s", read_exc)
+            detail = f"HTTP {resp.status_code}" + (f" {body_snippet}" if body_snippet else "")
+            dl_errs.append(scrub_sensitive_text(f"{detail} ({url})"))
             resp.close()
         except Exception as exc:
-            last_err = f"{type(exc).__name__}: {exc}"
-            logger.warning("migrate 打开 /dl/ 源流失败 path=%s err=%s", full_path, last_err)
+            err_text = scrub_sensitive_text(f"{type(exc).__name__}: {exc}")
+            dl_errs.append(err_text)
+            logger.warning("migrate 打开 /dl/ 源流失败 path=%s err=%s", full_path, err_text)
 
-    direct_url = _resolve_adapter_direct_url(src_adapter, fid)
+    direct_url, direct_headers, resolve_err = _resolve_adapter_direct_stream_spec(src_row, src_adapter, fid, full_path)
+    adapter_err = ""
     if direct_url:
-        resp = requests.get(direct_url, stream=True, timeout=(15, 180), **req_hdr_kwargs)
-        if resp.status_code == 200:
-            return resp
-        last_err = f"adapter direct HTTP {resp.status_code}"
-        resp.close()
-    raise RuntimeError(f"无法读取源文件流 {full_path}：{last_err or '无可用下载通道'}")
+        try:
+            resp = _requests_get_stream(direct_url, headers=direct_headers, timeout=(15, 180), strip_token_on_redirect=False)
+            if resp.status_code == 200:
+                return resp
+            adapter_err = scrub_sensitive_text(f"adapter direct HTTP {resp.status_code}")
+            resp.close()
+        except Exception as exc:
+            adapter_err = scrub_sensitive_text(f"adapter direct {type(exc).__name__}: {exc}")
+    elif resolve_err:
+        adapter_err = scrub_sensitive_text(resolve_err)
+
+    channel_parts: list[str] = []
+    if dl_errs:
+        channel_parts.append(f"/dl/通道: {' | '.join(dl_errs[:2])}")
+    if adapter_err:
+        channel_parts.append(f"适配器直链回退: {adapter_err}")
+    summary = "；".join(channel_parts) or "无可用下载通道"
+    raise RuntimeError(f"无法读取源文件流 {full_path}：{summary}")
 
 
 def _read_source_range(
@@ -513,20 +650,24 @@ def _read_source_range(
 
     for url in dl_urls:
         try:
-            with requests.get(url, headers=local_range_hdr, stream=True, timeout=(15, 30)) as resp:
+            with _requests_get_stream(url, headers=local_range_hdr, timeout=(15, 30), strip_token_on_redirect=True) as resp:
                 if resp.status_code == 206 or (resp.status_code == 200 and int(start) == 0):
                     data = _read_bounded(resp)
                     if data:
                         return data
         except Exception as exc:
             logger.debug("migrate Range 读取 /dl/ 失败 path=%s err=%s", full_path, exc)
-    direct_url = _resolve_adapter_direct_url(src_adapter, fid)
+    direct_url, direct_headers, _ = _resolve_adapter_direct_stream_spec(src_row, src_adapter, fid, full_path)
     if direct_url:
-        with requests.get(direct_url, headers=range_hdr, stream=True, timeout=(15, 30)) as resp:
-            if resp.status_code == 206 or (resp.status_code == 200 and int(start) == 0):
-                data = _read_bounded(resp)
-                if data:
-                    return data
+        try:
+            merged_range_hdr = {**direct_headers, "Range": f"bytes={int(start)}-{int(end)}"}
+            with _requests_get_stream(direct_url, headers=merged_range_hdr, timeout=(15, 30), strip_token_on_redirect=False) as resp:
+                if resp.status_code == 206 or (resp.status_code == 200 and int(start) == 0):
+                    data = _read_bounded(resp)
+                    if data:
+                        return data
+        except Exception as exc:
+            logger.debug("migrate Range 读取适配器直链失败 path=%s err=%s", full_path, exc)
     return b""
 
 
@@ -1106,7 +1247,10 @@ def _rewrite_dl2_prefix(
                     updated = updated.replace(old, new)
             if updated == text:
                 continue
+            from app.core.path_utils import ensure_world_readable_file
+
             fpath.write_text(updated, encoding="utf-8")
+            ensure_world_readable_file(fpath)
             changed += 1
     return {
         "ok": True,

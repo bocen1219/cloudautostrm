@@ -26,7 +26,11 @@ from sqlalchemy.dialects import mysql as mysql_dialect
 from sqlalchemy.dialects import sqlite as sqlite_dialect
 from sqlalchemy.orm import Session
 
-from app.core.path_utils import escape_like as _escape_like
+from app.core.path_utils import (
+    ensure_world_readable_dir,
+    ensure_world_readable_file,
+    escape_like as _escape_like,
+)
 from app.models.strm_manifest_entry import StrmManifestEntry
 
 logger = logging.getLogger(__name__)
@@ -69,12 +73,13 @@ def _dialect_name(db: Session) -> str:
 
 
 def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
+    ensure_world_readable_dir(path.parent)
     tmp = path.with_name(f".strmmig.{uuid.uuid4().hex[:12]}")
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
     try:
         fd = os.open(str(tmp), flags, 0o644)
         try:
+            ensure_world_readable_file(fd)
             fh = os.fdopen(fd, "w", encoding="utf-8")
         except BaseException:
             try:

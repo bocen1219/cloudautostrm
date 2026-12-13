@@ -19,16 +19,16 @@ ARG PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple
 WORKDIR /app
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1
-RUN ( \
-      sed -i "s#dl-cdn.alpinelinux.org#${APK_MIRROR}#g" /etc/apk/repositories \
+RUN cp /etc/apk/repositories /etc/apk/repositories.orig && (( \
+      sed -E "s#https?://(dl-)?cdn\.alpinelinux\.org(/alpine)?/#https://${APK_MIRROR}/alpine/#g" /etc/apk/repositories.orig > /etc/apk/repositories \
       && apk add --no-cache build-base libffi-dev openssl-dev \
     ) || ( \
-      sed -i "s#${APK_MIRROR}#mirrors.aliyun.com#g" /etc/apk/repositories \
+      sed -E "s#https?://(dl-)?cdn\.alpinelinux\.org(/alpine)?/#https://mirrors.aliyun.com/alpine/#g" /etc/apk/repositories.orig > /etc/apk/repositories \
       && apk add --no-cache build-base libffi-dev openssl-dev \
     ) || ( \
-      sed -i "s#mirrors.aliyun.com#dl-cdn.alpinelinux.org#g" /etc/apk/repositories \
+      sed -E "s#https?://(dl-)?cdn\.alpinelinux\.org(/alpine)?/#https://dl-cdn.alpinelinux.org/alpine/#g" /etc/apk/repositories.orig > /etc/apk/repositories \
       && apk add --no-cache build-base libffi-dev openssl-dev \
-    )
+    )) && rm -f /etc/apk/repositories.orig
 COPY backend/requirements.txt /app/backend/requirements.txt
 RUN pip install --no-cache-dir --timeout 120 --retries 10 -i ${PIP_INDEX_URL} -r /app/backend/requirements.txt \
     || pip install --no-cache-dir --timeout 120 --retries 10 -i https://mirrors.aliyun.com/pypi/simple/ -r /app/backend/requirements.txt \
@@ -56,7 +56,6 @@ RUN rm -rf \
 
 # ---------- runtime (pure OSS single-process control plane + nginx :5115) ----------
 FROM python:3.13-alpine AS runtime
-ARG TARGETARCH=amd64
 ARG APK_MIRROR=mirrors.tuna.tsinghua.edu.cn
 ENV TZ=Asia/Shanghai \
     PYTHONDONTWRITEBYTECODE=1 \
@@ -64,22 +63,22 @@ ENV TZ=Asia/Shanghai \
 
 WORKDIR /app
 
-RUN ( \
-      sed -i "s#dl-cdn.alpinelinux.org#${APK_MIRROR}#g" /etc/apk/repositories \
+RUN cp /etc/apk/repositories /etc/apk/repositories.orig && (( \
+      sed -E "s#https?://(dl-)?cdn\.alpinelinux\.org(/alpine)?/#https://${APK_MIRROR}/alpine/#g" /etc/apk/repositories.orig > /etc/apk/repositories \
       && apk add --no-cache nginx nginx-mod-http-headers-more supervisor su-exec tzdata ca-certificates libffi openssl exiftool mkvtoolnix ffmpeg \
     ) || ( \
-      sed -i "s#${APK_MIRROR}#mirrors.aliyun.com#g" /etc/apk/repositories \
+      sed -E "s#https?://(dl-)?cdn\.alpinelinux\.org(/alpine)?/#https://mirrors.aliyun.com/alpine/#g" /etc/apk/repositories.orig > /etc/apk/repositories \
       && apk add --no-cache nginx nginx-mod-http-headers-more supervisor su-exec tzdata ca-certificates libffi openssl exiftool mkvtoolnix ffmpeg \
     ) || ( \
-      sed -i "s#mirrors.aliyun.com#dl-cdn.alpinelinux.org#g" /etc/apk/repositories \
+      sed -E "s#https?://(dl-)?cdn\.alpinelinux\.org(/alpine)?/#https://dl-cdn.alpinelinux.org/alpine/#g" /etc/apk/repositories.orig > /etc/apk/repositories \
       && apk add --no-cache nginx nginx-mod-http-headers-more supervisor su-exec tzdata ca-certificates libffi openssl exiftool mkvtoolnix ffmpeg \
-    ) \
+    )) && rm -f /etc/apk/repositories.orig \
     && ln -sf /usr/share/zoneinfo/Asia/Shanghai /etc/localtime \
     && mkdir -p /run/nginx /var/log/supervisor /app/backend/data /app/backend/data/backups \
     && chmod 700 /app/backend/data /app/backend/data/backups
 
 ARG BUILD_SHA=local
-ARG BUILD_TAG=v3.0.0
+ARG BUILD_TAG=v3.2.0
 LABEL org.opencontainers.image.title="cloudautostrm-oss" \
       org.opencontainers.image.description="cloudautostrm 开源控制面外壳（不含专有核心数据面）" \
       org.opencontainers.image.revision="$BUILD_SHA" \

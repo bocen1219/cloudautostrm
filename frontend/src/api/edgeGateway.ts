@@ -25,10 +25,10 @@ function extractNodeList(
   return []
 }
 
-export async function fetchEdgeNodes(): Promise<EdgeGatewayNode[]> {
+export async function fetchEdgeNodes(options?: { signal?: AbortSignal }): Promise<EdgeGatewayNode[]> {
   const { data } = await http.get<EdgeGatewayNode[] | { items?: EdgeGatewayNode[]; nodes?: EdgeGatewayNode[] }>(
     '/dl2/edge/nodes',
-    SILENT,
+    { ...SILENT, signal: options?.signal },
   )
   return extractNodeList(data)
 }

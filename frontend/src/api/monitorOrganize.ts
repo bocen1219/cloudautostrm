@@ -17,6 +17,7 @@ import type {
   IdentifyOverridePayload,
   IdentifyTestPayload,
   IdentifyTestResult,
+  LearnedAliasesSnapshot,
   MediaHeaderProbeResult,
   MonitorOverrideItem,
   MonitorSourceCreatePayload,
@@ -384,6 +385,57 @@ export async function fetchTmdbTvEpisodeGroups(tmdbId: number) {
   const { data } = await http.get<TmdbEpisodeGroupsOut>(
     `/media-organize/tmdb/tv/${encodeURIComponent(String(tmdbId))}/episode-groups`,
     { ...SILENT, timeout: 30000 },
+  )
+  return data
+}
+
+// ---------------------------------------------------------------- AI 自动沉淀本地别名词典（v3.1.0）
+
+export async function fetchLearnedAliases() {
+  const { data } = await http.get<LearnedAliasesSnapshot>('/monitor-organize/learned-aliases')
+  return data
+}
+
+export async function updateLearnedAliasesSettings(auto_learn_enabled: boolean) {
+  const { data } = await http.patch<LearnedAliasesSnapshot>(
+    '/monitor-organize/learned-aliases/settings',
+    { auto_learn_enabled },
+    SILENT,
+  )
+  return data
+}
+
+export async function promoteLearnedAlias(aliasId: string) {
+  const { data } = await http.post<{ promoted: unknown; pattern: string; snapshot: LearnedAliasesSnapshot }>(
+    `/monitor-organize/learned-aliases/${encodeURIComponent(aliasId)}/promote`,
+    {},
+    SILENT,
+  )
+  return data
+}
+
+export async function deleteLearnedAlias(aliasId: string, block = true) {
+  const { data } = await http.delete<{ deleted: unknown; blocked: boolean; snapshot: LearnedAliasesSnapshot }>(
+    `/monitor-organize/learned-aliases/${encodeURIComponent(aliasId)}`,
+    { ...SILENT, params: { block } },
+  )
+  return data
+}
+
+export async function unblockLearnedAliasKey(alias_key: string) {
+  const { data } = await http.post<LearnedAliasesSnapshot>(
+    '/monitor-organize/learned-aliases/unblock',
+    { alias_key },
+    SILENT,
+  )
+  return data
+}
+
+export async function clearLearnedAliases(clear_blocked = false) {
+  const { data } = await http.post<LearnedAliasesSnapshot>(
+    '/monitor-organize/learned-aliases/clear',
+    { clear_blocked },
+    SILENT,
   )
   return data
 }

@@ -94,14 +94,14 @@ def get_drive_safe_trash_capability(drive_type: str) -> tuple[bool, str, bool]:
     key = str(drive_type or "").strip().lower()
     if key == "189":
         key = "cloud189"
-    adapter_cls = AdapterFactory.ADAPTER_MAP.get(key)
+    adapter_cls = AdapterFactory.get_adapter_class(key, include_plugins=True)
     semantics = (
         get_adapter_delete_semantics(adapter_cls, key)
         if adapter_cls is not None
         else _DEFAULT_DELETE_SEMANTICS.get(key, "unknown")
     )
     supports_move = AdapterFactory.supports_move(key)
-    can_safe = (semantics == "recycle") or (semantics == "permanent" and supports_move)
+    can_safe = (semantics == "recycle") or (semantics == "permanent" and supports_move and bool(getattr(adapter_cls, "supports_soft_delete", True)))
     return can_safe, semantics, supports_move
 
 
@@ -122,7 +122,7 @@ def get_soft_delete_keep_days(account: DriveAccount | None = None) -> int:
 
 
 def _is_soft_delete_enabled(adapter: Any, semantics: str) -> bool:
-    return semantics == "permanent" and bool(getattr(adapter, "supports_move", False))
+    return semantics == "permanent" and bool(getattr(adapter, "supports_move", False)) and bool(getattr(adapter, "supports_soft_delete", True))
 
 
 def _validate_trash_path(raw: str | None) -> str:

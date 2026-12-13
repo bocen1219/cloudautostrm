@@ -1,7 +1,7 @@
 /**
- * T14: 前端错误目录缓存与诊断文本构造器。
- * - 自动合并后端响应的 `code / message / hint / rid` 与 `/api/errors/catalog`；
- * - 提供一键「复制诊断」内容（含 rid / code / user / agent / url / time）。
+ * T14 / v3.1.0: 前端错误目录缓存。
+ * - 自动合并后端响应的 `code` 与 `/api/errors/catalog` 静态目录提示；
+ * - 脱敏排障摘要统一由 `@/lib/troubleshootingSnapshot` 构造（严禁采集用户名、完整 UA、未脱敏 URL 或动态后端 detail）。
  */
 
 export interface ErrorCatalogEntry {
@@ -69,34 +69,4 @@ export function resolveCatalogEntry(code?: string | null): ErrorCatalogEntry | n
   const key = String(code || '').trim().toUpperCase()
   if (!key) return null
   return remoteCatalog[key] || LOCAL_FALLBACK_CATALOG[key] || null
-}
-
-export function buildDiagnosticText(params: {
-  code?: string | null
-  message?: string | null
-  hint?: string | null
-  rid?: string | null
-  status?: number | null
-  url?: string | null
-  user?: string | null
-}): string {
-  const lines = [
-    `[cloudautostrm 诊断信息]`,
-    `时间: ${new Date().toISOString()}`,
-    `错误码: ${params.code || 'UNKNOWN'}`,
-    `HTTP 状态: ${params.status ?? '-'}`,
-    `请求 ID (rid): ${params.rid || '-'}`,
-    `接口: ${params.url || (typeof window !== 'undefined' ? window.location.pathname : '-')}`,
-    `用户: ${params.user || '-'}`,
-    `浏览器: ${typeof navigator !== 'undefined' ? navigator.userAgent : '-'}`,
-    `说明: ${params.message || '-'}`,
-  ]
-  if (params.hint) lines.push(`建议: ${params.hint}`)
-  return lines.join('\n')
-}
-
-import { copyToClipboard } from '@/lib/clipboard'
-
-export async function copyDiagnosticText(text: string): Promise<boolean> {
-  return copyToClipboard(text)
 }

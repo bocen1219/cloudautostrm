@@ -1,11 +1,12 @@
 <script setup lang="ts">
 import BaseModal from '@/components/ui/BaseModal.vue'
+import OpenListDriveForm from '@/components/business/settings/OpenListDriveForm.vue'
 import { computed, watch, reactive, ref, onBeforeUnmount } from 'vue'
 import { useRouter } from 'vue-router'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
-import { Eye, EyeOff, X, BookOpen, RefreshCw, QrCode, CheckCircle2, Search, ArrowLeft, Smartphone, FolderOpen, Folder, ChevronRight, ChevronDown, Loader2, Sparkles } from 'lucide-vue-next'
-import { browseStorageDir, fetchStorageSources } from '@/api/organizeHub'
+import { Eye, EyeOff, X, BookOpen, RefreshCw, QrCode, CheckCircle2, Search, ArrowLeft, Smartphone, FolderOpen, Folder, FolderPlus, ChevronRight, ChevronDown, Loader2, Sparkles } from 'lucide-vue-next'
+import { browseStorageDir, fetchStorageSources, mkdirInStorage } from '@/api/organizeHub'
 import type { StorageEntryItem } from '@/types/organizeHub'
 import {
   fetchCloud189Families,
@@ -83,10 +84,56 @@ const secondDriveIntent = ref<SecondDriveIntentKind | null>(null)
 const promoteMasterAccountId = ref<number | null>(null)
 const isFirstAccountCreate = computed(() => !props.editAccount && (props.accounts || []).length === 0)
 
+const CAS_BACKUP_ROLE_DRIVES = new Set(['cloud189', '115', 'cloud139', '123pan', 'quark', 'uc', 'aliyun'])
+const casAutoClearedDirs = ref(false)
+const switchedFromCasBackup = ref(false)
+const missingDirsConfirmOpen = ref(false)
+const overlapDirsConfirmOpen = ref(false)
+const businessDirsSectionRef = ref<HTMLElement | null>(null)
+
+function clearBusinessAndScanPathsForCasBackup(): boolean {
+  const hadAny = Boolean(
+    String(state.default_transfer_dir || '').trim() ||
+      String(state.default_library_root || '').trim() ||
+      String(state.configData.lsdir_cache_path ?? '').trim() ||
+      String(state.configData.static_lsdir_cache_path ?? '').trim() ||
+      String(state.configData.strm_scan_path ?? '').trim() ||
+      String(state.configData['302_path'] ?? '').trim(),
+  )
+  state.default_transfer_dir = ''
+  state.default_library_root = ''
+  for (const key of ['lsdir_cache_path', 'static_lsdir_cache_path', 'strm_scan_path', '302_path']) {
+    if (key in state.configData) {
+      state.configData[key] = ''
+    }
+  }
+  return hadAny
+}
+
+function selectAccountRole(nextRole: DriveAccountRole) {
+  const prevRole = state.account_role
+  state.account_role = nextRole
+  if (nextRole === 'cas_backup') {
+    state.master_account_id = ''
+    promoteMasterAccountId.value = null
+    switchedFromCasBackup.value = false
+    const cleared = clearBusinessAndScanPathsForCasBackup()
+    if (cleared) {
+      casAutoClearedDirs.value = true
+      toast.info('已自动清空原业务目录与自定义扫盘路径，点击保存后生效')
+    }
+    return
+  }
+  casAutoClearedDirs.value = false
+  if (prevRole === 'cas_backup' && (nextRole === 'standalone' || nextRole === 'master')) {
+    switchedFromCasBackup.value = true
+  }
+}
+
 function handleSelectSecondDriveIntent(choice: SecondDriveIntentChoice) {
   secondDriveIntent.value = choice.kind
   if (choice.kind === 'same_sub_player' && choice.promoteMasterAccountId) {
-    state.account_role = 'sub_player'
+    selectAccountRole('sub_player')
     state.master_account_id = String(choice.promoteMasterAccountId)
     promoteMasterAccountId.value = choice.promoteMasterAccountId
     if (String(state.drive_type || '').toLowerCase() === 'cloud189') {
@@ -97,20 +144,14 @@ function handleSelectSecondDriveIntent(choice: SecondDriveIntentChoice) {
         state.storage_space = 'personal'
       }
     }
+  } else if (choice.kind === 'cross_cas_backup') {
+    selectAccountRole('cas_backup')
   } else {
-    state.account_role = 'standalone'
+    selectAccountRole('standalone')
     state.master_account_id = ''
     promoteMasterAccountId.value = null
   }
 }
-
-watch(
-  () => [props.open, state.drive_type, props.editAccount?.id] as const,
-  () => {
-    secondDriveIntent.value = null
-    promoteMasterAccountId.value = null
-  },
-)
 
 const state = reactive({
   name: '',
@@ -141,6 +182,13 @@ const state = reactive({
   step: 'pick' as 'pick' | 'config',
   driveKeyword: '',
 })
+watch(
+  () => [props.open, state.drive_type, props.editAccount?.id] as const,
+  () => {
+    secondDriveIntent.value = null
+    promoteMasterAccountId.value = null
+  },
+)
 const renameRefsHint = ref('')
 const driveScanProfiles = ref<Record<string, DriveScanProfileItem>>({})
 const activeDriveScanProfile = computed<DriveScanProfileItem | null>(() => {
@@ -171,6 +219,9 @@ const dirPicker = reactive({
   items: [] as StorageEntryItem[],
   fromCache: false,
   truncated: false,
+  mkdirOpen: false,
+  mkdirName: '',
+  mkdirSubmitting: false,
 })
 let dirPickerReqSeq = 0
 
@@ -178,6 +229,46 @@ function closeDirPicker() {
   dirPickerReqSeq += 1
   dirPicker.open = false
   dirPicker.loading = false
+  dirPicker.mkdirOpen = false
+  dirPicker.mkdirName = ''
+  dirPicker.mkdirSubmitting = false
+}
+
+async function submitDirPickerMkdir() {
+  const cleanName = String(dirPicker.mkdirName || '')
+    .trim()
+    .replace(/\\/g, '/')
+    .replace(/^\/+|\/+$/g, '')
+  if (!cleanName || cleanName.includes('/') || cleanName === '.' || cleanName === '..') {
+    toast.error('请输入有效的单级文件夹名（不能包含 /）')
+    return
+  }
+  const base = dirPicker.currentPath === '/' ? '' : dirPicker.currentPath.replace(/\/+$/, '')
+  const createdPath = `${base}/${cleanName}`
+  if (dirPicker.mode === 'saved' && dirPicker.sourceKey) {
+    dirPicker.mkdirSubmitting = true
+    try {
+      await mkdirInStorage({
+        source_key: dirPicker.sourceKey,
+        parent_path: dirPicker.currentPath || '/',
+        name: cleanName,
+      })
+      dirPicker.mkdirOpen = false
+      dirPicker.mkdirName = ''
+      toast.success(`已在云盘新建目录 ${createdPath}`)
+      await loadDirPickerPath(dirPicker.currentPath || '/', true)
+    } catch (e) {
+      toast.error(extractErrorMessage(e, '新建文件夹失败'))
+    } finally {
+      dirPicker.mkdirSubmitting = false
+    }
+    return
+  }
+  // 预览态（新账号尚未保存落库）：直接预填该路径，首次转存/整理自动建目录
+  dirPicker.mkdirOpen = false
+  dirPicker.mkdirName = ''
+  confirmDirPicker(createdPath)
+  toast.success(`已填入 ${createdPath}（保存并完成首次探测后会自动在云盘创建）`)
 }
 
 const NON_CONNECTION_CONFIG_KEYS = new Set([
@@ -468,14 +559,6 @@ function generateUniqueAccountName(driveCode: string): string {
   return `${base}-${Date.now().toString().slice(-4)}`
 }
 
-const hasSameDriveExistingAccount = computed(() => {
-  const dt = String(state.drive_type || '').trim().toLowerCase()
-  if (!dt) return false
-  return (props.accounts || []).some(
-    (a) => String(a.drive_type || '').trim().toLowerCase() === dt && a.id !== props.editAccount?.id,
-  )
-})
-
 function pickDrive(code: string) {
   state.drive_type = code
   userEdited115LifeMode.value = false
@@ -489,10 +572,9 @@ function pickDrive(code: string) {
     autoGeneratedAccountName.value = generated
   }
   manualCredentialsOpen.value = !supportsQrcodeAuth(code) && !supportsSmsLoginAuth(code)
-  const sameDriveExists = (props.accounts || []).some(
-    (a) => String(a.drive_type || '').trim().toLowerCase() === String(code || '').trim().toLowerCase(),
-  )
-  advancedOptionsOpen.value = sameDriveExists
+  advancedOptionsOpen.value = false
+  weightGuideOpen.value = false
+  geekTuningOpen.value = false
   state.step = 'config'
   initialFormSnapshot.value = buildFormSnapshot()
   if (supportsQrcodeAuth(code)) {
@@ -549,6 +631,7 @@ function goStrmOrphanReconcile() {
 // v2.31.0: 抽屉内嵌「手机号 + 短信验证码」一键获取凭据（支持天翼 189 / 移动 139 / 123 / 光鸭）
 const smsState = reactive({
   phone: '',
+  sessionPhone: '',
   code: '',
   sessionId: '',
   sending: false,
@@ -586,6 +669,7 @@ function startInlineSmsCooldown(seconds = 60) {
 function resetInlineSms() {
   stopInlineSmsCooldown()
   smsState.phone = ''
+  smsState.sessionPhone = ''
   smsState.code = ''
   smsState.sessionId = ''
   smsState.sending = false
@@ -606,6 +690,10 @@ async function handleInlineSendSms() {
     return
   }
   smsState.phone = phone
+  if (smsState.sessionId && smsState.sessionPhone && smsState.sessionPhone !== phone) {
+    smsState.sessionId = ''
+    smsState.code = ''
+  }
   smsState.sending = true
   smsState.confirmed = false
   try {
@@ -616,6 +704,7 @@ async function handleInlineSendSms() {
         config: cloneConfig(state.configData),
       })
       smsState.sessionId = String(started.session_id || '')
+      smsState.sessionPhone = phone
       smsState.hint = String(started.payload?.hint || '')
     }
     const res = await sendDriveAccountSms(smsState.sessionId, { phone })
@@ -631,6 +720,7 @@ async function handleInlineSendSms() {
       return
     }
     smsState.sessionId = ''
+    smsState.sessionPhone = ''
     toast.error(extractErrorMessage(e, '发送短信验证码失败'))
   } finally {
     smsState.sending = false
@@ -683,11 +773,17 @@ async function handleInlineSubmitSms() {
     }
     smsState.confirmed = true
     smsState.sessionId = ''
+    smsState.sessionPhone = ''
     smsState.code = ''
     stopInlineSmsCooldown()
     smsState.cooldown = 0
     toast.success(res.message || '短信登录成功！凭据已自动填入表单，点击保存即可')
-  } catch (e) {
+  } catch (e: any) {
+    const httpStatus = Number(e?.response?.status || 0)
+    if (httpStatus === 410 || httpStatus === 404) {
+      smsState.sessionId = ''
+      smsState.sessionPhone = ''
+    }
     toast.error(extractErrorMessage(e, '短信验证码校验失败'))
   } finally {
     smsState.submitting = false
@@ -946,6 +1042,8 @@ function parseMultiRootForSubmit(val: unknown): string[] | string {
 
 const advancedPathsOpen = ref(false)
 const advancedOptionsOpen = ref(false)
+const weightGuideOpen = ref(false)
+const geekTuningOpen = ref(false)
 const dirtyConfirmOpen = ref(false)
 const initialFormSnapshot = ref('')
 
@@ -984,20 +1082,25 @@ const isDirty = computed(() => {
   return Boolean(initialFormSnapshot.value) && buildFormSnapshot() !== initialFormSnapshot.value
 })
 
+const hasCustomGeekTuning = computed(
+  () =>
+    String(state.dl2_max_qps ?? '').trim() !== '' ||
+    String(state.dl2_daily_redirect_limit ?? '').trim() !== '' ||
+    String(state.account_group || '').trim() !== '' ||
+    String(state.proxy_url || '').trim() !== '' ||
+    Boolean(state.existing_proxy_masked) ||
+    String(state.scan_rps ?? '').trim() !== '' ||
+    String(state.scan_concurrency ?? '').trim() !== '',
+)
+
 const hasCustomAdvancedOptions = computed(
   () =>
     Number(state.priority) !== 100 ||
     Number(state.dl2_weight) !== 100 ||
-    String(state.dl2_max_qps ?? '').trim() !== '' ||
-    String(state.dl2_daily_redirect_limit ?? '').trim() !== '' ||
-    String(state.account_group || '').trim() !== '' ||
+    hasCustomGeekTuning.value ||
     state.account_role !== 'standalone' ||
     state.storage_space === 'family' ||
-    String(state.proxy_url || '').trim() !== '' ||
-    Boolean(state.existing_proxy_masked) ||
     Number(state.capacity_warning_threshold) !== 85 ||
-    String(state.scan_rps ?? '').trim() !== '' ||
-    String(state.scan_concurrency ?? '').trim() !== '' ||
     state.enabled === false ||
     state.is_default === true,
 )
@@ -1034,6 +1137,8 @@ watch(
     if (isOpen) {
       advancedPathsOpen.value = false
       advancedOptionsOpen.value = false
+      weightGuideOpen.value = false
+      geekTuningOpen.value = false
       advanced115AccelOpen.value = false
       advancedOpenApiOpen.value = false
       dirtyConfirmOpen.value = false
@@ -1128,7 +1233,7 @@ watch(
   (role) => {
     if (isEditing.value || userEdited115LifeMode.value) return
     if (String(state.drive_type || '').trim().toLowerCase() !== '115') return
-    if (role === 'sub_player') {
+    if (role === 'sub_player' || role === 'cas_backup') {
       state.configData.life_delta_enabled = false
       state.configData.life_realtime_enabled = false
     } else if (!state.configData.life_realtime_enabled) {
@@ -1247,6 +1352,67 @@ const suggestedOutputSubdir = computed(() => {
   return parts[parts.length - 1] || ''
 })
 
+function normalizeBizDirForCheck(raw: string): string {
+  const text = String(raw || '').trim().replace(/\\/g, '/').replace(/\/+/g, '/')
+  if (!text) return ''
+  const withLead = text.startsWith('/') ? text : `/${text}`
+  return withLead.length > 1 ? withLead.replace(/\/+$/, '') : '/'
+}
+
+const businessDirOverlapIssue = computed<{
+  kind: 'same' | 'transfer_in_library' | 'library_in_transfer'
+  title: string
+  detail: string
+} | null>(() => {
+  if (state.account_role === 'sub_player' || state.account_role === 'cas_backup') return null
+  const t = normalizeBizDirForCheck(state.default_transfer_dir)
+  const l = normalizeBizDirForCheck(state.default_library_root)
+  if (!t || !l || t === '/' || l === '/') return null
+  if (t === l) {
+    return {
+      kind: 'same',
+      title: '默认转存目录与默认媒体库根目录填写了相同路径',
+      detail: `两者均为 ${t}，未整理转存文件会与归档大库混放，导致动静分离缓存失效；建议拆成同级平铺目录（如 /转存目录 与 /媒体库）。`,
+    }
+  }
+  if (t.startsWith(`${l}/`)) {
+    return {
+      kind: 'transfer_in_library',
+      title: '默认转存目录嵌套在了默认媒体库根目录内部',
+      detail: `${t} 位于 ${l} 下方，会导致静态大库重复扫描转存区，且监控整理源目录与目标库易产生嵌套冲突；建议改为同级目录（如 /转存目录 与 /媒体库）。`,
+    }
+  }
+  if (l.startsWith(`${t}/`)) {
+    return {
+      kind: 'library_in_transfer',
+      title: '默认媒体库根目录反向嵌套在了默认转存目录内部',
+      detail: `${l} 位于 ${t} 下方，整个归档媒体库容易被识别为暂存区从而跳过 STRM 生成；强烈建议改为同级目录（如 /转存目录 与 /媒体库）。`,
+    }
+  }
+  return null
+})
+
+function applyRecommendedFlatBusinessDirs() {
+  state.default_transfer_dir = '/转存目录'
+  state.default_library_root = '/媒体库'
+  overlapDirsConfirmOpen.value = false
+  toast.success('已改为推荐同级目录：/转存目录 与 /媒体库')
+}
+
+function advancedPathPlaceholder(fieldKey: string, fallback?: string): string {
+  const s = effectivePathSummary.value
+  if ((fieldKey === 'lsdir_cache_path' || fieldKey === '302_path') && s.dynamicVal) {
+    return `留空自动沿用上方：${s.dynamicVal}（多根可每行填一个覆盖）`
+  }
+  if (fieldKey === 'static_lsdir_cache_path' && s.staticVal) {
+    return `留空自动沿用上方：${s.staticVal}`
+  }
+  if (fieldKey === 'strm_scan_path' && s.strmVal) {
+    return `留空自动沿用上方：${s.strmVal}（多根可每行填一个覆盖）`
+  }
+  return fallback || '留空自动沿用上方默认业务目录'
+}
+
 function fillOutputSubdirFromScanPath() {
   const seg = suggestedOutputSubdir.value
   if (!seg) {
@@ -1360,6 +1526,7 @@ function toggleSecretField(key: string) {
 function syncState() {
   resetRevealedSecretFields()
   resetInlineQr()
+  resetInlineSms()
   closeDirPicker()
   dirPicker.fallbackNotice = ''
   dirPicker.fatalError = ''
@@ -1404,7 +1571,13 @@ function syncState() {
         : ''
     state.account_group = String(props.editAccount.account_group || loadedConfig.account_group || '').trim()
     const rawRole = String(props.editAccount.account_role || loadedConfig.account_role || 'standalone').trim().toLowerCase()
-    state.account_role = (rawRole === 'master' || rawRole === 'sub_player' ? rawRole : 'standalone') as DriveAccountRole
+    state.account_role = (
+      rawRole === 'master' || rawRole === 'sub_player' || rawRole === 'cas_backup' ? rawRole : 'standalone'
+    ) as DriveAccountRole
+    casAutoClearedDirs.value = false
+    switchedFromCasBackup.value = false
+    missingDirsConfirmOpen.value = false
+    overlapDirsConfirmOpen.value = false
     const rawMasterId = props.editAccount.master_account_id ?? loadedConfig.master_account_id
     state.master_account_id = rawMasterId !== undefined && rawMasterId !== null && Number(rawMasterId) > 0 ? String(rawMasterId) : ''
     const rawPolicy = String(props.editAccount.master_playback_policy || loadedConfig.master_playback_policy || 'master_fallback_only').trim().toLowerCase()
@@ -1452,6 +1625,10 @@ function syncState() {
   state.account_group = ''
   state.account_role = 'standalone'
   state.master_account_id = ''
+  casAutoClearedDirs.value = false
+  switchedFromCasBackup.value = false
+  missingDirsConfirmOpen.value = false
+  overlapDirsConfirmOpen.value = false
   state.master_playback_policy = 'master_fallback_only'
   state.offload_mode = 'auto'
   state.replica_cache_dir = '/_cloudautostrm_play_cache'
@@ -1536,9 +1713,6 @@ const CREDENTIAL_FIELD_KEYS = new Set([
   'authorization',
   'token',
   'password',
-  'username',
-  'phone_number',
-  'passport',
 ])
 
 function hasFilledLoginCredentials(config: Record<string, any>): boolean {
@@ -1557,8 +1731,45 @@ function hasFilledLoginCredentials(config: Record<string, any>): boolean {
   return false
 }
 
+const supportsCasBackupRole = computed(() =>
+  CAS_BACKUP_ROLE_DRIVES.has(String(state.drive_type || '').trim().toLowerCase()),
+)
+
+const accountRoleOptions = computed(() => {
+  const base = [
+    { value: 'standalone', label: '独立账号', desc: '常规转存 + 刮削 + 播放' },
+    { value: 'master', label: '主库号 (Master)', desc: '存片、扫库与生成唯一 STRM' },
+    { value: 'sub_player', label: '播放子号 (Sub)', desc: '同盘纯播放分流，不入库不建 STRM' },
+  ]
+  if (supportsCasBackupRole.value || state.account_role === 'cas_backup') {
+    base.push({
+      value: 'cas_backup',
+      label: '纯秒传灾备盘 (CAS)',
+      desc: '接收跨盘秒传与 302 灾备播放，禁被追剧选中、不建 STRM',
+    })
+  }
+  return base
+})
+
+const needsBusinessDirsReminder = computed(() => {
+  if (state.account_role !== 'standalone' && state.account_role !== 'master') return false
+  const origRole = String(props.editAccount?.account_role || props.editAccount?.config?.account_role || 'standalone').trim().toLowerCase()
+  const promotedFromCas = (isEditing.value && origRole === 'cas_backup') || switchedFromCasBackup.value
+  if (!promotedFromCas) return false
+  const hasDefaultDirs = Boolean(String(state.default_transfer_dir || '').trim() || String(state.default_library_root || '').trim())
+  return !hasDefaultDirs && !hasCustomAdvancedPaths.value
+})
+
+function focusBusinessDirsFromReminder() {
+  missingDirsConfirmOpen.value = false
+  overlapDirsConfirmOpen.value = false
+  businessDirsSectionRef.value?.scrollIntoView({ behavior: 'smooth', block: 'center' })
+}
+
 function forceClose() {
   dirtyConfirmOpen.value = false
+  missingDirsConfirmOpen.value = false
+  overlapDirsConfirmOpen.value = false
   resetRevealedSecretFields()
   resetInlineQr()
   resetInlineSms()
@@ -1574,7 +1785,18 @@ function handleClose() {
   forceClose()
 }
 
-function handleSubmit() {
+function handleSubmit(skipGuardCheck: boolean | Event = false) {
+  const skipCheck = skipGuardCheck === true
+  if (!skipCheck && businessDirOverlapIssue.value) {
+    overlapDirsConfirmOpen.value = true
+    return
+  }
+  if (!skipCheck && needsBusinessDirsReminder.value) {
+    missingDirsConfirmOpen.value = true
+    return
+  }
+  overlapDirsConfirmOpen.value = false
+  missingDirsConfirmOpen.value = false
   const prio = Math.max(1, Math.min(999, Math.round(Number(state.priority) || 100)))
   const rawWeight = Number(state.dl2_weight)
   const dl2Weight = Number.isFinite(rawWeight) ? Math.max(0, Math.min(100, Math.round(rawWeight))) : 100
@@ -1635,6 +1857,27 @@ function handleSubmit() {
   } else {
     delete submitConfig.storage_space
   }
+  if (String(state.drive_type || '').toLowerCase() === 'openlist') {
+    const rawWl = Array.isArray(submitConfig.mount_whitelist) ? submitConfig.mount_whitelist : []
+    const cleanWl = Array.from(
+      new Set(
+        rawWl
+          .map((x: unknown) => String(x || '').trim().replace(/\\/g, '/').replace(/\/+/g, '/'))
+          .map((p: string) => (p.length > 1 ? p.replace(/\/+$/, '') : p))
+          .filter((p: string) => Boolean(p) && p !== '/'),
+      ),
+    )
+    if (!cleanWl.length) {
+      toast.error('请至少选择一个非根 OpenList 挂载子目录（禁止绑定根目录 /）')
+      return
+    }
+    submitConfig.mount_whitelist = cleanWl
+    const rawMode = String(submitConfig.transport_mode || 'auto').trim().toLowerCase()
+    submitConfig.transport_mode = ['auto', 'redirect_302', 'proxy_stream'].includes(rawMode) ? rawMode : 'auto'
+    const rawTtl = Number(submitConfig.link_ttl_sec)
+    submitConfig.link_ttl_sec = Number.isFinite(rawTtl) ? Math.max(60, Math.min(7200, Math.round(rawTtl))) : 600
+    delete submitConfig.allow_root_scan
+  }
   const rawProxy = String(state.proxy_url || '').trim()
   if (state.clear_proxy) {
     submitConfig.proxy_url = ''
@@ -1663,8 +1906,15 @@ function handleSubmit() {
   } else {
     delete submitConfig.scan_concurrency
   }
-  submitConfig.default_transfer_dir = String(state.default_transfer_dir || '').trim()
-  submitConfig.default_library_root = String(state.default_library_root || '').trim()
+  submitConfig.default_transfer_dir = state.account_role === 'cas_backup' ? '' : String(state.default_transfer_dir || '').trim()
+  submitConfig.default_library_root = state.account_role === 'cas_backup' ? '' : String(state.default_library_root || '').trim()
+  if (state.account_role === 'cas_backup') {
+    for (const pkey of ['lsdir_cache_path', 'static_lsdir_cache_path', 'strm_scan_path', '302_path']) {
+      if (pkey in submitConfig) {
+        submitConfig[pkey] = ''
+      }
+    }
+  }
   // 115 生活事件定时增量与高频实时监听互斥，提交时规范为单选避免历史配置残留双开
   if (submitConfig.life_realtime_enabled && submitConfig.life_delta_enabled) {
     submitConfig.life_delta_enabled = false
@@ -1683,10 +1933,20 @@ function handleSubmit() {
       submitConfig[k] = parseMultiRootForSubmit(submitConfig[k])
     }
   }
-  // D-33: 新建支持扫码的网盘账号时，未完成扫码且未填写任何登录凭据，前端直接拦下给出中文提示，不再发 400 请求
-  if (!isEditing.value && canInlineQrcode.value && !qrState.confirmed && !hasFilledLoginCredentials(submitConfig)) {
-    toast.error('请先用手机扫码完成登录（或改填下方 Cookie/凭据参数）')
-    return
+  // D-33: 新建支持扫码/短信一键登录的网盘账号时，未完成认证且未填写任何登录凭据，前端直接拦下给出中文提示
+  if (!isEditing.value && !qrState.confirmed && !smsState.confirmed && !hasFilledLoginCredentials(submitConfig)) {
+    if (canInlineQrcode.value && canInlineSms.value) {
+      toast.error('请先扫码登录或完成短信验证码登录（点击「验证并填入」），也可展开下方手动填写凭据')
+      return
+    }
+    if (canInlineQrcode.value) {
+      toast.error('请先用手机扫码完成登录（或改填下方 Cookie/凭据参数）')
+      return
+    }
+    if (canInlineSms.value) {
+      toast.error('请先完成短信验证码登录（点击「验证并填入」），或展开下方手动填写凭据参数')
+      return
+    }
   }
   emit('save', {
     name: state.name.trim(),
@@ -1849,6 +2109,17 @@ function handleSubmit() {
                     <QrCode class="mr-1 h-3 w-3" />
                     重新扫码更新
                   </Button>
+                  <Button
+                    v-if="canInlineSms"
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    class="h-7 px-2.5 text-xs"
+                    @click="credentialsSectionOpen = true; resetInlineSms()"
+                  >
+                    <Smartphone class="mr-1 h-3 w-3" />
+                    重新短信登录
+                  </Button>
                   <button
                     type="button"
                     class="text-xs font-medium text-[hsl(var(--primary))] hover:underline cursor-pointer"
@@ -1937,7 +2208,7 @@ function handleSubmit() {
                     type="button"
                     class="rounded-md px-2.5 py-1 text-xs font-medium transition-colors cursor-pointer"
                     :class="qrChannel === 'web' ? 'bg-[hsl(var(--primary))] text-[hsl(var(--primary-foreground))] shadow-sm' : 'text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]'"
-                    @click="qrChannel = 'web'; resetInlineQr()"
+                    @click="startInlineQr('web')"
                   >
                     网页扫码（获取 Cookie）
                   </button>
@@ -1945,7 +2216,7 @@ function handleSubmit() {
                     type="button"
                     class="rounded-md px-2.5 py-1 text-xs font-medium transition-colors cursor-pointer"
                     :class="qrChannel === 'tv' ? 'bg-[hsl(var(--primary))] text-[hsl(var(--primary-foreground))] shadow-sm' : 'text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]'"
-                    @click="qrChannel = 'tv'; resetInlineQr()"
+                    @click="startInlineQr('tv')"
                   >
                     TV 扫码（获取 TV 令牌）
                   </button>
@@ -2263,6 +2534,12 @@ function handleSubmit() {
                 </div>
               </div>
 
+              <OpenListDriveForm
+                v-if="state.drive_type === 'openlist'"
+                :config-data="state.configData"
+                :account-id="props.editAccount?.id"
+              />
+
               <!-- v2.48.0: 进阶 · 开放平台凭据与实验加速（默认折叠，保持纯 Cookie/扫码主表单紧凑） -->
               <!-- U-2: 115 生活事件与极速建库独立分区（Cookie 即可用，不再深埋在开放平台凭据里） -->
               <div
@@ -2560,9 +2837,43 @@ function handleSubmit() {
               />
             </div>
 
-            <!-- v3.3.0 WP-7: 默认业务目录置于「高级：自定义扫盘与 STRM 路径」正上方（编辑态整体置顶，新建态紧随登录认证） -->
-            <div class="space-y-4" :class="isEditing ? 'order-1' : 'order-2'">
+            <!-- v3.3.0 WP-7: 默认业务目录置于「高级：自定义扫盘与 STRM 路径」正上方（编辑态整体置顶，新建态紧随登录认证；播放子号/纯秒传灾备盘自动收起无关目录配置） -->
+            <div ref="businessDirsSectionRef" class="space-y-4" :class="isEditing ? 'order-1' : 'order-2'">
+            <div
+              v-if="state.account_role === 'sub_player' || state.account_role === 'cas_backup'"
+              :data-testid="state.account_role === 'cas_backup' ? 'cas-backup-dirs-omitted-hint' : 'sub-player-dirs-omitted-hint'"
+              class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-emerald-500/30 bg-emerald-500/5 px-4 py-3 text-xs text-[hsl(var(--muted-foreground))]"
+            >
+              <div class="flex items-center gap-2 min-w-0">
+                <CheckCircle2 class="h-4 w-4 shrink-0 text-emerald-500" />
+                <span v-if="state.account_role === 'cas_backup'">
+                  <b class="text-[hsl(var(--foreground))]">纯秒传灾备盘无需配置业务目录与 STRM 路径</b>：该账号仅接收 CAS 跨盘秒传副本与提供 302 灾备播放，<b>禁止被追剧任务选中</b>、不扫盘不生成重复 .strm，完成登录认证后即可直接保存。
+                  <template v-if="casAutoClearedDirs">
+                    <span class="ml-1 font-medium text-emerald-700 dark:text-emerald-300">（已自动清空原业务目录与自定义扫盘路径，保存后生效）</span>
+                  </template>
+                </span>
+                <span v-else>
+                  <b class="text-[hsl(var(--foreground))]">播放分流子号无需配置业务目录与 STRM 路径</b>：该账号仅分担 302 播放并发，不扫盘、不生成重复 .strm，完成登录认证后即可直接保存。
+                </span>
+              </div>
+              <button
+                v-if="isEditing && state.account_role === 'cas_backup' && String(props.editAccount?.account_role || 'standalone') !== 'cas_backup'"
+                type="button"
+                class="shrink-0 rounded-md border border-emerald-500/40 bg-emerald-500/10 px-2 py-1 text-[11px] font-medium text-emerald-700 hover:bg-emerald-500/20 dark:text-emerald-300 cursor-pointer"
+                @click="goStrmOrphanReconcile"
+              >
+                前往孤儿 STRM 对账清理 →
+              </button>
+            </div>
+            <template v-else>
             <div class="space-y-3 rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--muted)/.2)] p-4">
+              <div
+                v-if="needsBusinessDirsReminder"
+                data-testid="cas-to-primary-dirs-reminder"
+                class="rounded-lg border border-amber-500/45 bg-amber-500/10 px-3 py-2 text-xs leading-relaxed text-amber-800 dark:text-amber-200"
+              >
+                已从「纯秒传灾备盘」切回主力存片盘，请按需填写下方<b>默认转存目录</b>与<b>默认媒体库根目录</b>；若两者继续留空，保存后暂不会参与 STRM 扫盘与生成。
+              </div>
               <div>
                 <h4 class="text-sm font-semibold text-[hsl(var(--foreground))]">
                   {{ isEditing ? '① 默认业务目录（全部填云盘内路径 · 一次配置全站复用）' : '② 默认业务目录（全部填云盘内路径 · 一次配置全站复用）' }}
@@ -2637,6 +2948,26 @@ function handleSubmit() {
                 class="rounded-lg border border-amber-500/45 bg-amber-500/10 px-3 py-2 text-xs leading-relaxed text-amber-800 dark:text-amber-200"
               >
                 ⚠ 「{{ rootSlashDirFields.join('、') }}」当前填写为网盘根目录 <code>/</code>，保存后可能触发整盘扫描（耗时较长且易触发网盘风控）；强烈建议点「选目录」挑选具体子目录（如 <code>/转存</code> 或 <code>/影视</code>），纯 302 播放号直接留空即可。
+              </div>
+
+              <div
+                v-if="businessDirOverlapIssue"
+                data-testid="business-dir-overlap-warning"
+                class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/45 bg-amber-500/10 px-3 py-2 text-xs leading-relaxed text-amber-800 dark:text-amber-200"
+              >
+                <div class="min-w-0 flex-1">
+                  <div class="font-semibold">⚠ {{ businessDirOverlapIssue.title }}</div>
+                  <p class="mt-0.5">{{ businessDirOverlapIssue.detail }}</p>
+                </div>
+                <button
+                  type="button"
+                  data-testid="apply-flat-dirs-btn"
+                  class="inline-flex shrink-0 items-center gap-1 rounded-md border border-amber-500/50 bg-amber-500/20 px-2.5 py-1 text-xs font-semibold text-amber-900 transition-colors hover:bg-amber-500/30 dark:text-amber-100 cursor-pointer"
+                  @click="applyRecommendedFlatBusinessDirs"
+                >
+                  <Sparkles class="h-3 w-3" />
+                  一键改为同级（/转存目录 + /媒体库）
+                </button>
               </div>
 
               <!-- 实时生效路径预览条 + 高级覆盖冲突一键同步 -->
@@ -2788,7 +3119,7 @@ function handleSubmit() {
                   <div v-if="isMultiRootPathField(field.key)" class="space-y-1">
                     <textarea
                       v-model="state.configData[field.key]"
-                      :placeholder="field.placeholder || '留空自动沿用上方默认业务目录；支持多根目录（每行一个）'"
+                      :placeholder="advancedPathPlaceholder(field.key, field.placeholder)"
                       rows="2"
                       class="flex w-full rounded-md border border-[hsl(var(--input))] bg-[hsl(var(--background))] px-3 py-2 font-mono text-xs text-[hsl(var(--foreground))] ring-offset-[hsl(var(--background))] placeholder:text-[hsl(var(--muted-foreground))] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[hsl(var(--ring))] focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50 resize-y"
                     />
@@ -2796,7 +3127,7 @@ function handleSubmit() {
                   <Input
                     v-else
                     v-model="state.configData[field.key]"
-                    :placeholder="field.placeholder || '留空自动沿用上方默认媒体库根目录'"
+                    :placeholder="advancedPathPlaceholder(field.key, field.placeholder)"
                     class="h-9 text-xs font-mono"
                   />
                   <div
@@ -2821,12 +3152,14 @@ function handleSubmit() {
                 </div>
               </div>
             </div>
+            </template>
             </div>
 
             <!-- Batch UX-3: 进阶选项（优先级 · 302 权重 · 容量预警 · 启用状态，默认折叠） -->
             <div class="order-3 rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--muted)/.15)] overflow-hidden">
               <button
                 type="button"
+                data-testid="advanced-options-toggle"
                 class="flex w-full items-center justify-between gap-2 px-4 py-3 text-left transition-colors hover:bg-[hsl(var(--muted)/.3)] cursor-pointer"
                 @click="advancedOptionsOpen = !advancedOptionsOpen"
               >
@@ -2837,13 +3170,19 @@ function handleSubmit() {
                     <div class="flex flex-wrap items-center gap-2 text-xs font-medium text-[hsl(var(--foreground))]">
                       <span>③ 角色与高级选项（主/子号分流 · 优先级 · 播放权重 · 状态开关）</span>
                       <span
-                        v-if="!isEditing && hasSameDriveExistingAccount"
+                        v-if="state.account_role === 'sub_player'"
                         class="rounded-full bg-amber-500/15 px-2 py-0.5 text-[10px] font-medium text-amber-700 dark:text-amber-300"
                       >
-                        检测到已有同网盘账号，已自动展开
+                        已选：播放分流子号
                       </span>
                       <span
-                        v-if="hasCustomAdvancedOptions"
+                        v-else-if="state.account_role === 'cas_backup'"
+                        class="rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10px] font-medium text-emerald-700 dark:text-emerald-300"
+                      >
+                        已选：纯秒传灾备盘
+                      </span>
+                      <span
+                        v-else-if="hasCustomAdvancedOptions"
                         class="rounded-full bg-sky-500/15 px-2 py-0.5 text-[10px] font-medium text-sky-700 dark:text-sky-300"
                       >
                         已自定义
@@ -2856,7 +3195,7 @@ function handleSubmit() {
                       </span>
                     </div>
                     <p class="mt-0.5 text-xs leading-relaxed text-[hsl(var(--muted-foreground))]">
-                      同网盘多账号负载均衡、备用兜底或调整容量预警线时再展开设置。
+                      需要调整主/子号分流、播放权重、限流或独立出口代理时再展开。
                     </p>
                   </div>
                 </div>
@@ -2864,7 +3203,7 @@ function handleSubmit() {
 
               <div v-if="advancedOptionsOpen" class="space-y-4 border-t border-[hsl(var(--border)/0.7)] px-4 py-4">
                 <div class="grid gap-4 sm:grid-cols-3">
-                  <div class="space-y-2">
+                  <div class="space-y-1.5">
                     <label class="text-xs font-medium text-[hsl(var(--foreground))]">转存与主备顺序（越小越先，10 &gt; 100）</label>
                     <Input
                       v-model="state.priority"
@@ -2874,12 +3213,12 @@ function handleSubmit() {
                       placeholder="100"
                       class="h-9 text-sm"
                     />
-                    <p class="text-xs leading-relaxed text-[hsl(var(--muted-foreground))]">
-                      只管追剧自动选号、扁平合并冲突保留谁、以及 302 选「固定主备」时的先后顺序；默认账号恒排最前。
+                    <p class="text-[11px] leading-relaxed text-[hsl(var(--muted-foreground))]">
+                      管追剧选号与固定主备顺序，默认账号恒排最前。
                     </p>
                   </div>
 
-                  <div class="space-y-2">
+                  <div class="space-y-1.5">
                     <label class="text-xs font-medium text-[hsl(var(--foreground))]">302 播放分流权重（越大越多，填 0 = 不主动播）</label>
                     <Input
                       v-model="state.dl2_weight"
@@ -2891,18 +3230,18 @@ function handleSubmit() {
                       class="h-9 text-sm"
                     />
                     <p
-                      class="text-xs leading-relaxed"
+                      class="text-[11px] leading-relaxed"
                       :class="isMasterStorageOnly ? 'text-amber-600 dark:text-amber-300 font-medium' : 'text-[hsl(var(--muted-foreground))]'"
                     >
                       {{
                         isMasterStorageOnly
                           ? '已硬锁主号零播放，无需调权重'
-                          : '只管加权轮询 / 智能选路 / IP 粘性时的播放流量占比；数字越大分流越多，填 0 仅在其余号全挂时作备用兜底。'
+                          : '管加权/智能分流占比；填 0 仅在其余号故障时兜底。'
                       }}
                     </p>
                   </div>
 
-                  <div class="space-y-2">
+                  <div class="space-y-1.5">
                     <label class="text-xs font-medium text-[hsl(var(--foreground))]">容量预警阈值 (%)</label>
                     <Input
                       v-model="state.capacity_warning_threshold"
@@ -2915,25 +3254,42 @@ function handleSubmit() {
                   </div>
                 </div>
 
-                <!-- v3.3.0 WP-7: 怎么填？两项区别与 3 个典型配法案例 -->
-                <div class="rounded-lg border border-amber-500/30 bg-amber-500/5 px-3.5 py-3 text-xs leading-relaxed text-[hsl(var(--muted-foreground))] space-y-2">
-                  <div class="font-semibold text-[hsl(var(--foreground))]">
-                    怎么填？两项区别与 3 个典型配法案例
+                <!-- 怎么填？两项区别与 3 个典型配法案例（默认折叠，按需展开，不占常规视图空间） -->
+                <div class="rounded-lg border border-amber-500/30 bg-amber-500/5 text-xs overflow-hidden">
+                  <button
+                    type="button"
+                    data-testid="weight-guide-toggle"
+                    class="flex w-full items-center justify-between gap-2 px-3 py-2 text-left font-medium text-[hsl(var(--foreground))] hover:bg-amber-500/10 transition-colors cursor-pointer"
+                    @click="weightGuideOpen = !weightGuideOpen"
+                  >
+                    <span class="flex items-center gap-1.5">
+                      <ChevronDown v-if="weightGuideOpen" class="h-3.5 w-3.5 text-amber-600 dark:text-amber-400" />
+                      <ChevronRight v-else class="h-3.5 w-3.5 text-amber-600 dark:text-amber-400" />
+                      怎么填？两项区别与 3 个典型配法案例
+                    </span>
+                    <span class="text-[11px] font-normal text-[hsl(var(--muted-foreground))]">
+                      {{ weightGuideOpen ? '收起示例' : '展开示例' }}
+                    </span>
+                  </button>
+                  <div
+                    v-if="weightGuideOpen"
+                    class="border-t border-amber-500/20 px-3.5 py-2.5 leading-relaxed text-[hsl(var(--muted-foreground))] space-y-2"
+                  >
+                    <p>
+                      <b class="text-[hsl(var(--foreground))]">一句话速记：</b>左框「越小越优先」管存片/排队顺序；右框「越大越吃流量」管播放分流占比，两者方向相反！
+                    </p>
+                    <ul class="space-y-1.5 list-disc pl-4">
+                      <li>
+                        <b class="text-[hsl(var(--foreground))]">案例 1 · 主号只存片、子号扛播放（123 / 115 防风控推荐）</b>：主号选「主库号 + 仅存片、禁播主号」（或右框填 <code>0</code>）、左框填 <code>10</code>（优先存片）；两个子号选「播放子号」、右框都填 <code>100</code>（五五分流播放，主号 0 播放流量）。
+                      </li>
+                      <li>
+                        <b class="text-[hsl(var(--foreground))]">案例 2 · 两个独立盘按比例分担播放（大号流量多、小号流量少）</b>：主力号左框填 <code>10</code>（优先转存）、右框填 <code>100</code>；辅助号左框填 <code>50</code>、右框填 <code>50</code> → 播放时按 <code>2:1</code> 自动分流。
+                      </li>
+                      <li>
+                        <b class="text-[hsl(var(--foreground))]">案例 3 · 单盘用户或平时不折腾</b>：两框保持默认 <code>100 / 100</code> 即可，无需改动；多盘若想让某账号<b>平时完全不播、仅在主盘限速/故障时顶上</b>，把该账号右框填 <code>0</code> 即可。
+                      </li>
+                    </ul>
                   </div>
-                  <p>
-                    <b class="text-[hsl(var(--foreground))]">一句话速记：</b>左框「越小越优先」管存片/排队顺序；右框「越大越吃流量」管播放分流占比，两者方向相反！
-                  </p>
-                  <ul class="space-y-1.5 list-disc pl-4">
-                    <li>
-                      <b class="text-[hsl(var(--foreground))]">案例 1 · 主号只存片、子号扛播放（123 / 115 防风控推荐）</b>：主号选「主库号 + 仅存片、禁播主号」（或右框填 <code>0</code>）、左框填 <code>10</code>（优先存片）；两个子号选「播放子号」、右框都填 <code>100</code>（五五分流播放，主号 0 播放流量）。
-                    </li>
-                    <li>
-                      <b class="text-[hsl(var(--foreground))]">案例 2 · 两个独立盘按比例分担播放（大号流量多、小号流量少）</b>：主力号左框填 <code>10</code>（优先转存）、右框填 <code>100</code>；辅助号左框填 <code>50</code>、右框填 <code>50</code> → 播放时按 <code>2:1</code> 自动分流。
-                    </li>
-                    <li>
-                      <b class="text-[hsl(var(--foreground))]">案例 3 · 单盘用户或平时不折腾</b>：两框保持默认 <code>100 / 100</code> 即可，无需改动；多盘若想让某账号<b>平时完全不播、仅在主盘限速/故障时顶上</b>，把该账号右框填 <code>0</code> 即可。
-                    </li>
-                  </ul>
                 </div>
 
                 <div
@@ -2942,28 +3298,25 @@ function handleSubmit() {
                 >
                   <div class="flex flex-wrap items-center justify-between gap-2">
                     <div class="text-xs font-medium text-[hsl(var(--foreground))]">
-                      同网盘多账号主 / 子号分流角色（v3.1.0）
+                      账号角色定位（主力存片 / 播放子号 / 纯秒传灾备盘）
                     </div>
                     <span class="rounded-full bg-[hsl(var(--primary)/0.12)] px-2 py-0.5 text-[10px] font-medium text-[hsl(var(--primary))]">
-                      播放子号不生成重复 STRM
+                      子号与灾备盘均不建 STRM、禁被追剧选中
                     </span>
                   </div>
-                  <div class="grid gap-2 sm:grid-cols-3">
+                  <div class="grid gap-2 sm:grid-cols-2">
                     <button
-                      v-for="roleOpt in [
-                        { value: 'standalone', label: '独立账号', desc: '常规转存 + 刮削 + 播放' },
-                        { value: 'master', label: '主库号 (Master)', desc: '存片、扫库与生成唯一 STRM' },
-                        { value: 'sub_player', label: '播放子号 (Sub)', desc: '纯播放分流，不入库不建 STRM' },
-                      ]"
+                      v-for="roleOpt in accountRoleOptions"
                       :key="roleOpt.value"
                       type="button"
+                      :data-testid="`role-opt-${roleOpt.value}`"
                       class="rounded-lg border px-2.5 py-2 text-left transition-colors cursor-pointer"
                       :class="
                         state.account_role === roleOpt.value
                           ? 'border-[hsl(var(--primary))] bg-[hsl(var(--primary)/0.1)]'
                           : 'border-[hsl(var(--border))] bg-[hsl(var(--card))] hover:bg-[hsl(var(--muted)/0.4)]'
                       "
-                      @click="state.account_role = roleOpt.value as DriveAccountRole"
+                      @click="selectAccountRole(roleOpt.value as DriveAccountRole)"
                     >
                       <div class="text-xs font-semibold text-[hsl(var(--foreground))]">{{ roleOpt.label }}</div>
                       <div class="mt-0.5 text-[10px] text-[hsl(var(--muted-foreground))]">{{ roleOpt.desc }}</div>
@@ -2973,12 +3326,15 @@ function handleSubmit() {
                   <div
                     v-if="
                       isEditing &&
-                      state.account_role === 'sub_player' &&
-                      String(props.editAccount?.account_role || 'standalone') !== 'sub_player'
+                      (state.account_role === 'sub_player' || state.account_role === 'cas_backup') &&
+                      String(props.editAccount?.account_role || 'standalone') !== state.account_role
                     "
                     class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-[11px] leading-relaxed text-amber-800 dark:text-amber-200"
                   >
-                    <span>将既有账号切换为「播放子号」后，该号将退出 STRM 生成与默认转存池。保存后建议执行一次<strong>孤儿 STRM 对账清理</strong>，避免旧 STRM 残留。</span>
+                    <span v-if="state.account_role === 'cas_backup'">
+                      将既有账号切换为「纯秒传灾备盘」后，系统已自动清空业务目录与自定义扫盘路径，并退出追剧选号与 STRM 生成。保存后建议执行一次<strong>孤儿 STRM 对账清理</strong>，避免旧 STRM 残留。
+                    </span>
+                    <span v-else>将既有账号切换为「播放子号」后，该号将退出 STRM 生成与默认转存池。保存后建议执行一次<strong>孤儿 STRM 对账清理</strong>，避免旧 STRM 残留。</span>
                     <button
                       type="button"
                       class="shrink-0 rounded-md border border-amber-500/50 bg-amber-500/15 px-2 py-0.5 text-[11px] font-medium hover:bg-amber-500/25 cursor-pointer"
@@ -3088,131 +3444,6 @@ function handleSubmit() {
                   </div>
                 </div>
 
-                <div class="rounded-lg border border-[hsl(var(--border)/0.7)] bg-[hsl(var(--background)/0.45)] p-3 space-y-2.5">
-                  <div class="flex flex-wrap items-center justify-between gap-2">
-                    <div class="text-xs font-medium text-[hsl(var(--foreground))]">
-                      302 并发池、配额与独立出口代理（多账号高并发推荐）
-                    </div>
-                    <span class="rounded-full bg-[hsl(var(--muted))] px-2 py-0.5 text-[10px] text-[hsl(var(--muted-foreground))]">
-                      留空均按默认放行 / 直连
-                    </span>
-                  </div>
-                  <div class="grid gap-3 sm:grid-cols-3">
-                    <div class="space-y-1">
-                      <label class="text-xs text-[hsl(var(--muted-foreground))]">账号分组标签</label>
-                      <Input
-                        v-model="state.account_group"
-                        placeholder="如：115主力池 / 123电影库"
-                        maxlength="48"
-                        class="h-8 text-xs"
-                      />
-                    </div>
-                    <div class="space-y-1">
-                      <label class="text-xs text-[hsl(var(--muted-foreground))]">播放 QPS 软上限（0/空=不限）</label>
-                      <Input
-                        v-model="state.dl2_max_qps"
-                        type="number"
-                        step="0.5"
-                        min="0"
-                        max="50"
-                        placeholder="如：3（超限优先分流备号）"
-                        class="h-8 text-xs"
-                      />
-                    </div>
-                    <div class="space-y-1">
-                      <label class="text-xs text-[hsl(var(--muted-foreground))]">每日 302 取链上限（0/空=不限）</label>
-                      <Input
-                        v-model="state.dl2_daily_redirect_limit"
-                        type="number"
-                        step="10"
-                        min="0"
-                        max="1000000"
-                        placeholder="如：200（123防超流量）"
-                        class="h-8 text-xs"
-                      />
-                    </div>
-                  </div>
-                  <div class="space-y-1">
-                    <div class="flex items-center justify-between gap-2">
-                      <label class="text-xs text-[hsl(var(--muted-foreground))]">
-                        单账号独立出口代理（防 30+ 115 号挤同一出口 IP 连坐，留空直连）
-                      </label>
-                      <button
-                        v-if="state.existing_proxy_masked && !state.clear_proxy"
-                        type="button"
-                        class="text-[11px] text-rose-500 hover:underline cursor-pointer"
-                        @click="state.clear_proxy = true; state.proxy_url = ''"
-                      >
-                        清除已绑代理
-                      </button>
-                    </div>
-                    <Input
-                      v-model="state.proxy_url"
-                      :disabled="state.clear_proxy"
-                      placeholder="socks5h://user:pass@ip:port 或 http://ip:port（留空保留原值/直连）"
-                      class="h-8 font-mono text-xs"
-                    />
-                    <p v-if="state.clear_proxy" class="text-[11px] text-amber-600 dark:text-amber-300">
-                      保存后将清除该账号独立代理并恢复直连（
-                      <button type="button" class="underline cursor-pointer" @click="state.clear_proxy = false">撤销</button>
-                      ）
-                    </p>
-                    <p v-else-if="state.existing_proxy_masked" class="text-[11px] text-emerald-600 dark:text-emerald-400">
-                      当前已绑定代理：<span class="font-mono">{{ state.existing_proxy_masked }}</span>（留空不改）
-                    </p>
-                  </div>
-                </div>
-
-                <div class="rounded-lg border border-[hsl(var(--border)/0.7)] bg-[hsl(var(--background)/0.45)] p-3 space-y-2.5">
-                  <div class="flex flex-wrap items-center justify-between gap-2">
-                    <div class="text-xs font-medium text-[hsl(var(--foreground))]">
-                      大库扫盘速率与并发（按网盘独立适配）
-                    </div>
-                    <button
-                      v-if="String(state.scan_rps ?? '').trim() || String(state.scan_concurrency ?? '').trim()"
-                      type="button"
-                      class="text-[11px] text-amber-600 dark:text-amber-300 hover:underline cursor-pointer"
-                      @click="state.scan_rps = ''; state.scan_concurrency = ''"
-                    >
-                      恢复本盘推荐
-                    </button>
-                  </div>
-                  <p v-if="activeDriveScanProfile" class="text-[11px] text-[hsl(var(--muted-foreground))]">
-                    {{ activeDriveScanProfile.display_name }}默认推荐：<b>{{ activeDriveScanProfile.default_rps }} req/s</b> ·
-                    <b>{{ activeDriveScanProfile.default_concurrency }} 并发</b>（{{ activeDriveScanProfile.strategy_note }}）
-                  </p>
-                  <div class="grid gap-3 sm:grid-cols-2">
-                    <div class="space-y-1">
-                      <label class="text-xs text-[hsl(var(--muted-foreground))]">
-                        扫盘速率 req/s（留空用本盘推荐{{ activeDriveScanProfile ? ` ${activeDriveScanProfile.default_rps}` : '' }}）
-                      </label>
-                      <Input
-                        v-model="state.scan_rps"
-                        type="number"
-                        step="0.1"
-                        :min="activeDriveScanProfile?.min_rps ?? 0.1"
-                        :max="activeDriveScanProfile?.max_rps ?? 6"
-                        :placeholder="activeDriveScanProfile ? `推荐 ${activeDriveScanProfile.default_rps}（${activeDriveScanProfile.min_rps}–${activeDriveScanProfile.max_rps}）` : '留空自动'"
-                        class="h-8 text-xs"
-                      />
-                    </div>
-                    <div class="space-y-1">
-                      <label class="text-xs text-[hsl(var(--muted-foreground))]">
-                        单账号扫盘并发数（留空用本盘推荐{{ activeDriveScanProfile ? ` ${activeDriveScanProfile.default_concurrency}` : '' }}）
-                      </label>
-                      <Input
-                        v-model="state.scan_concurrency"
-                        type="number"
-                        step="1"
-                        min="1"
-                        :max="activeDriveScanProfile?.max_concurrency ?? 4"
-                        :placeholder="activeDriveScanProfile ? `推荐 ${activeDriveScanProfile.default_concurrency}（1–${activeDriveScanProfile.max_concurrency}）` : '留空自动'"
-                        class="h-8 text-xs"
-                      />
-                    </div>
-                  </div>
-                </div>
-
                 <div class="flex flex-wrap gap-4">
                   <label class="flex items-center gap-2 text-sm text-[hsl(var(--foreground))] cursor-pointer">
                     <input
@@ -3230,6 +3461,161 @@ function handleSubmit() {
                     />
                     设为同网盘默认
                   </label>
+                </div>
+
+                <!-- 极客调优二级折叠（限流 · 独立出口代理 · 大库扫盘速率，默认折叠，常规用户零干扰） -->
+                <div class="rounded-lg border border-[hsl(var(--border)/0.7)] bg-[hsl(var(--background)/0.45)] overflow-hidden">
+                  <button
+                    type="button"
+                    data-testid="geek-tuning-toggle"
+                    class="flex w-full items-center justify-between gap-2 px-3 py-2.5 text-left transition-colors hover:bg-[hsl(var(--muted)/0.3)] cursor-pointer"
+                    @click="geekTuningOpen = !geekTuningOpen"
+                  >
+                    <div class="flex min-w-0 items-center gap-1.5">
+                      <ChevronDown v-if="geekTuningOpen" class="h-3.5 w-3.5 shrink-0 text-[hsl(var(--muted-foreground))]" />
+                      <ChevronRight v-else class="h-3.5 w-3.5 shrink-0 text-[hsl(var(--muted-foreground))]" />
+                      <span class="text-xs font-medium text-[hsl(var(--foreground))]">
+                        极客调优（QPS 限流 · 独立出口代理 · 扫盘速率与并发）
+                      </span>
+                    </div>
+                    <span
+                      class="shrink-0 rounded-full px-2 py-0.5 text-[10px] font-medium"
+                      :class="
+                        hasCustomGeekTuning
+                          ? 'bg-sky-500/15 text-sky-700 dark:text-sky-300'
+                          : 'bg-[hsl(var(--muted))] text-[hsl(var(--muted-foreground))]'
+                      "
+                    >
+                      {{ hasCustomGeekTuning ? '已自定义' : '默认自动' }}
+                    </span>
+                  </button>
+
+                  <div v-if="geekTuningOpen" class="space-y-3 border-t border-[hsl(var(--border)/0.6)] p-3">
+                    <div class="space-y-2.5">
+                      <div class="flex flex-wrap items-center justify-between gap-2">
+                        <div class="text-xs font-medium text-[hsl(var(--foreground))]">
+                          302 并发池、配额与独立出口代理
+                        </div>
+                        <span class="rounded-full bg-[hsl(var(--muted))] px-2 py-0.5 text-[10px] text-[hsl(var(--muted-foreground))]">
+                          留空均按默认放行 / 直连
+                        </span>
+                      </div>
+                      <div class="grid gap-3 sm:grid-cols-3">
+                        <div class="space-y-1">
+                          <label class="text-xs text-[hsl(var(--muted-foreground))]">账号分组标签</label>
+                          <Input
+                            v-model="state.account_group"
+                            placeholder="如：115主力池 / 123电影库"
+                            maxlength="48"
+                            class="h-8 text-xs"
+                          />
+                        </div>
+                        <div class="space-y-1">
+                          <label class="text-xs text-[hsl(var(--muted-foreground))]">播放 QPS 软上限（0/空=不限）</label>
+                          <Input
+                            v-model="state.dl2_max_qps"
+                            type="number"
+                            step="0.5"
+                            min="0"
+                            max="50"
+                            placeholder="如：3（超限优先分流备号）"
+                            class="h-8 text-xs"
+                          />
+                        </div>
+                        <div class="space-y-1">
+                          <label class="text-xs text-[hsl(var(--muted-foreground))]">每日 302 取链上限（0/空=不限）</label>
+                          <Input
+                            v-model="state.dl2_daily_redirect_limit"
+                            type="number"
+                            step="10"
+                            min="0"
+                            max="1000000"
+                            placeholder="如：200（123防超流量）"
+                            class="h-8 text-xs"
+                          />
+                        </div>
+                      </div>
+                      <div class="space-y-1">
+                        <div class="flex items-center justify-between gap-2">
+                          <label class="text-xs text-[hsl(var(--muted-foreground))]">
+                            单账号独立出口代理（多号分 IP 防连坐，留空直连）
+                          </label>
+                          <button
+                            v-if="state.existing_proxy_masked && !state.clear_proxy"
+                            type="button"
+                            class="text-[11px] text-rose-500 hover:underline cursor-pointer"
+                            @click="state.clear_proxy = true; state.proxy_url = ''"
+                          >
+                            清除已绑代理
+                          </button>
+                        </div>
+                        <Input
+                          v-model="state.proxy_url"
+                          :disabled="state.clear_proxy"
+                          placeholder="socks5h://user:pass@ip:port 或 http://ip:port（留空保留原值/直连）"
+                          class="h-8 font-mono text-xs"
+                        />
+                        <p v-if="state.clear_proxy" class="text-[11px] text-amber-600 dark:text-amber-300">
+                          保存后将清除该账号独立代理并恢复直连（
+                          <button type="button" class="underline cursor-pointer" @click="state.clear_proxy = false">撤销</button>
+                          ）
+                        </p>
+                        <p v-else-if="state.existing_proxy_masked" class="text-[11px] text-emerald-600 dark:text-emerald-400">
+                          当前已绑定代理：<span class="font-mono">{{ state.existing_proxy_masked }}</span>（留空不改）
+                        </p>
+                      </div>
+                    </div>
+
+                    <div class="space-y-2.5 border-t border-[hsl(var(--border)/0.6)] pt-3">
+                      <div class="flex flex-wrap items-center justify-between gap-2">
+                        <div class="text-xs font-medium text-[hsl(var(--foreground))]">
+                          大库扫盘速率与并发（按网盘独立适配）
+                        </div>
+                        <button
+                          v-if="String(state.scan_rps ?? '').trim() || String(state.scan_concurrency ?? '').trim()"
+                          type="button"
+                          class="text-[11px] text-amber-600 dark:text-amber-300 hover:underline cursor-pointer"
+                          @click="state.scan_rps = ''; state.scan_concurrency = ''"
+                        >
+                          恢复本盘推荐
+                        </button>
+                      </div>
+                      <p v-if="activeDriveScanProfile" class="text-[11px] text-[hsl(var(--muted-foreground))]">
+                        {{ activeDriveScanProfile.display_name }}默认推荐：<b>{{ activeDriveScanProfile.default_rps }} req/s</b> ·
+                        <b>{{ activeDriveScanProfile.default_concurrency }} 并发</b>（{{ activeDriveScanProfile.strategy_note }}）
+                      </p>
+                      <div class="grid gap-3 sm:grid-cols-2">
+                        <div class="space-y-1">
+                          <label class="text-xs text-[hsl(var(--muted-foreground))]">
+                            扫盘速率 req/s（留空用本盘推荐{{ activeDriveScanProfile ? ` ${activeDriveScanProfile.default_rps}` : '' }}）
+                          </label>
+                          <Input
+                            v-model="state.scan_rps"
+                            type="number"
+                            step="0.1"
+                            :min="activeDriveScanProfile?.min_rps ?? 0.1"
+                            :max="activeDriveScanProfile?.max_rps ?? 6"
+                            :placeholder="activeDriveScanProfile ? `推荐 ${activeDriveScanProfile.default_rps}（${activeDriveScanProfile.min_rps}–${activeDriveScanProfile.max_rps}）` : '留空自动'"
+                            class="h-8 text-xs"
+                          />
+                        </div>
+                        <div class="space-y-1">
+                          <label class="text-xs text-[hsl(var(--muted-foreground))]">
+                            单账号扫盘并发数（留空用本盘推荐{{ activeDriveScanProfile ? ` ${activeDriveScanProfile.default_concurrency}` : '' }}）
+                          </label>
+                          <Input
+                            v-model="state.scan_concurrency"
+                            type="number"
+                            step="1"
+                            min="1"
+                            :max="activeDriveScanProfile?.max_concurrency ?? 4"
+                            :placeholder="activeDriveScanProfile ? `推荐 ${activeDriveScanProfile.default_concurrency}（1–${activeDriveScanProfile.max_concurrency}）` : '留空自动'"
+                            class="h-8 text-xs"
+                          />
+                        </div>
+                      </div>
+                    </div>
+                  </div>
                 </div>
               </div>
             </div>
@@ -3275,6 +3661,20 @@ function handleSubmit() {
               v-if="dirPicker.mode === 'preview' || dirPicker.sourceKey"
               type="button"
               size="sm"
+              variant="outline"
+              data-testid="dir-picker-mkdir-toggle"
+              class="h-7 px-2 text-xs"
+              :disabled="dirPicker.loading || dirPicker.mkdirSubmitting"
+              title="在当前目录下新建文件夹"
+              @click="dirPicker.mkdirOpen = !dirPicker.mkdirOpen; if (dirPicker.mkdirOpen && !dirPicker.mkdirName) dirPicker.mkdirName = dirPicker.targetField === 'default_transfer_dir' ? '转存目录' : '媒体库'"
+            >
+              <FolderPlus class="mr-1 h-3.5 w-3.5" />
+              新建文件夹
+            </Button>
+            <Button
+              v-if="dirPicker.mode === 'preview' || dirPicker.sourceKey"
+              type="button"
+              size="sm"
               variant="ghost"
               class="h-7 px-2 text-xs"
               :disabled="dirPicker.loading"
@@ -3300,6 +3700,39 @@ function handleSubmit() {
               {{ bc.name }}
             </button>
           </template>
+        </div>
+
+        <div
+          v-if="dirPicker.mkdirOpen"
+          data-testid="dir-picker-mkdir-bar"
+          class="flex flex-wrap items-center gap-2 border-b border-[hsl(var(--border))] bg-[hsl(var(--primary)/0.06)] px-4 py-2.5"
+        >
+          <Input
+            v-model="dirPicker.mkdirName"
+            placeholder="输入文件夹名，如：转存目录 或 媒体库"
+            class="h-8 flex-1 min-w-[160px] text-xs font-mono"
+            :disabled="dirPicker.mkdirSubmitting"
+            @keyup.enter="submitDirPickerMkdir"
+          />
+          <Button
+            type="button"
+            size="sm"
+            class="h-8 px-2.5 text-xs"
+            :disabled="dirPicker.mkdirSubmitting || !dirPicker.mkdirName.trim()"
+            @click="submitDirPickerMkdir"
+          >
+            {{ dirPicker.mkdirSubmitting ? '创建中...' : (dirPicker.mode === 'saved' ? '创建' : '填入路径') }}
+          </Button>
+          <Button
+            type="button"
+            size="sm"
+            variant="ghost"
+            class="h-8 px-2 text-xs"
+            :disabled="dirPicker.mkdirSubmitting"
+            @click="dirPicker.mkdirOpen = false; dirPicker.mkdirName = ''"
+          >
+            取消
+          </Button>
         </div>
 
         <div class="flex-1 overflow-y-auto px-4 py-3 space-y-1.5">
@@ -3381,6 +3814,41 @@ function handleSubmit() {
     <template #footer>
       <Button type="button" size="sm" variant="outline" @click="dirtyConfirmOpen = false">继续编辑</Button>
       <Button type="button" size="sm" variant="destructive" @click="forceClose">放弃并关闭</Button>
+    </template>
+  </BaseModal>
+
+  <!-- 纯秒传灾备盘切回主力盘时未填业务目录提醒 -->
+  <BaseModal
+    :open="missingDirsConfirmOpen"
+    title="尚未填写默认业务目录"
+    size="sm"
+    z-class="z-[95]"
+    @close="missingDirsConfirmOpen = false"
+  >
+    <p class="text-xs leading-relaxed text-[hsl(var(--muted-foreground))]">
+      你已将该账号从「纯秒传灾备盘」切换为常规存片盘，但「默认转存目录」与「默认媒体库根目录」均为空。留空保存后仍可用于追剧或 302，但暂不会参与 STRM 扫盘与生成。
+    </p>
+    <template #footer>
+      <Button type="button" size="sm" variant="outline" @click="focusBusinessDirsFromReminder">去填写目录</Button>
+      <Button type="button" size="sm" @click="handleSubmit(true)">暂不填写，仍然保存</Button>
+    </template>
+  </BaseModal>
+
+  <!-- 默认转存目录与默认媒体库根目录嵌套/相同防呆确认 -->
+  <BaseModal
+    :open="overlapDirsConfirmOpen"
+    title="建议分开设置转存目录与媒体库"
+    size="sm"
+    z-class="z-[95]"
+    @close="overlapDirsConfirmOpen = false"
+  >
+    <p class="text-xs leading-relaxed text-[hsl(var(--muted-foreground))]">
+      {{ businessDirOverlapIssue?.detail || '默认转存目录与默认媒体库根目录存在重叠或嵌套，容易导致重复扫盘或整理冲突。' }}
+    </p>
+    <template #footer>
+      <Button type="button" size="sm" variant="outline" @click="focusBusinessDirsFromReminder">返回修改</Button>
+      <Button type="button" size="sm" variant="outline" @click="applyRecommendedFlatBusinessDirs">一键改为同级目录</Button>
+      <Button type="button" size="sm" @click="handleSubmit(true)">仍然保存</Button>
     </template>
   </BaseModal>
 </template>

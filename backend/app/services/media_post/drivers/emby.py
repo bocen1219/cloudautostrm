@@ -25,6 +25,7 @@ class Emby:
         self.token = ""
         self.user_id = ""
         self._cached_user_id = ""
+        probe = bool(kwargs.pop("probe", True))
         if kwargs:
             for key, _ in self.default_config.items():
                 if key in kwargs:
@@ -32,7 +33,9 @@ class Emby:
                 elif key in ("url", "token"):
                     logger.warning("%s 模块缺少必要参数: %s", self.plugin_name, key)
             if self.url and self.token:
-                if self.get_info():
+                if not probe:
+                    self.is_active = True
+                elif self.get_info():
                     self.is_active = True
 
     def run(self, task, **kwargs):
@@ -103,6 +106,26 @@ class Emby:
             logger.exception("刷新Emby/Jellyfin媒体库出错: %s", e)
         return False
 
+    def scan_library(self, library_id):
+        """轻量触发单媒体库新增文件扫描（Default 模式，发现新作品而不重刮存量全部元数据与图片）。"""
+        if not library_id:
+            return False
+        querystring = {
+            "Recursive": "true",
+            "MetadataRefreshMode": "Default",
+            "ImageRefreshMode": "Default",
+            "ReplaceAllMetadata": "false",
+            "ReplaceAllImages": "false",
+        }
+        try:
+            response = self._emby_request(
+                "POST", f"/Items/{library_id}/Refresh", headers=self._auth_headers(), params=querystring, timeout=15
+            )
+            return response.status_code in (200, 204)
+        except Exception as exc:
+            logger.warning("Emby scan_library(%s) 异常: %s", library_id, exc)
+            return False
+
     def _resolve_visible_user_id(self) -> str:
         """GAP-13: 优先使用显式配置或自动发现 Emby 可见管理员 UserId，避免全局 /Items 权限域漏命中。"""
         explicit = str(getattr(self, "user_id", "") or "").strip()
@@ -171,3 +194,201 @@ class Emby:
             except Exception as e:
                 logger.exception("搜索Emby/Jellyfin媒体库(%s)出错: %s", endpoint, e)
         return ""
+
+    @staticmethod
+    def _norm_emby_path(raw: str) -> str:
+        return str(raw or "").strip().replace("\\", "/").rstrip("/")
+
+    def list_virtual_folders(self) -> list[dict[str, object]]:
+        """拉取 Emby/Jellyfin VirtualFolders（含 ItemId 与 Locations），供路径校验与定向库刷新复用。"""
+        if not self.url or not self.token:
+            return []
+        try:
+            resp = self._emby_request("GET", "/Library/VirtualFolders", headers=self._auth_headers(), timeout=10)
+            if resp.status_code != 200:
+                return []
+            raw = resp.json()
+            rows = raw if isinstance(raw, list) else (raw.get("Items") if isinstance(raw, dict) else [])
+            out: list[dict[str, object]] = []
+            for item in rows or []:
+                if not isinstance(item, dict):
+                    continue
+                lid = str(item.get("ItemId") or item.get("Id") or "").strip()
+                if not lid:
+                    continue
+                out.append(
+                    {
+                        "id": lid,
+                        "name": str(item.get("Name") or "").strip(),
+                        "type": str(item.get("CollectionType") or "").strip(),
+                        "paths": [self._norm_emby_path(p) for p in (item.get("Locations") or []) if str(p or "").strip()],
+                    }
+                )
+            return out
+        except Exception as exc:
+            logger.debug("Emby list_virtual_folders skipped: %s", exc)
+            return []
+
+    def refresh_library_root(self) -> bool:
+        """触发 Emby/Jellyfin 全库增量扫描（POST /Library/Refresh）。"""
+        if not self.url or not self.token:
+            return False
+        try:
+            resp = self._emby_request("POST", "/Library/Refresh", headers=self._auth_headers(), timeout=15)
+            return resp.status_code in (200, 204)
+        except Exception as exc:
+            logger.warning("Emby refresh_library_root 异常: %s", exc)
+            return False
+
+    def has_media_at_path(self, mapped_dir_path: str) -> bool | None:
+        """检查 Emby/Jellyfin 中是否已存在对应目录的 Series/Movie（True=已存在，False=全新作品未入库，None=查询失败）。"""
+        import re as _re
+
+        norm_dir = self._norm_emby_path(mapped_dir_path)
+        if not norm_dir or not self.url or not self.token:
+            return None
+        parts = [p for p in norm_dir.split("/") if p]
+        if not parts:
+            return None
+        work_leaf = parts[-1]
+        if len(parts) >= 2 and _re.fullmatch(r"(?i)(?:season\s*\d+|s\d{1,2}|specials|第\s*\d+\s*季)", work_leaf):
+            work_leaf = parts[-2]
+        search_term = _re.sub(r"\s*(?:\(\d{4}\)|\[[^\]]+\])\s*", " ", work_leaf).strip() or work_leaf
+        uid = self._resolve_visible_user_id()
+        endpoints = [f"/Users/{uid}/Items", "/Items"] if uid else ["/Items"]
+        params = {
+            "IncludeItemTypes": "Series,Movie",
+            "Recursive": "true",
+            "Fields": "Path",
+            "SearchTerm": search_term,
+            "Limit": 25,
+        }
+        norm_dir_low = norm_dir.casefold()
+        got_ok_response = False
+        for endpoint in endpoints:
+            try:
+                resp = self._emby_request("GET", endpoint, headers=self._auth_headers(), params=params, timeout=10)
+                ctype = str(resp.headers.get("Content-Type") or "")
+                if resp.status_code != 200 or "application/json" not in ctype:
+                    continue
+                got_ok_response = True
+                data = resp.json()
+                items = data.get("Items") if isinstance(data, dict) else None
+                for item in items or []:
+                    if not isinstance(item, dict):
+                        continue
+                    item_path = self._norm_emby_path(str(item.get("Path") or "")).casefold()
+                    if not item_path:
+                        continue
+                    if (
+                        item_path == norm_dir_low
+                        or norm_dir_low.startswith(item_path + "/")
+                        or item_path.startswith(norm_dir_low + "/")
+                    ):
+                        return True
+                break
+            except Exception as exc:
+                logger.debug("Emby has_media_at_path(%s) failed: %s", endpoint, exc)
+        return False if got_ok_response else None
+
+    def _query_item_ids_for_strm_path(self, mapped_strm_path: str) -> list[str]:
+        """精确按映射后的 .strm 完整路径反查 Emby ItemId（严格比对 item.Path，绝不误删异路径条目）。"""
+        import posixpath
+
+        norm_target = self._norm_emby_path(mapped_strm_path)
+        if not norm_target or not norm_target.lower().endswith(".strm"):
+            return []
+        target_low = norm_target.casefold()
+        stem = posixpath.splitext(posixpath.basename(norm_target))[0].strip()
+        uid = self._resolve_visible_user_id()
+        endpoints = [f"/Users/{uid}/Items", "/Items"] if uid else ["/Items"]
+
+        query_variants: list[dict[str, object]] = [
+            {
+                "Recursive": "true",
+                "Fields": "Path",
+                "IncludeItemTypes": "Episode,Movie,Video",
+                "Path": norm_target,
+                "Limit": 20,
+            }
+        ]
+        if stem:
+            query_variants.append(
+                {
+                    "Recursive": "true",
+                    "Fields": "Path",
+                    "IncludeItemTypes": "Episode,Movie,Video",
+                    "SearchTerm": stem,
+                    "Limit": 30,
+                }
+            )
+
+        matched_ids: list[str] = []
+        for params in query_variants:
+            for endpoint in endpoints:
+                try:
+                    resp = self._emby_request("GET", endpoint, headers=self._auth_headers(), params=params, timeout=10)
+                    ctype = str(resp.headers.get("Content-Type") or "")
+                    if resp.status_code != 200 or "application/json" not in ctype:
+                        continue
+                    data = resp.json()
+                    items = data.get("Items") if isinstance(data, dict) else None
+                    for item in items or []:
+                        if not isinstance(item, dict):
+                            continue
+                        item_id = str(item.get("Id") or "").strip()
+                        item_path = self._norm_emby_path(str(item.get("Path") or ""))
+                        if item_id and item_path.casefold() == target_low and item_id not in matched_ids:
+                            matched_ids.append(item_id)
+                    break
+                except Exception as exc:
+                    logger.debug("Emby _query_item_ids_for_strm_path(%s) failed: %s", endpoint, exc)
+            if matched_ids:
+                break
+        return matched_ids
+
+    def delete_items_by_paths(self, mapped_strm_paths: list[str] | tuple[str, ...]) -> dict[str, object]:
+        """三端删除联动：对精确命中已删 .strm 路径的 Emby 条目调用 DELETE /emby/Items/{id}。"""
+        deleted_ids: list[str] = []
+        matched_paths: list[str] = []
+        errors: list[str] = []
+        permission_denied = False
+        if not self.url or not self.token:
+            return {"deleted_ids": [], "deleted_count": 0, "matched_paths": [], "permission_denied": False, "errors": []}
+
+        clean_paths: list[str] = []
+        seen: set[str] = set()
+        for raw_p in mapped_strm_paths or ():
+            np = self._norm_emby_path(str(raw_p or ""))
+            if np and np.lower().endswith(".strm") and np not in seen:
+                seen.add(np)
+                clean_paths.append(np)
+
+        for mp in clean_paths[:100]:
+            if permission_denied:
+                break
+            item_ids = self._query_item_ids_for_strm_path(mp)
+            for item_id in item_ids:
+                try:
+                    resp = self._emby_request("DELETE", f"/Items/{item_id}", headers=self._auth_headers(), timeout=15)
+                    if resp.status_code in (200, 204):
+                        deleted_ids.append(item_id)
+                        if mp not in matched_paths:
+                            matched_paths.append(mp)
+                    elif resp.status_code == 404:
+                        continue
+                    elif resp.status_code in (401, 403):
+                        permission_denied = True
+                        errors.append(f"Emby API 密钥缺少删除媒体权限（HTTP {resp.status_code}），已降级为局部目录刷新")
+                        break
+                    else:
+                        errors.append(f"DELETE /Items/{item_id} HTTP {resp.status_code}")
+                except Exception as exc:
+                    errors.append(f"DELETE /Items/{item_id}: {exc}")
+        return {
+            "deleted_ids": deleted_ids,
+            "deleted_count": len(deleted_ids),
+            "matched_paths": matched_paths,
+            "permission_denied": permission_denied,
+            "errors": errors[:10],
+        }

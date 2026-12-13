@@ -260,7 +260,7 @@ def resolve_delete_safety_meta(drive_types: Sequence[str]) -> dict[str, Any]:
         sem_list.append(semantics)
         if not can_safe:
             perm_dts.append(dt)
-        if semantics == "permanent" and supports_move:
+        if semantics == "permanent" and supports_move and can_safe:
             soft_dts.append(dt)
         if semantics != "recycle":
             all_recycle = False
@@ -818,11 +818,25 @@ def finalize_cloud_delete_db(
     cache_evicted, deleted_strm, removed_sidecars = 0, 0, 0
     removed_dirs: list[str] = []
     instant_applied, instant_rebuild, media_refreshed = False, False, False
-    if succeeded_paths:
-        cache_evicted += organize_records.invalidate_lsdir_cache_for_paths(db, account_id=acc_id, paths=succeeded_paths)
-        core_client.mark_media_replicas_orphaned(db, account_id=acc_id, rel_paths=succeeded_paths)
-    if succeeded_paths and acc_row is not None:
-        inc_items = [{"path": norm_cloud_path(str(it.get("path") or "")), "is_dir": bool(it.get("is_dir")), "fid": str(it.get("fid") or "")} for it in succeeded_items if str(it.get("path") or "").strip()]
+    succeeded_fids = [str(it.get("fid") or "").strip() for it in succeeded_items if str(it.get("fid") or "").strip()]
+    extra_cascade_items: list[dict[str, Any]] = []
+    if succeeded_paths or succeeded_fids:
+        extra_cascade_items = organize_records.collect_lsdir_cache_cascade_items(
+            db, account_id=acc_id, paths=succeeded_paths, fids=succeeded_fids,
+        )
+        cache_evicted += organize_records.invalidate_lsdir_cache_for_paths(
+            db, account_id=acc_id, paths=succeeded_paths, fids=succeeded_fids,
+        )
+        orphan_paths = list(dict.fromkeys([*succeeded_paths, *(str(x.get("path") or "") for x in extra_cascade_items if x.get("path"))]))
+        if orphan_paths:
+            core_client.mark_media_replicas_orphaned(db, account_id=acc_id, rel_paths=orphan_paths)
+    if (succeeded_paths or extra_cascade_items) and acc_row is not None:
+        inc_items = [
+            {"path": norm_cloud_path(str(it.get("path") or "")), "is_dir": bool(it.get("is_dir")), "fid": str(it.get("fid") or "")}
+            for it in succeeded_items
+            if str(it.get("path") or "").strip()
+        ]
+        inc_items.extend(extra_cascade_items)
         inc_res = apply_instant_cloud_delete_strm_sync(db, account=acc_row, deleted_items=inc_items, trigger=f"{trigger_prefix}.delete_{mode}")
         instant_applied = bool(inc_res.get("applied"))
         instant_rebuild = bool(inc_res.get("needs_full_rebuild"))

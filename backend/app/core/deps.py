@@ -149,3 +149,19 @@ def require_permissions_scoped(*codes: str):
             raise forbidden("AUTH_FORBIDDEN", "权限不足", detail=",".join(missing))
 
     return _dep
+
+
+def require_any_permission(*codes: str):
+    def _dep(current: CurrentUser = Depends(get_current_user)) -> None:
+        if not codes or not any(c in current.permissions for c in codes):
+            raise forbidden("AUTH_FORBIDDEN", "权限不足", detail="|".join(codes))
+
+    return _dep
+
+
+def require_any_permission_scoped(*codes: str):
+    def _dep(current: CurrentUser = Depends(get_current_user_scoped)) -> None:
+        if not codes or not any(c in current.permissions for c in codes):
+            raise forbidden("AUTH_FORBIDDEN", "权限不足", detail="|".join(codes))
+
+    return _dep

@@ -2,6 +2,7 @@
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Loader2, Search, BookOpen } from 'lucide-vue-next'
+import SourceModeAndQualitySection from './SourceModeAndQualitySection.vue'
 import { useCreateTaskFormContext } from './useCreateTaskForm'
 
 const {
@@ -146,7 +147,10 @@ const {
     </div>
   </section>
 
-  <!-- ===== 命名与识别（直接展示单下拉选单：默认跟随全站，单击即可切换本任务规则） ===== -->
+  <!-- ===== 2. 搜源方式与画质策略（紧随作品信息，默认全自动托管 / 可选自定义链接按序转存） ===== -->
+  <SourceModeAndQualitySection />
+
+  <!-- ===== 3. 命名与识别（直接展示单下拉选单：默认跟随全站，单击即可切换本任务规则） ===== -->
   <section class="space-y-3 rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.18)] p-3.5">
     <div class="flex flex-wrap items-center justify-between gap-2">
       <div class="flex flex-wrap items-center gap-2">

@@ -227,7 +227,7 @@ def _prune_stale_rows_after_complete_flat_scan(
 ) -> int:
     """仅在从 offset=0 完整跑完且零错误零截断时，清理作用域内已不存在于远端的旧缓存行（严格保护 excluded_subtrees 与归零断崖目录）。"""
     import posixpath
-    from app.services.lsdir_engine.cliff_guard import CLIFF_DROP_MIN_EXISTING_ITEMS
+    from app.services.lsdir_engine.cliff_guard import CLIFF_DROP_MIN_EXISTING_ITEMS, is_cliff_drop_exempt_path
 
     candidate_stale: list[tuple[int, str, bool]] = []
     existing_files_by_parent: dict[str, int] = {}
@@ -284,6 +284,8 @@ def _prune_stale_rows_after_complete_flat_scan(
         if not force_empty_overwrite:
             for p_dir, exist_cnt in existing_files_by_parent.items():
                 if exist_cnt >= CLIFF_DROP_MIN_EXISTING_ITEMS and kept_files_by_parent.get(p_dir, 0) == 0:
+                    if is_cliff_drop_exempt_path(db, account_id=int(account_id), parent_path=p_dir):
+                        continue
                     frozen_parents.add(p_dir)
                     logger.warning(
                         "115 flat scan cliff-drop froze stale prune account_id=%s dir=%s existing_files=%s",

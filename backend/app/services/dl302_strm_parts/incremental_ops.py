@@ -26,6 +26,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.net_safety import is_path_within, validate_strm_root_path
+from app.core.path_utils import ensure_world_readable_dir, ensure_world_readable_file
 from app.models.drive_account import DriveAccount
 from app.models.drive_account_lsdir_cache import DriveAccountLsdirCache
 from app.services.drive_account_lsdir_cache import _escape_like, _normalize_parent_path
@@ -48,14 +49,15 @@ class IncrementalStrmOp:
     file_size: int = 0
 
 
-def _atomic_write_text(path: Path, text: str) -> None:
-    """P1-R3 (M-15): 短隐藏随机临时文件 + O_NOFOLLOW/O_EXCL + os.replace 原子写入，杜绝 Linux ENAMETOOLONG。"""
-    path.parent.mkdir(parents=True, exist_ok=True)
+def _atomic_write_text(path: Path, text: str, *, stop_at: Path | None = None) -> None:
+    """P1-R3 (M-15): 短隐藏随机临时文件 + O_NOFOLLOW/O_EXCL + fchmod(0o644) + os.replace 原子写入，杜绝 ENAMETOOLONG 与 umask 077 权限阻断。"""
+    ensure_world_readable_dir(path.parent, stop_at=stop_at)
     tmp = path.with_name(f".strmtmp.{uuid.uuid4().hex[:12]}")
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
     try:
         fd = os.open(str(tmp), flags, 0o644)
         try:
+            ensure_world_readable_file(fd)
             fh = os.fdopen(fd, "w", encoding="utf-8")
         except BaseException:
             try:
@@ -222,7 +224,7 @@ def _apply_incremental_strm_ops_body(
 ) -> dict[str, Any]:
     from app.services import dl302_strm as strm
 
-    root.mkdir(parents=True, exist_ok=True)
+    ensure_world_readable_dir(root)
     manifest_path = root / f"{strm._MANIFEST_PREFIX}{mode}.json"
     hashes_path = root / f"{strm._HASHES_PREFIX}{mode}.json"
     from app.services.dl302_strm_parts import manifest_store as mstore
@@ -431,7 +433,7 @@ def _apply_incremental_strm_ops_body(
                 return
             existed = target.is_file()
             try:
-                _atomic_write_text(target, strm_url)
+                _atomic_write_text(target, strm_url, stop_at=root)
             except OSError as exc:
                 logger.warning("O(1) 增量写入 STRM 失败 path=%s err=%s", safe_rel[:180], exc)
                 return
@@ -539,12 +541,13 @@ def _apply_incremental_strm_ops_body(
             if old_p is not None and old_p.is_file():
                 try:
                     if new_p is not None and new_p != old_p:
-                        new_p.parent.mkdir(parents=True, exist_ok=True)
+                        ensure_world_readable_dir(new_p.parent, stop_at=root)
                         if not new_p.exists():
                             if layout == "flat":
                                 shutil.copy2(str(old_p), str(new_p))
                             else:
                                 shutil.move(str(old_p), str(new_p))
+                            ensure_world_readable_file(new_p)
                         elif layout != "flat":
                             old_p.unlink()
                         new_dir_rel = posixpath.dirname(str(new_sc_rel or "")).strip("/") or "."
@@ -698,13 +701,14 @@ def _apply_incremental_strm_ops_body(
         except Exception as scrape_exc:
             logger.debug("O(1) 增量删 STRM 同步清理 StrmScrapeItem 跳过 err=%s", scrape_exc)
 
-    # v2.50.0 P0 / v2.60.0 (M-10): 115 O(1) 增量同步统一汇入 PostIngestPipeline，并透传 changed_strm_paths 供 MediaInfo 预探测
+    # v2.50.0 P0 / v2.60.0 (M-10) / Issue #15: 统一汇入 PostIngestPipeline，并透传 changed_strm_paths 与 removed_strm_paths 供 Emby 精准删条目
     post_hooks = strm._dispatch_strm_phase3_post_hooks(
         config=config,
         root_dir=str(root),
         stats={
             "changed_dirs": sorted(changed_dirs),
             "removed_dirs": sorted(removed_dirs),
+            "removed_strm_paths": list(removed_rels),
             "sidecar_dirty_dirs": sorted(sidecar_dirty_dirs),
             "changed_strm_paths": changed_strm_paths,
             "added_files": added,
@@ -729,6 +733,7 @@ def _apply_incremental_strm_ops_body(
             "skipped": skipped,
             "changed_dirs": sorted(changed_dirs),
             "removed_dirs": sorted(removed_dirs),
+            "removed_strm_paths": list(removed_rels),
             "sidecar_dirty_dirs": sorted(sidecar_dirty_dirs),
             "media_refresh_triggered": media_refreshed,
             "sidecar_mirror_triggered": sidecar_mirrored,

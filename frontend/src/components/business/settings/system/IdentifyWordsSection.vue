@@ -21,10 +21,16 @@ import {
   X,
 } from 'lucide-vue-next'
 import {
+  clearLearnedAliases,
+  deleteLearnedAlias,
   fetchGlobalIdentifyWords,
+  fetchLearnedAliases,
   fetchTmdbTvEpisodeGroups,
+  promoteLearnedAlias,
   testIdentify,
+  unblockLearnedAliasKey,
   updateGlobalIdentifyWords,
+  updateLearnedAliasesSettings,
 } from '@/api/monitorOrganize'
 import { searchTMDB } from '@/api/media'
 import { useToast } from '@/composables/useToast'
@@ -36,6 +42,7 @@ import type {
   GlobalIdentifyWordRule,
   GlobalIdentifyWordRuleType,
   IdentifyTestResult,
+  LearnedAliasesSnapshot,
   TmdbEpisodeGroupItem,
 } from '@/types/monitorOrganize'
 
@@ -59,6 +66,103 @@ const sandbox = reactive({
 })
 const testingSandbox = ref(false)
 const sandboxResult = ref<IdentifyTestResult | null>(null)
+
+// v3.1.0: AI 自动沉淀本地别名词典（平铺/折叠卡片，零二级横向 Tab）
+const learnedCollapsed = ref(false)
+const learnedLoading = ref(false)
+const learnedBusyId = ref<string | null>(null)
+const learnedSearch = ref('')
+const learnedData = ref<LearnedAliasesSnapshot>({
+  auto_learn_enabled: true,
+  total_saved_ai_calls: 0,
+  total_items: 0,
+  max_items: 1000,
+  max_blocked: 200,
+  items: [],
+  blocked_keys: [],
+})
+
+const filteredLearnedItems = computed(() => {
+  const q = learnedSearch.value.trim().toLowerCase()
+  const items = learnedData.value.items || []
+  if (!q) return items
+  return items.filter(
+    (it) =>
+      it.raw_alias.toLowerCase().includes(q) ||
+      it.title.toLowerCase().includes(q) ||
+      String(it.tmdb_id).includes(q),
+  )
+})
+
+async function loadLearnedAliases() {
+  learnedLoading.value = true
+  try {
+    learnedData.value = await fetchLearnedAliases()
+  } catch (e: any) {
+    toast.error(extractErrorMessage(e, '加载自动学习别名词典失败'))
+  } finally {
+    learnedLoading.value = false
+  }
+}
+
+async function handleToggleAutoLearn(nextVal: boolean) {
+  if (!canWrite.value) return
+  try {
+    learnedData.value = await updateLearnedAliasesSettings(nextVal)
+    toast.success(nextVal ? '已开启 AI 实证自动沉淀别名' : '已暂停 AI 自动沉淀别名')
+  } catch (e: any) {
+    toast.error(extractErrorMessage(e, '更新自动沉淀开关失败'))
+  }
+}
+
+async function handlePromoteAlias(aliasId: string) {
+  if (!canWrite.value) return
+  learnedBusyId.value = aliasId
+  try {
+    const res = await promoteLearnedAlias(aliasId)
+    learnedData.value = res.snapshot
+    await loadRules()
+    toast.success('已升格为手动直绑 TMDB 规则并立即生效')
+  } catch (e: any) {
+    toast.error(extractErrorMessage(e, '转为手动规则失败'))
+  } finally {
+    learnedBusyId.value = null
+  }
+}
+
+async function handleDeleteAlias(aliasId: string) {
+  if (!canWrite.value) return
+  learnedBusyId.value = aliasId
+  try {
+    const res = await deleteLearnedAlias(aliasId, true)
+    learnedData.value = res.snapshot
+    toast.success('已移除该自动别名，后续不再自动学习此词')
+  } catch (e: any) {
+    toast.error(extractErrorMessage(e, '删除并禁学失败'))
+  } finally {
+    learnedBusyId.value = null
+  }
+}
+
+async function handleUnblockAliasKey(aliasKey: string) {
+  if (!canWrite.value) return
+  try {
+    learnedData.value = await unblockLearnedAliasKey(aliasKey)
+    toast.success(`已恢复允许学习「${aliasKey}」`)
+  } catch (e: any) {
+    toast.error(extractErrorMessage(e, '恢复学习失败'))
+  }
+}
+
+async function handleClearLearnedAliases() {
+  if (!canWrite.value) return
+  try {
+    learnedData.value = await clearLearnedAliases(false)
+    toast.success('已清空全部自动学习记录')
+  } catch (e: any) {
+    toast.error(extractErrorMessage(e, '清空自动学习记录失败'))
+  }
+}
 
 const RULE_TYPE_OPTIONS: { value: GlobalIdentifyWordRuleType; label: string; short: string; hint: string }[] = [
   { value: 'ignore', label: '屏蔽词', short: '去广告/干扰词', hint: '删除文件名或目录中的广告、推广、压制组字样（支持正则）' },
@@ -359,7 +463,10 @@ async function runSandboxTest() {
   }
 }
 
-onMounted(() => void loadRules())
+onMounted(() => {
+  void loadRules()
+  void loadLearnedAliases()
+})
 </script>
 
 <template>
@@ -853,6 +960,13 @@ onMounted(() => void loadRules())
           <Badge :variant="sandboxResult.needs_confirm ? 'destructive' : 'default'" class="text-[10px]">
             {{ sandboxResult.needs_confirm ? '需人工确认' : '可直接入库' }}
           </Badge>
+          <span
+            v-if="sandboxResult.learned_alias_hit"
+            class="inline-flex items-center gap-1 rounded-full border border-amber-500/35 bg-amber-500/15 px-2 py-0.5 text-[10px] font-medium text-amber-700 dark:text-amber-300"
+          >
+            <Sparkles class="h-3 w-3" />
+            本地学习别名直中 · 省去 AI 调用
+          </span>
           <span class="font-semibold text-[hsl(var(--foreground))]">
             {{ sandboxResult.title || '未识别片名' }}
             <span v-if="sandboxResult.year" class="font-normal text-[hsl(var(--muted-foreground))]">({{ sandboxResult.year }})</span>
@@ -874,6 +988,160 @@ onMounted(() => void loadRules())
           说明：{{ sandboxResult.reason }}
         </div>
       </div>
+    </div>
+
+    <!-- v3.1.0: 底层平铺折叠卡 · AI 自动沉淀别名词典（严禁二级横向 Tab） -->
+    <div class="glass-panel p-4 space-y-3" data-testid="learned-aliases-card">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <button
+          type="button"
+          class="flex items-center gap-2 text-left cursor-pointer"
+          @click="learnedCollapsed = !learnedCollapsed"
+        >
+          <Sparkles class="h-4 w-4 text-amber-500" />
+          <h4 class="text-sm font-semibold text-[hsl(var(--foreground))]">AI 自动沉淀别名词典</h4>
+          <Badge variant="outline" class="text-[10px]">
+            已自动学习 {{ learnedData.total_items }} 条 · 累计省去 {{ learnedData.total_saved_ai_calls }} 次 AI 识别
+          </Badge>
+          <ChevronDown
+            class="h-4 w-4 text-[hsl(var(--muted-foreground))] transition-transform"
+            :class="learnedCollapsed ? '-rotate-90' : ''"
+          />
+        </button>
+
+        <div class="flex flex-wrap items-center gap-2">
+          <label class="inline-flex items-center gap-1.5 text-xs text-[hsl(var(--muted-foreground))] cursor-pointer">
+            <input
+              type="checkbox"
+              class="h-3.5 w-3.5 accent-[hsl(var(--primary))]"
+              :checked="learnedData.auto_learn_enabled"
+              :disabled="!canWrite"
+              @change="handleToggleAutoLearn(($event.target as HTMLInputElement).checked)"
+            />
+            <span>自动沉淀开关</span>
+          </label>
+          <Button variant="outline" size="sm" class="h-7 gap-1 text-xs" :disabled="learnedLoading" @click="loadLearnedAliases">
+            <RefreshCw class="h-3 w-3" :class="learnedLoading ? 'animate-spin' : ''" />
+            刷新
+          </Button>
+          <Button
+            v-if="canWrite && learnedData.total_items > 0"
+            variant="outline"
+            size="sm"
+            class="h-7 text-xs text-red-500 hover:bg-red-500/10"
+            @click="handleClearLearnedAliases"
+          >
+            清空全部学习记录
+          </Button>
+        </div>
+      </div>
+
+      <template v-if="!learnedCollapsed">
+        <p class="text-xs text-[hsl(var(--muted-foreground))]">
+          仅在 AI 兜底且通过 TMDB 二次实证后自动记录防和谐异名与正名映射，后续集数直接 0 Token 本地命中；优先级低于上方手动规则，可随时升格或删除并禁学。
+        </p>
+
+        <div class="flex flex-wrap items-center gap-2">
+          <Input
+            v-model="learnedSearch"
+            class="h-8 max-w-xs text-xs"
+            placeholder="搜索原网盘异名、TMDB 片名或 ID..."
+          />
+        </div>
+
+        <div
+          v-if="learnedLoading && !learnedData.items.length"
+          class="flex items-center justify-center py-6 text-xs text-[hsl(var(--muted-foreground))]"
+        >
+          <Loader2 class="mr-2 h-4 w-4 animate-spin" />
+          加载自动学习别名中...
+        </div>
+
+        <div
+          v-else-if="!filteredLearnedItems.length"
+          class="rounded-xl border border-dashed border-[hsl(var(--border))] py-6 text-center text-xs text-[hsl(var(--muted-foreground))]"
+        >
+          {{ learnedSearch.trim() ? '没有匹配搜索条件的自动学习别名' : '暂无自动沉淀的本地别名（当 AI 兜底并通过 TMDB 二次核验后将自动记录在此）' }}
+        </div>
+
+        <div v-else class="space-y-2">
+          <div
+            v-for="item in filteredLearnedItems"
+            :key="item.id"
+            class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[hsl(var(--border)/0.8)] bg-[hsl(var(--background)/0.6)] px-3 py-2.5 text-xs"
+          >
+            <div class="min-w-0 flex-1 space-y-1">
+              <div class="flex flex-wrap items-center gap-1.5">
+                <code class="rounded bg-[hsl(var(--muted))] px-1.5 py-0.5 font-mono text-[11px] text-[hsl(var(--foreground))]">
+                  {{ item.raw_alias }}
+                </code>
+                <ArrowRight class="h-3.5 w-3.5 text-[hsl(var(--muted-foreground))]" />
+                <span class="font-semibold text-[hsl(var(--foreground))]">
+                  {{ item.title || '未命名作品' }}
+                  <span v-if="item.year" class="font-normal text-[hsl(var(--muted-foreground))]">({{ item.year }})</span>
+                </span>
+                <Badge variant="outline" class="text-[10px]">
+                  {{ item.media_type === 'movie' ? '电影' : '剧集' }} #{{ item.tmdb_id }}
+                </Badge>
+                <Badge v-if="item.ambiguous" variant="outline" class="border-amber-500/40 text-[10px] text-amber-600 dark:text-amber-400">
+                  同名需年份消歧
+                </Badge>
+              </div>
+              <div class="text-[11px] text-[hsl(var(--muted-foreground))]">
+                命中 {{ item.hit_count }} 次
+                <span v-if="item.last_hit_at"> · 最近命中 {{ item.last_hit_at }}</span>
+              </div>
+            </div>
+
+            <div v-if="canWrite" class="flex shrink-0 items-center gap-1.5">
+              <Button
+                variant="outline"
+                size="sm"
+                class="h-7 text-xs"
+                :disabled="learnedBusyId === item.id"
+                @click="handlePromoteAlias(item.id)"
+              >
+                转为手动规则
+              </Button>
+              <Button
+                variant="outline"
+                size="sm"
+                class="h-7 text-xs text-red-500 hover:bg-red-500/10"
+                :disabled="learnedBusyId === item.id"
+                @click="handleDeleteAlias(item.id)"
+              >
+                删除并禁学
+              </Button>
+            </div>
+          </div>
+        </div>
+
+        <div
+          v-if="learnedData.blocked_keys.length"
+          class="rounded-xl border border-[hsl(var(--border)/0.75)] bg-[hsl(var(--muted)/0.25)] p-3 space-y-2"
+        >
+          <div class="text-[11px] font-medium text-[hsl(var(--muted-foreground))]">
+            禁学名单（{{ learnedData.blocked_keys.length }} 条，AI 后续识别到这些词干将不再自动沉淀）
+          </div>
+          <div class="flex flex-wrap gap-1.5">
+            <span
+              v-for="bk in learnedData.blocked_keys"
+              :key="bk"
+              class="inline-flex items-center gap-1.5 rounded-full border border-[hsl(var(--border))] bg-[hsl(var(--background))] px-2.5 py-0.5 text-[11px]"
+            >
+              <span class="font-mono">{{ bk }}</span>
+              <button
+                v-if="canWrite"
+                type="button"
+                class="text-[hsl(var(--primary))] hover:underline cursor-pointer"
+                @click="handleUnblockAliasKey(bk)"
+              >
+                恢复允许学习
+              </button>
+            </span>
+          </div>
+        </div>
+      </template>
     </div>
 
     <!-- v2.41.3: 内嵌 TMDB 搜片弹窗（直绑 TMDB 规则一键选片回填 ID） -->

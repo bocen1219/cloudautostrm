@@ -448,14 +448,44 @@ def _cleanup_db_rows(
     }
 
 
-def _refresh_emby(db: Session, work_path: str) -> list[dict[str, Any]]:
-    # v2.66.0: 严格传局部 paths=[work_path] 禁止裸调全服 /Library/Refresh，同步记账 StorageMutationEvent
+def _refresh_emby(
+    db: Session,
+    work_path: str,
+    *,
+    deleted_strm_paths: list[str] | None = None,
+    deleted_dirs: list[str] | None = None,
+    strm_root_dir: str | None = None,
+) -> list[dict[str, Any]]:
+    # v2.66.0 / v3.2.0-r16: 优先以精确已删 .strm 清单联动 DELETE /emby/Items/{id} 与 Deleted 局部目录刷新，
+    # 严禁对已删作品发裸云盘路径 Created 刷新或裸调全服 /Library/Refresh。
     clean_wp = str(work_path or "").strip()
-    if not clean_wp:
+    if not clean_wp and not deleted_strm_paths and not deleted_dirs:
         return []
     from app.services.storage_mutation_bus import emit_simple_mutation
 
-    emit_simple_mutation(source="library_delete", ops=["delete"], paths=[clean_wp], rebuild_strm=False, refresh_media=False)
+    if clean_wp:
+        emit_simple_mutation(source="library_delete", ops=["delete"], paths=[clean_wp], rebuild_strm=False, refresh_media=False)
+    if deleted_strm_paths or deleted_dirs:
+        res = media_refresh.refresh_dirty_dirs_enabled(
+            db,
+            paths=[],
+            deleted_paths=list(deleted_dirs or []),
+            deleted_strm_paths=list(deleted_strm_paths or []),
+            trigger="post_process",
+            strm_root_dir=strm_root_dir,
+            source_trigger="library_delete",
+        )
+        return [
+            {
+                "target_id": int(t.get("target_id") or 0),
+                "name": str(t.get("name") or ""),
+                "ok": bool(t.get("ok")),
+                "message": str(t.get("message") or "")[:200],
+                "emby_deleted_items": int(t.get("emby_deleted_items") or 0),
+            }
+            for t in (res.get("targets") or [])
+            if isinstance(t, dict)
+        ]
     results: list[dict[str, Any]] = []
     targets = db.execute(select(ExternalMediaTarget).where(ExternalMediaTarget.enabled.is_(True))).scalars().all()
     for target in targets:
@@ -473,6 +503,12 @@ def _refresh_emby(db: Session, work_path: str) -> list[dict[str, Any]]:
             }
         )
     return results
+
+
+def _refresh_emby_after_delete(db: Session, path: str, *, strm_files: list[Path], strm_dirs: list[Path], strm_root: Path) -> list[dict[str, Any]]:
+    del_strm_abs = [str(p).replace("\\", "/") for p in strm_files if str(p or "").strip()]
+    del_dir_abs = [str(d).replace("\\", "/") for d in strm_dirs if str(d or "").strip()]
+    return _refresh_emby(db, path, deleted_strm_paths=del_strm_abs or None, deleted_dirs=del_dir_abs or None, strm_root_dir=str(strm_root).replace("\\", "/"))
 
 
 def delete_work(
@@ -635,7 +671,7 @@ def delete_work(
         from app.services import core_client
 
         core_client.mark_media_replicas_orphaned(db, account_id=account_id, rel_paths=[path])
-    emby_results = _refresh_emby(db, path) if refresh_emby else []
+    emby_results = _refresh_emby_after_delete(db, path, strm_files=strm_files, strm_dirs=strm_dirs, strm_root=strm_root) if refresh_emby else []
 
     summary = (
         f"已删除{'单集' if scope == 'episode' else '作品'}「{work_name}」（{account_label}）："

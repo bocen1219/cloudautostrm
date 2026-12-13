@@ -356,10 +356,12 @@ def _start_qrcode_adapter_session(
     adapter_class, adapter_mode = _resolve_qrcode_auth_adapter(drive_type)
     if adapter_class is None:
         raise bad_request("DRIVE_ACCOUNT_AUTH_UNSUPPORTED", "当前网盘暂不支持扫码认证")
+    from app.services.drive_account_post_probe import call_qrcode_adapter_op
+
     cfg = dict(config or {})
     if adapter_mode == "aliyun":
         proxy_url = str(cfg.get("proxy_url") or "").strip()
-        resp = AliyunAdapter.generate_qrcode(proxy_url=proxy_url or None)
+        resp = call_qrcode_adapter_op(AliyunAdapter.generate_qrcode, proxy_url=proxy_url or None, prefix="生成二维码失败")
         if not isinstance(resp, dict) or not resp.get("success"):
             raise bad_request("DRIVE_ACCOUNT_AUTH_FAILED", "生成二维码失败", detail=str((resp or {}).get("message") or ""))
         data = resp.get("data") or {}
@@ -372,7 +374,7 @@ def _start_qrcode_adapter_session(
             "message": "请使用阿里云盘 App 扫描二维码",
         }
     elif adapter_mode == "standard":
-        resp = adapter_class.start_qrcode_auth(cfg, client_type=client_type)
+        resp = call_qrcode_adapter_op(adapter_class.start_qrcode_auth, cfg, client_type=client_type, prefix="生成二维码失败")
         if not isinstance(resp, dict) or not resp.get("success"):
             raise bad_request("DRIVE_ACCOUNT_AUTH_FAILED", "生成二维码失败", detail=str((resp or {}).get("message") or ""))
         data = resp.get("data") or {}
@@ -391,7 +393,7 @@ def _start_qrcode_adapter_session(
         if data.get("expires_at"):
             session_payload["expires_at"] = int(data["expires_at"])
     else:
-        resp = adapter_class.start_tv_qrcode_auth(cfg)
+        resp = call_qrcode_adapter_op(adapter_class.start_tv_qrcode_auth, cfg, prefix="生成 TV 二维码失败")
         if not isinstance(resp, dict) or not resp.get("success"):
             raise bad_request("DRIVE_ACCOUNT_AUTH_FAILED", "生成 TV 二维码失败", detail=str((resp or {}).get("message") or ""))
         data = resp.get("data") or {}
@@ -442,9 +444,17 @@ def _poll_qrcode_adapter_session(session, *, wait: int | None = None) -> tuple[b
         ):
             return False, {}, adapter_mode
 
+        from app.services.drive_account_post_probe import call_qrcode_adapter_op
+
         if adapter_mode == "aliyun":
             meta = session.adapter or {}
-            resp = AliyunAdapter.query_qrcode_status(str(meta.get("t") or ""), str(meta.get("ck") or ""), proxy_url=str(meta.get("proxy_url") or "").strip() or None)
+            resp = call_qrcode_adapter_op(
+                AliyunAdapter.query_qrcode_status,
+                str(meta.get("t") or ""),
+                str(meta.get("ck") or ""),
+                proxy_url=str(meta.get("proxy_url") or "").strip() or None,
+                prefix="查询二维码状态失败",
+            )
             if not isinstance(resp, dict) or not resp.get("success"):
                 raise bad_request("DRIVE_ACCOUNT_AUTH_FAILED", "查询二维码状态失败", detail=str((resp or {}).get("message") or ""))
             data = resp.get("data") or {}
@@ -454,7 +464,7 @@ def _poll_qrcode_adapter_session(session, *, wait: int | None = None) -> tuple[b
                 return True, {"refresh_token": str(data.get("refresh_token") or "")}, "aliyun"
             return False, {}, "aliyun"
         if adapter_mode == "standard":
-            resp = adapter_class.poll_qrcode_auth(session.adapter or {})
+            resp = call_qrcode_adapter_op(adapter_class.poll_qrcode_auth, session.adapter or {}, prefix="查询二维码状态失败")
             if not isinstance(resp, dict) or not resp.get("success"):
                 raise bad_request("DRIVE_ACCOUNT_AUTH_FAILED", "查询二维码状态失败", detail=str((resp or {}).get("message") or ""))
             data = resp.get("data") or {}
@@ -481,7 +491,7 @@ def _poll_qrcode_adapter_session(session, *, wait: int | None = None) -> tuple[b
                     return True, patch, "standard"
             return False, {}, "standard"
 
-        resp = adapter_class.poll_tv_qrcode_auth(session.adapter or {})
+        resp = call_qrcode_adapter_op(adapter_class.poll_tv_qrcode_auth, session.adapter or {}, prefix="查询 TV 二维码状态失败")
         if not isinstance(resp, dict) or not resp.get("success"):
             from app.core.net_safety import humanize_adapter_error
 
@@ -552,35 +562,15 @@ def post_precreate_auth_sms_start(
     )
     if adapter is None:
         raise bad_request("DRIVE_ACCOUNT_AUTH_FAILED", "网盘适配器初始化失败")
-    try:
-        if hasattr(adapter, "start_sms_login"):
-            sms_payload = adapter.start_sms_login(phone=phone_override)
-            session = create_auth_session(
-                account_id=0,
-                drive_type=drive_type,
-                method="sms",
-                adapter=adapter,
-                payload=sms_payload,
-            )
-        else:
-            try:
-                adapter.init()
-            except DriveAuthRequired as exc:
-                session = create_auth_session(
-                    account_id=0,
-                    drive_type=drive_type,
-                    method=exc.method,
-                    adapter=exc.adapter or adapter,
-                    payload=exc.payload,
-                )
-            else:
-                raise bad_request("DRIVE_ACCOUNT_AUTH_FAILED", "该凭据已有效，无需短信重新登录")
-    except ApiError:
-        raise
-    except Exception as exc:
-        from app.core.net_safety import humanize_adapter_error
+    from app.services.drive_account_post_probe import start_sms_auth_session_for_adapter
 
-        raise bad_request("DRIVE_ACCOUNT_AUTH_SMS_FAILED", f"初始化短信登录失败：{humanize_adapter_error(exc)}")
+    session = start_sms_auth_session_for_adapter(
+        adapter,
+        account_id=0,
+        drive_type=drive_type,
+        phone_override=phone_override,
+        already_valid_msg="该凭据已有效，无需短信重新登录",
+    )
     audit.write_audit_log(
         db,
         actor_user_id=current.user.id,
@@ -616,12 +606,9 @@ def post_precreate_auth_sms_submit(
     if session.method != "sms":
         raise bad_request("DRIVE_ACCOUNT_AUTH_METHOD_MISMATCH", "认证方式不匹配")
     adapter = session.adapter
-    try:
-        adapter.submit_sms(payload.code)
-    except ApiError:
-        raise
-    except (RuntimeError, ValueError) as exc:
-        raise bad_request("DRIVE_ACCOUNT_AUTH_SMS_FAILED", f"短信验证失败：{exc}")
+    from app.services.drive_account_post_probe import run_adapter_sms_submit
+
+    run_adapter_sms_submit(adapter, payload.code)
     delete_auth_session(session_id)
     config_patch = dict(adapter.export_runtime_config() or {})
     audit.write_audit_log(
@@ -947,7 +934,7 @@ def post_account(request: Request, payload: DriveAccountCreateIn, current: Curre
         enabled=bool(account.enabled),
         account=account,
     )
-    if bool(account.enabled):
+    if bool(account.enabled) and str(getattr(account, "runtime_status", "") or "") == "active":
         _request_lsdir_cache_rebuild(
             int(account.id),
             source="api.drive_accounts.create",
@@ -1022,7 +1009,7 @@ def patch_account(request: Request, account_id: int, payload: DriveAccountUpdate
     after_signature = _drive_account_cache_signature(account)
     rebuild_dynamic = _should_rebuild_lsdir_cache(before_signature, after_signature)
     rebuild_static = _should_rebuild_static_lsdir_cache(before_signature, after_signature)
-    if rebuild_dynamic or rebuild_static or (old_static_base_path and old_static_base_path != after_signature.get("static_base_path")):
+    if str(account.runtime_status or "").strip().lower() == "active" and (rebuild_dynamic or rebuild_static or (old_static_base_path and old_static_base_path != after_signature.get("static_base_path"))):
         _request_lsdir_cache_rebuild(
             account_id,
             source="api.drive_accounts.update",
@@ -1258,6 +1245,9 @@ def delete_account(request: Request, account_id: int, force: bool = Query(False)
 
 @router.post('/{account_id}/probe', response_model=DriveAccountOut, dependencies=[Depends(require_permissions(DRIVE_ACCOUNT_WRITE))])
 def post_account_probe(request: Request, account_id: int, current: CurrentUser = Depends(get_current_user), db: Session = Depends(get_db)):
+    before_acc = get_drive_account(db, account_id)
+    was_active = str(getattr(before_acc, "runtime_status", "") or "") == "active"
+    was_first_probe = getattr(before_acc, "last_checked_at", None) is None
     account = probe_drive_account(db, account_id)
     audit.write_audit_log(db, actor_user_id=current.user.id, action='drive_account.probe', target_type='drive_account', target_id=str(account_id), ip=get_client_ip(request), user_agent=request.headers.get('user-agent'), success=True)
     db.commit()
@@ -1274,6 +1264,15 @@ def post_account_probe(request: Request, account_id: int, current: CurrentUser =
         account.drive_type,
         enabled=bool(account.enabled),
         account=account,
+    )
+    from app.services.drive_account_post_probe import schedule_post_probe_init_and_cache_rebuild
+
+    schedule_post_probe_init_and_cache_rebuild(
+        account,
+        was_active=was_active,
+        was_first_probe=was_first_probe,
+        has_static_cache=bool(extract_dl302_static_cache_base_path(account)),
+        source="api.drive_accounts.probe",
     )
     return _out(account, db=db)
 
@@ -1451,6 +1450,8 @@ def post_account_auth_qrcode_poll(
         account = db.get(DriveAccount, session.account_id)
         if account is None:
             raise not_found("DRIVE_ACCOUNT_NOT_FOUND", "驱动账号不存在")
+        was_active = str(getattr(account, "runtime_status", "") or "").strip().lower() == "active"
+        was_first_probe = getattr(account, "last_probe_at", None) is None
         config = AdapterRegistry.parse_config_json(account.drive_type, account.config_json, account.cookie)
         config.update(config_patch)
         update_drive_account(db, account.id, config=config)
@@ -1480,16 +1481,16 @@ def post_account_auth_qrcode_poll(
             )
         except Exception as exc:
             logger.debug("扫码确认清理适配器缓存失败 account_id=%s err=%s", account.id, exc)
-        _reload_dl302_if_needed(
-        account.drive_type,
-        enabled=bool(account.enabled),
-        account=account,
-    )
-        _request_lsdir_cache_rebuild(
-            int(account.id),
+        _reload_dl302_if_needed(account.drive_type, enabled=bool(account.enabled), account=account)
+        from app.services.drive_account_post_probe import trigger_post_auth_cache_refresh
+
+        trigger_post_auth_cache_refresh(
+            account,
+            was_active=was_active,
+            was_first_probe=was_first_probe,
+            has_static_cache=bool(extract_dl302_static_cache_base_path(account)),
             source="api.drive_accounts.auth_qrcode_confirm_tv" if adapter_mode == "tv" else "api.drive_accounts.auth_qrcode_confirm",
-            rebuild_dynamic=True,
-            rebuild_static=False,
+            fallback_rebuild=_request_lsdir_cache_rebuild,
         )
         account_out = _out(account, db=db)
         return {
@@ -1539,7 +1540,7 @@ def post_account_auth_qrcode_poll(
     }
 
 
-@router.post('/auth/{session_id}/captcha', response_model=DriveAccountOut, dependencies=[Depends(require_permissions(DRIVE_ACCOUNT_WRITE))])
+@router.post('/auth/{session_id}/captcha', response_model=DriveAccountOut | dict[str, Any], dependencies=[Depends(require_permissions(DRIVE_ACCOUNT_WRITE))])
 def post_account_auth_captcha_submit(request: Request, session_id: str, payload: DriveAccountCaptchaSubmitIn, current: CurrentUser = Depends(get_current_user), db: Session = Depends(get_db)):
     session = get_auth_session(session_id)
     if session is None:
@@ -1547,8 +1548,10 @@ def post_account_auth_captcha_submit(request: Request, session_id: str, payload:
     if session.method != "captcha":
         raise bad_request("DRIVE_ACCOUNT_AUTH_METHOD_MISMATCH", "认证方式不匹配")
     adapter = session.adapter
+    from app.services.drive_account_post_probe import run_adapter_captcha_submit
+
     try:
-        adapter.submit_captcha(payload.code)
+        run_adapter_captcha_submit(adapter, payload.code)
     except DriveAuthRequired as exc:
         delete_auth_session(session_id)
         new_session = create_auth_session(
@@ -1574,6 +1577,15 @@ def post_account_auth_captcha_submit(request: Request, session_id: str, payload:
             ),
         )
     delete_auth_session(session_id)
+    if int(session.account_id or 0) <= 0:
+        # 预创建图形验证码（如新建天翼短信触发图形码）未落库前直接返回 config_patch，不查 DB 避免误报 404
+        return {
+            "confirmed": True,
+            "drive_type": session.drive_type,
+            "session_id": session_id,
+            "config_patch": dict(adapter.export_runtime_config() or {}),
+            "message": "图形验证码校验通过",
+        }
     account = db.get(DriveAccount, session.account_id)
     if account is None:
         raise not_found("DRIVE_ACCOUNT_NOT_FOUND", "驱动账号不存在")
@@ -1640,37 +1652,15 @@ def post_account_auth_sms_start(
     if adapter is None:
         raise bad_request("DRIVE_ACCOUNT_AUTH_FAILED", "网盘适配器初始化失败")
 
-    try:
-        if hasattr(adapter, "start_sms_login"):
-            sms_payload = adapter.start_sms_login(phone=phone_override)
-            new_session = create_auth_session(
-                account_id=account.id,
-                drive_type=account.drive_type,
-                method="sms",
-                adapter=adapter,
-                payload=sms_payload,
-            )
-        else:
-            # 兼容光鸭：通过 init() 触发 DriveAuthRequired(method="sms")
-            try:
-                adapter.init()
-            except DriveAuthRequired as exc:
-                new_session = create_auth_session(
-                    account_id=account.id,
-                    drive_type=account.drive_type,
-                    method=exc.method,
-                    adapter=exc.adapter or adapter,
-                    payload=exc.payload,
-                )
-            else:
-                raise bad_request("DRIVE_ACCOUNT_AUTH_FAILED", "当前账号已在线，无需短信重新认证")
-    except ApiError:
-        raise
-    except Exception as exc:
-        from app.core.net_safety import humanize_adapter_error
+    from app.services.drive_account_post_probe import start_sms_auth_session_for_adapter
 
-        msg = humanize_adapter_error(exc)
-        raise bad_request("DRIVE_ACCOUNT_AUTH_SMS_FAILED", f"初始化短信登录失败：{msg}")
+    new_session = start_sms_auth_session_for_adapter(
+        adapter,
+        account_id=account.id,
+        drive_type=account.drive_type,
+        phone_override=phone_override,
+        already_valid_msg="当前账号已在线，无需短信重新认证",
+    )
 
     audit.write_audit_log(
         db,
@@ -1702,7 +1692,7 @@ def post_account_auth_sms_send(
 ):
     session = get_auth_session(session_id)
     if session is None:
-        raise not_found("DRIVE_ACCOUNT_AUTH_SESSION_NOT_FOUND", "认证会话已失效")
+        raise ApiError(code="DRIVE_ACCOUNT_AUTH_SESSION_EXPIRED", message="短信会话已失效，请重新获取验证码", http_status=410)
     if session.method != "sms":
         raise bad_request("DRIVE_ACCOUNT_AUTH_METHOD_MISMATCH", "认证方式不匹配")
     adapter = session.adapter
@@ -1744,8 +1734,11 @@ def post_account_auth_sms_send(
         )
     except ApiError:
         raise
-    except (RuntimeError, ValueError) as exc:
-        logger.warning("网盘短信发送失败 account_id=%s err=%s", session.account_id, exc)
+    except Exception as exc:
+        from app.services.drive_account_post_probe import format_auth_exception_message
+
+        msg = format_auth_exception_message(exc, prefix="短信发送失败")
+        logger.warning("网盘短信发送失败 account_id=%s err=%s", session.account_id, msg)
         audit.write_audit_log(
             db,
             actor_user_id=current.user.id,
@@ -1757,7 +1750,7 @@ def post_account_auth_sms_send(
             success=False,
         )
         db.commit()
-        raise bad_request("DRIVE_ACCOUNT_AUTH_SMS_FAILED", f"短信发送失败：{exc}")
+        raise bad_request("DRIVE_ACCOUNT_AUTH_SMS_FAILED", msg)
     if isinstance(result, dict) and result.get("mobile"):
         session.payload = {**(session.payload or {}), "mobile": result["mobile"]}
     audit.write_audit_log(db, actor_user_id=current.user.id, action='drive_account.auth_sms_send', target_type='drive_account', target_id=str(session.account_id), ip=get_client_ip(request), user_agent=request.headers.get('user-agent'), success=True)
@@ -1769,7 +1762,7 @@ def post_account_auth_sms_send(
 def post_account_auth_sms_submit(request: Request, session_id: str, payload: DriveAccountSmsSubmitIn, current: CurrentUser = Depends(get_current_user), db: Session = Depends(get_db)):
     session = get_auth_session(session_id)
     if session is None:
-        raise not_found("DRIVE_ACCOUNT_AUTH_SESSION_NOT_FOUND", "认证会话已失效")
+        raise ApiError(code="DRIVE_ACCOUNT_AUTH_SESSION_EXPIRED", message="短信会话已失效，请重新获取验证码", http_status=410)
     if session.method != "sms":
         raise bad_request("DRIVE_ACCOUNT_AUTH_METHOD_MISMATCH", "认证方式不匹配")
     adapter = session.adapter
@@ -1777,8 +1770,11 @@ def post_account_auth_sms_submit(request: Request, session_id: str, payload: Dri
         adapter.submit_sms(payload.code)
     except ApiError:
         raise
-    except (RuntimeError, ValueError) as exc:
-        logger.warning("网盘短信验证码校验失败 account_id=%s err=%s", session.account_id, exc)
+    except Exception as exc:
+        from app.services.drive_account_post_probe import format_auth_exception_message
+
+        msg = format_auth_exception_message(exc, prefix="短信验证失败")
+        logger.warning("网盘短信验证码校验失败 account_id=%s err=%s", session.account_id, msg)
         audit.write_audit_log(
             db,
             actor_user_id=current.user.id,
@@ -1790,11 +1786,13 @@ def post_account_auth_sms_submit(request: Request, session_id: str, payload: Dri
             success=False,
         )
         db.commit()
-        raise bad_request("DRIVE_ACCOUNT_AUTH_SMS_FAILED", f"短信验证失败：{exc}")
+        raise bad_request("DRIVE_ACCOUNT_AUTH_SMS_FAILED", msg)
     delete_auth_session(session_id)
     account = db.get(DriveAccount, session.account_id)
     if account is None:
         raise not_found("DRIVE_ACCOUNT_NOT_FOUND", "驱动账号不存在")
+    was_active = str(getattr(account, "runtime_status", "") or "").strip().lower() == "active"
+    was_first_probe = getattr(account, "last_probe_at", None) is None
     config_snapshot = merge_runtime_account_config(account, adapter.export_runtime_config())
     update_drive_account(db, session.account_id, config=config_snapshot)
     db.commit()
@@ -1850,16 +1848,16 @@ def post_account_auth_sms_submit(request: Request, session_id: str, payload: Dri
         )
     except Exception as exc:
         logger.debug("清理适配器缓存失败 account_id=%s err=%s", account.id, exc)
-    _reload_dl302_if_needed(
-        account.drive_type,
-        enabled=bool(account.enabled),
-        account=account,
-    )
-    _request_lsdir_cache_rebuild(
-        int(account.id),
+    _reload_dl302_if_needed(account.drive_type, enabled=bool(account.enabled), account=account)
+    from app.services.drive_account_post_probe import trigger_post_auth_cache_refresh
+
+    trigger_post_auth_cache_refresh(
+        account,
+        was_active=was_active,
+        was_first_probe=was_first_probe,
+        has_static_cache=bool(extract_dl302_static_cache_base_path(account)),
         source="api.drive_accounts.auth_sms_submit",
-        rebuild_dynamic=True,
-        rebuild_static=False,
+        fallback_rebuild=_request_lsdir_cache_rebuild,
     )
     out = _out(account, db=db)
     out.token_pending = token_pending if str(account.drive_type or "") == "cloud189" else None

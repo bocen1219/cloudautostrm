@@ -199,9 +199,13 @@ _CN_UNIT_VALUES: dict[str, int] = {
 }
 
 
+_RE_ZERO_WIDTH = re.compile("[\u200b-\u200f\ufeff\u2060]+")
+_RE_JOINT_GROUP_AMP = re.compile(r"(?<=字幕[组社組])[&＆+](?=[\u4e00-\u9fffA-Za-z])")
+
+
 def unescape_media_name(text: str | None) -> str:
     """入口前置 HTML 反转义（兼容 Telegram / Web 源的 &amp; &#39; &quot; 等实体）。"""
-    s = str(text or "")
+    s = _RE_ZERO_WIDTH.sub("", str(text or ""))
     if not s or "&" not in s:
         return s
     return html.unescape(s)
@@ -321,10 +325,16 @@ NO_VOTE_DIR_KEYWORDS: tuple[str, ...] = (
 )
 
 # 防和谐插符与扩展拆字还原
-_ANTI_CENSOR_NOISE_CHAR_SET = frozenset("!@#$%^&*")
-_RE_INTER_CJK_NOISE = re.compile(r"(?<=[\u4e00-\u9fff])[\-_/·・.,，、|~*+!@#$%^&丶丿丨]+(?=[\u4e00-\u9fff])")
-_RE_ONLY_CJK_OR_NOISE = re.compile(r"^[\u4e00-\u9fff\s\-_/·・.,，、|~*+!@#$%^&丶丿丨]+$")
-_RE_HAS_ANTI_CENSOR_SIGNAL = re.compile(r"(?<=[\u4e00-\u9fff])[!@#$%^&*丶丿丨]+(?=[\u4e00-\u9fff])")
+_ANTI_CENSOR_NOISE_CHAR_SET = frozenset("!@#$%^&*｜＊")
+_RE_INTER_CJK_NOISE = re.compile(r"(?<=[\u4e00-\u9fff])[\-_/·・.,，、|~｜＊*+!@#$%^&丶丿丨]+(?=[\u4e00-\u9fff])")
+_RE_ONLY_CJK_OR_NOISE = re.compile(r"^[\u4e00-\u9fff\s\-_/·・.,，、|~｜＊*+!@#$%^&丶丿丨]+$")
+_RE_HAS_ANTI_CENSOR_SIGNAL = re.compile(r"(?<=[\u4e00-\u9fff])[!@#$%^&*｜＊丶丿丨]+(?=[\u4e00-\u9fff])")
+# 单汉字间防和谐插符折叠（繁_花 → 繁花、黑·神·话·悟·空 → 黑神话悟空、流｜浪｜地｜球｜2 → 流浪地球2、满＊江＊红 → 满江红），
+# 严防破坏多字译名（哈利·波特）、英文下划线（Spider_Man）或联合字幕组（[漫猫字幕组&爱恋字幕社]）
+_RE_SINGLE_CJK_INTERLEAVED = re.compile(
+    r"(?<![\u4e00-\u9fff])([\u4e00-\u9fff](?:[_\u00b7\u30fb\uff5c\uff0a][\u4e00-\u9fff])+(?:[\uff5c\uff0a_](?=\d(?![\d])))?)(?![\u4e00-\u9fff])"
+)
+_RE_SINGLE_CJK_SEP = re.compile(r"[_\u00b7\u30fb\uff5c\uff0a]+")
 _RE_EDGE_ANTI_CENSOR_NOISE = re.compile(
     r"(?:(?:^|(?<=[\s\[【(（]))[!@#$%^&*]+(?=[\u4e00-\u9fff])|(?<=[\u4e00-\u9fff])[!@#$%^&*]+(?=$|[\s\]】)）._\-]))"
 )
@@ -366,6 +376,11 @@ _SPLIT_CHAR_MAP: tuple[tuple[str, str], ...] = (
     ("日月", "明"),
     ("田力", "男"),
     ("禾火", "秋"),
+    ("王见", "现"),
+    ("木寸", "村"),
+    ("氵每", "海"),
+    ("火暴", "爆"),
+    ("讠兑", "说"),
 )
 
 _WRAPPER_STRUCTURAL_DIR_RE = re.compile(
@@ -436,7 +451,7 @@ def is_no_vote_collection_dir(dir_name: str | None) -> bool:
 
 
 def has_anti_censor_obfuscation(text: str | None) -> bool:
-    raw = str(text or "")
+    raw = _RE_JOINT_GROUP_AMP.sub(" ", str(text or ""))  # [组A字幕组&组B字幕社] 联合发布组非防和谐
     if not raw:
         return False
     if _RE_HAS_ANTI_CENSOR_SIGNAL.search(raw):
@@ -460,8 +475,14 @@ def clean_anti_censorship_text(text: str | None, *, force_obfuscated: bool = Fal
             cleaned = cleaned.replace(split_form, restored_char)
             unambiguous_hit = True
     obfuscation_detected = bool(force_obfuscated or has_anti_censor_obfuscation(cleaned))
+    single_cjk_hit = False
+    if _RE_SINGLE_CJK_INTERLEAVED.search(cleaned):
+        collapsed = _RE_SINGLE_CJK_INTERLEAVED.sub(lambda m: _RE_SINGLE_CJK_SEP.sub("", m.group(1)), cleaned)
+        if collapsed != cleaned:
+            cleaned = collapsed
+            single_cjk_hit = True
     if not obfuscation_detected:
-        return cleaned, unambiguous_hit
+        return cleaned, (unambiguous_hit or single_cjk_hit)
     cleaned = _RE_INTER_CJK_NOISE.sub("", cleaned)
     cleaned = _RE_EDGE_ANTI_CENSOR_NOISE.sub("", cleaned)
     for split_form, restored_char in _SPLIT_CHAR_MAP:

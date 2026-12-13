@@ -71,16 +71,19 @@ class TaskBodyPrepMixin:
         custom_tpl_id = str(extra_cfg.get("custom_naming_template_id") or "").strip()
         try:
             from app.services import system_settings as _sys_settings
+            from app.services.drama_episode_slot import read_allow_hdr_variants_coexist
             from app.services.monitor_organize.identify_words import get_global_identify_words
 
-            global_v_mode, global_v_extra_pol, global_v_extra_kws, global_id_rules, custom_tpl = self._read_with_session(
+            global_v_mode, global_v_extra_pol, global_v_extra_kws, global_id_rules, custom_tpl, allow_hdr_coexist = self._read_with_session(
                 lambda db: (
                     _sys_settings.get_variety_episode_mode(db),
                     *_sys_settings.get_variety_extra_config(db),
                     get_global_identify_words(db),
                     _sys_settings.resolve_custom_naming_template(db, custom_tpl_id) if custom_tpl_id else None,
+                    read_allow_hdr_variants_coexist(db),
                 )
             )
+            task_data["allow_hdr_variants_coexist"] = bool(allow_hdr_coexist)
             if isinstance(custom_tpl, dict):
                 if str(custom_tpl.get("tv_template") or "").strip():
                     task_data["guessit_tmdb_tv_rename_template"] = str(custom_tpl["tv_template"]).strip()
@@ -193,8 +196,7 @@ class TaskBodyPrepMixin:
         log: ExecutionLog,
         persist_execution: bool,
         keep_runtime_tree: bool,
-        quality_now_utc: datetime,
-        force_bypass_quality_wait: bool = False,
+        quality_now_utc: datetime, force_bypass_quality_wait: bool = False, bypass_runweek: bool = False,
     ) -> tuple[bool, TaskExecution | None]:
         try:
             from app.services.drama_quality_policy import normalize_quality_state, resolve_effective_quality_policy
@@ -214,7 +216,7 @@ class TaskBodyPrepMixin:
             task_data["task_id"] = int(getattr(task, "id", 0) or 0)
             task_data["effective_quality_policy"] = eff_quality_policy
             task_data["quality_state"] = normalize_quality_state(extra_cfg.get("quality_state"))
-            task_data["force_bypass_quality_wait"] = bool(force_bypass_quality_wait)
+            task_data["force_bypass_quality_wait"], task_data["bypass_runweek"] = bool(force_bypass_quality_wait), bool(bypass_runweek)
             task_data["manual_full_upgrade"] = bool(extra_cfg.get("manual_full_upgrade"))
             if quality_now_utc is not None:
                 task_data["quality_now_utc"] = quality_now_utc
@@ -246,7 +248,7 @@ class TaskBodyPrepMixin:
             task_data["effective_quality_policy"] = None
             task_data["quality_state"] = {}
             task_data["library_existing_episodes_detailed"] = {}
-            task_data["force_bypass_quality_wait"] = bool(force_bypass_quality_wait)
+            task_data["force_bypass_quality_wait"], task_data["bypass_runweek"] = bool(force_bypass_quality_wait), bool(bypass_runweek)
             task_data["manual_full_upgrade"] = False
 
         if str(getattr(task, "task_type", "") or "") == "drama":

@@ -581,7 +581,18 @@ def run_drama_linked_batch_pipeline(
             source=source,
             log=log,
         )
-    # v2.66.0: 追剧联动/直存媒体库完成后统一发射 StorageMutationEvent
+    # v2.66.0 / v3.2.0-r15: 追剧联动/直存媒体库完成后统一发射 StorageMutationEvent；
+    # 若 run_cas_strm_stage 已成功运行 STRM（或锁忙转入 PostIngestPipeline），Emby 局部刷新已用真实 /strm/<账号>/... 路径接管，
+    # 严禁再用云盘裸路径二次重复刷 Emby（仅纯挂载未启 STRM 场景保留 refresh_media=not is_handoff）。
+    strm_handled_refresh = (
+        (not all_monitor_handoff)
+        and isinstance(strm_result, dict)
+        and (
+            bool(strm_result.get("ok"))
+            or str(strm_result.get("reason") or "").strip() == "strm_sync_running"
+        )
+        and not bool(strm_result.get("skipped"))
+    )
     try:
         from app.services.storage_mutation_bus import StorageMutationEvent, emit_storage_mutation_event
 
@@ -597,7 +608,7 @@ def run_drama_linked_batch_pipeline(
                         source="drama:linked_pipeline",
                         write_through_done=not is_handoff,
                         rebuild_strm=False,
-                        refresh_media=not is_handoff,
+                        refresh_media=(not is_handoff) and (not strm_handled_refresh),
                         wake_monitor=is_handoff,
                     )
                 )

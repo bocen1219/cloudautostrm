@@ -27,7 +27,15 @@ from app.services.drama_content_guard import (
 from app.services.library_episode_dedup import extract_episode_signature
 from app.services.outbound_probe_coordinator import outbound_probe_coordinator
 from app.services.resource_search import ensure_default_sources, fetch_task_suggestions
-from app.services.resource_share_identity import build_season_aware_search_queries, derive_target_season_for_task
+from app.services.resource_share_identity import (
+    adjust_multi_season_title_progress,
+    build_season_aware_search_queries,
+    derive_target_season_for_task,
+    extract_explicit_target_season,
+    extract_max_tmdb_season,
+    is_foreign_explicit_season_candidate,
+    resolve_explicit_season_candidate_progress,
+)
 from app.services.savepath_reanchor import reanchor_task_savepath_for_drive
 from app.services.share_preview_batch import preview_share_batch
 from app.services.task_share_links import replace_active_link
@@ -200,7 +208,7 @@ def _load_tmdb_context(db: Session, task: Any) -> _TMDBContext | None:
 def _rewrite_shareurl_with_fid(shareurl: str, fid: str | None) -> str:
     url = str(shareurl or "").strip()
     f = str(fid or "").strip()
-    if "yun.139.com" in url or "caiyun.139.com" in url:
+    if any(h in url.lower() for h in ("yun.139.com", "caiyun.139.com", "mcloud.139.com")) or ("cloud.189.cn" in url.lower() and ("#/t/" in url or "#/s/" in url)):
         parsed = urlsplit(url)
         if parsed.fragment:
             frag_path, frag_query = (parsed.fragment.split("?", 1) + [""])[:2]
@@ -298,8 +306,12 @@ def _pick_datetime_value(value: str | None) -> int:
 from app.services.drama_quality_policy import detect_resolution_rank
 
 
-def _resolve_current_progress(current_preview: SharePreviewBatchItemOut | None) -> tuple[int | None, int | None]:
-    """T4 (R2-111): 优先复用 library_episode_dedup.extract_episode_signature（支持沉浸/加更/抢鲜/上下/第N期），再回退旧字段。"""
+def _resolve_current_progress(
+    current_preview: SharePreviewBatchItemOut | None,
+    *,
+    global_words: Any = None,
+) -> tuple[int | None, int | None]:
+    """T4 (R2-111): 优先复用 library_episode_dedup.extract_episode_signature（支持沉浸/加更/抢鲜/上下/第N期）与全局偏移词。"""
     if current_preview is None:
         return None, None
     best_key: tuple[int, int] | None = None
@@ -312,12 +324,17 @@ def _resolve_current_progress(current_preview: SharePreviewBatchItemOut | None) 
         if s_txt and s_txt not in names_to_scan:
             names_to_scan.append(s_txt)
 
+    from app.services.drama_episode_slot import apply_global_ep_offset_to_slot
+
     for nm in names_to_scan:
         try:
             sig = extract_episode_signature(nm)
             ep = sig.get("episode")
             if ep is not None and int(ep) > 0:
                 sn = int(sig.get("season") or 1)
+                if global_words:
+                    adj_sn, adj_ep = apply_global_ep_offset_to_slot(nm, "", sn, int(ep), global_words=global_words)
+                    sn, ep = int(adj_sn or sn), int(adj_ep or ep)
                 key = (sn, int(ep))
                 if best_key is None or key > best_key:
                     best_key = key
@@ -497,12 +514,13 @@ def evaluate_share_candidate_upgrade(
 
     # 2. 必须有实质提升（更新集数 / 更多文件 / 更高分辨率且容量达标 / 同档更完整）
     if cur_se is not None and new_se is not None:
+        if new_se[0] > cur_se[0] + 1:
+            diff["reason"] = f"skip_cross_season_jump: 禁止跨多季跳变（{current.get('max_ep')} -> {candidate.get('max_ep')}）"
+            return False, "skip_cross_season_jump", diff
         if new_se > cur_se:
-            if is_single_ep_increment:
-                diff["reason"] = f"upgrade_single_episode: {current.get('max_ep')} -> {candidate.get('max_ep')}"
-                return True, "upgrade_single_episode", diff
-            diff["reason"] = f"upgrade_episode: {current.get('max_ep')} -> {candidate.get('max_ep')}"
-            return True, "upgrade_episode", diff
+            tag = "upgrade_single_episode" if is_single_ep_increment else "upgrade_episode"
+            diff["reason"] = f"{tag}: {current.get('max_ep')} -> {candidate.get('max_ep')}"
+            return True, tag, diff
         if new_se < cur_se:
             diff["reason"] = f"not_higher_episode: {candidate.get('max_ep')} < {current.get('max_ep')}"
             return False, "no_better_candidate", diff
@@ -641,51 +659,50 @@ def _resolve_candidate(
     fallback_season: int | None,
     tv_seasons: list[dict[str, Any]] | None = None,
     media_type: str = "tv",
+    explicit_target_season: int | None = None,
+    max_tmdb_season: int | None = None,
 ) -> _ResolvedCandidate | None:
     if preview is None or not bool(getattr(preview, "ok", False)):
         return None
     latest = getattr(preview, "latest_video", None)
+    if int(getattr(preview, "video_count", None) or 0) <= 0 and latest is None and not (getattr(preview, "sample_names", None) or ()):
+        return None
     title = str(suggestion.get("taskname") or "")
     if str(media_type or "").strip().lower() == "movie":
-        season = 1
-        episode = 1
+        season, episode = 1, 1
     else:
+        cand_texts = [title, str(getattr(preview, "share_title", "") or ""), *(getattr(preview, "root_dir_names", None) or ()), *(getattr(preview, "sample_names", None) or ())]
+        if is_foreign_explicit_season_candidate(cand_texts, explicit_target_season, max_tmdb_season=max_tmdb_season):
+            return None
         title_season, title_episode = _resolve_title_progress(title, tv_seasons=tv_seasons)
         latest_season, latest_episode = _resolve_current_progress(preview)
-        season = title_season or latest_season or fallback_season
-        episode = title_episode or latest_episode
+        season, episode = resolve_explicit_season_candidate_progress(
+            title=title, title_season=title_season, title_episode=title_episode,
+            latest_season=latest_season, latest_episode=latest_episode, fallback_season=fallback_season,
+            preview=preview, explicit_target_season=explicit_target_season, tv_seasons=tv_seasons,
+        )
     if season is None or episode is None:
         return None
     size = _pick_int(getattr(latest, "size", None) if latest is not None else None) or 0
-    return _ResolvedCandidate(
-        shareurl=str(suggestion.get("shareurl") or "").strip(),
-        taskname=title,
-        datetime_value=str(suggestion.get("datetime") or "").strip(),
-        preview=preview,
-        season=int(season),
-        episode=int(episode),
-        size=int(size),
-    )
+    return _ResolvedCandidate(shareurl=str(suggestion.get("shareurl") or "").strip(), taskname=title, datetime_value=str(suggestion.get("datetime") or "").strip(), preview=preview, season=int(season), episode=int(episode), size=int(size))
 
 
 def _prepare_suggestion(
     suggestion: dict[str, Any],
     *,
     tv_seasons: list[dict[str, Any]] | None = None,
+    explicit_target_season: int | None = None,
+    max_tmdb_season: int | None = None,
 ) -> _PreparedSuggestion | None:
     shareurl = str(suggestion.get("shareurl") or "").strip()
     if not shareurl:
         return None
     title = str(suggestion.get("taskname") or suggestion.get("content") or "").strip()
+    if is_foreign_explicit_season_candidate([title], explicit_target_season, max_tmdb_season=max_tmdb_season):
+        return None
     season, episode = _resolve_title_progress(title, tv_seasons=tv_seasons)
-    return _PreparedSuggestion(
-        suggestion=suggestion,
-        shareurl=shareurl,
-        taskname=title,
-        datetime_value=str(suggestion.get("datetime") or "").strip(),
-        season=season,
-        episode=episode,
-    )
+    season, episode = adjust_multi_season_title_progress(title, season, episode, explicit_target_season=explicit_target_season, tv_seasons=tv_seasons)
+    return _PreparedSuggestion(suggestion=suggestion, shareurl=shareurl, taskname=title, datetime_value=str(suggestion.get("datetime") or "").strip(), season=season, episode=episode)
 
 
 def _pick_suggestions_for_preview(
@@ -697,11 +714,13 @@ def _pick_suggestions_for_preview(
     allow_same_episode_higher_quality: bool = False,
     current_resolution_rank: int = 1,
     expected_aired_episodes: int | None = None,
+    explicit_target_season: int | None = None,
+    max_tmdb_season: int | None = None,
 ) -> list[dict[str, Any]]:
     current_key = (int(current_season), int(current_episode)) if current_season is not None and current_episode is not None else None
     prepared_items: list[_PreparedSuggestion] = []
     for suggestion in suggestions:
-        prepared = _prepare_suggestion(suggestion, tv_seasons=tv_seasons)
+        prepared = _prepare_suggestion(suggestion, tv_seasons=tv_seasons, explicit_target_season=explicit_target_season, max_tmdb_season=max_tmdb_season)
         if prepared is not None:
             prepared_items.append(prepared)
 
@@ -1162,7 +1181,9 @@ def resolve_drama_shareurl_update(
             current_preview_map, current_preview_changed = prev_res
             current_preview = current_preview_map.get(old_shareurl)
         _beat("preview_current", "当前主链接校验完成", done=1, total=1)
-    current_season, current_episode = _resolve_current_progress(current_preview)
+    from app.services.monitor_organize.identify_words import get_global_identify_words
+    task_global_words = get_global_identify_words(db)
+    current_season, current_episode = _resolve_current_progress(current_preview, global_words=task_global_words)
     current_metrics = extract_share_quality_metrics(
         current_preview,
         shareurl=old_shareurl,
@@ -1248,18 +1269,14 @@ def resolve_drama_shareurl_update(
         except Exception as qp_exc:
             logger.debug("resolve_drama_shareurl_update quality policy lookup skipped: %s", qp_exc)
 
-    expected_aired_eps = estimate_expected_aired_episodes(
-        tmdb_context.detail if tmdb_context is not None else None,
-        media_type=task_media_type,
-    )
+    explicit_target_season = extract_explicit_target_season(task) if task_media_type != "movie" else None
+    max_tmdb_season = extract_max_tmdb_season(tv_seasons if isinstance(tv_seasons, list) else None) if task_media_type != "movie" else None
+    expected_aired_eps = estimate_expected_aired_episodes(tmdb_context.detail if tmdb_context is not None else None, media_type=task_media_type)
     preview_suggestions = _pick_suggestions_for_preview(
-        suggestions,
-        current_season=current_season,
-        current_episode=current_episode,
+        suggestions, current_season=current_season, current_episode=current_episode,
         tv_seasons=tv_seasons if isinstance(tv_seasons, list) else None,
-        allow_same_episode_higher_quality=allow_same_ep_hq,
-        current_resolution_rank=int(current_metrics.get("resolution_rank") or 1),
-        expected_aired_episodes=expected_aired_eps,
+        allow_same_episode_higher_quality=allow_same_ep_hq, current_resolution_rank=int(current_metrics.get("resolution_rank") or 1),
+        expected_aired_episodes=expected_aired_eps, explicit_target_season=explicit_target_season, max_tmdb_season=max_tmdb_season,
     )
     if not preview_suggestions:
         mf_resp = drama_magnet_fallback.try_autoupdate_magnet_fallback_response(db, task, enabled=magnet_fallback_enabled, magnet_suggestions=magnet_suggestions, current_season=current_season, current_episode=current_episode, quality_recheck=quality_recheck, tmdb_detail=tmdb_context.detail, trigger=trigger)
@@ -1340,11 +1357,9 @@ def resolve_drama_shareurl_update(
         if not shareurl or shareurl == old_shareurl:
             continue
         candidate = _resolve_candidate(
-            suggestion=suggestion,
-            preview=preview_map.get(shareurl),
-            fallback_season=current_season,
-            tv_seasons=tv_seasons if isinstance(tv_seasons, list) else None,
-            media_type=task_media_type,
+            suggestion=suggestion, preview=preview_map.get(shareurl), fallback_season=current_season,
+            tv_seasons=tv_seasons if isinstance(tv_seasons, list) else None, media_type=task_media_type,
+            explicit_target_season=explicit_target_season, max_tmdb_season=max_tmdb_season,
         )
         if candidate is None:
             preview_stats["skip_unpreviewable"] = int(preview_stats.get("skip_unpreviewable") or 0) + 1
@@ -1420,17 +1435,11 @@ def resolve_drama_shareurl_update(
         if is_initial_search:
             min_expected = max(3, int(candidate.episode * 0.3)) if candidate.episode >= 6 else 1
             coverage_ok = 1 if (cand_files == 0 or cand_files >= min_expected) else 0
+            season_match_boost = 1 if (explicit_target_season and int(candidate.season) == explicit_target_season) else 0
             sort_key = (
-                coverage_ok,
-                int(content_check.episode_consistency_score),
-                cand_drive_rank,
-                int(content_check.relevance_score),
-                int(cand_metrics.get("resolution_rank") or 1),
-                cand_files,
-                cand_bytes,
-                int(candidate.season),
-                int(candidate.episode),
-                _pick_datetime_value(candidate.datetime_value),
+                season_match_boost, coverage_ok, int(content_check.episode_consistency_score), cand_drive_rank,
+                int(content_check.relevance_score), int(cand_metrics.get("resolution_rank") or 1),
+                cand_files, cand_bytes, int(candidate.season), int(candidate.episode), _pick_datetime_value(candidate.datetime_value),
             )
         else:
             sort_key = (

@@ -269,6 +269,7 @@ class DramaTaskExecutor(
                     new_quality_label=str(item.quality_label or "unknown"),
                     replace_target=item.replace_target,
                     planned_target_name=item.target_name,
+                    file_size=int(item.file_size or 0),
                 )
                 if not handoff_rename and i in deferred_indices and old_deleted and eff_fid:
                     if self._rename_one(fid=eff_fid, origin=item.origin_name, target=item.target_name):
@@ -276,8 +277,21 @@ class DramaTaskExecutor(
                             eff_fid = self._last_renamed_fid
                         final_name = item.target_name
                         self._line(f"重命名: {item.origin_name} → {item.target_name}")
+                        self._finalize_pending_upgrade_strm_sync(
+                            final_fid=eff_fid,
+                            final_name=final_name,
+                            dest_relative_path="",
+                            file_size=int(item.file_size or 0),
+                        )
                     else:
                         self._cleanup_upgrade_strm_after_rename_failure()
+                elif old_deleted and eff_fid:
+                    self._finalize_pending_upgrade_strm_sync(
+                        final_fid=eff_fid,
+                        final_name=final_name,
+                        dest_relative_path="",
+                        file_size=int(item.file_size or 0),
+                    )
             # v2.66.0: 修复 transferred_history_json 写入时机——在重命名落地后写入最终文件名与规范 (season, ep)
             if saved_fid:
                 self._record_final_history_entry(origin_name=item.origin_name, final_name=final_name, fid=eff_fid)
@@ -454,6 +468,9 @@ class DramaRunOrchestrator:
 
         # 全部追剧入口（含“运行一次”/run_all/stream_run_all）统一强制 keep_runtime_tree=True 以支撑后置联动与进度回写
         eff_keep = True if str(getattr(task, "task_type", "") or "") == "drama" else bool(keep_runtime_tree)
+        # 手动单任务显式点击（run_single / stream_run_single / run_once）放行 runweek 星期限制，自动定时调度仍严格遵守
+        if "bypass_runweek" not in kwargs and str(entrypoint or "") in ("run_single", "stream_run_single", "run_once"):
+            kwargs["bypass_runweek"] = True
         exe = TaskExecutor(db).run_task(
             task,
             keep_runtime_tree=eff_keep,

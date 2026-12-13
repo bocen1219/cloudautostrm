@@ -467,11 +467,20 @@ const filteredCasAccounts = computed(() => {
               </div>
               <!-- path + summary -->
               <div class="space-y-1 text-xs">
-                <div class="text-[hsl(var(--muted-foreground))]">STRM 扫描路径</div>
-                <code class="block truncate rounded-md bg-[hsl(var(--muted))] px-2 py-1 text-[11px] text-[hsl(var(--foreground))]" :title="accountCasBasePath(account) || '未配置'">
-                  {{ accountCasBasePath(account) || '未配置' }}
-                </code>
-                <p class="pt-0.5 leading-relaxed text-[hsl(var(--muted-foreground))]">{{ buildCasSummary(account, currentTask(account)) }}</p>
+                <template v-if="String(account.account_role || 'standalone').toLowerCase() === 'cas_backup'">
+                  <div class="text-[hsl(var(--muted-foreground))]">账号角色定位</div>
+                  <div class="inline-flex items-center gap-1 rounded-md border border-emerald-500/35 bg-emerald-500/10 px-2 py-1 text-[11px] font-medium text-emerald-700 dark:text-emerald-300">
+                    纯秒传灾备目标盘（接收主盘副本，无需扫描路径）
+                  </div>
+                  <p class="pt-0.5 leading-relaxed text-[hsl(var(--muted-foreground))]">在上方「CAS 自动化增量任务」勾选本盘为秒传备源盘，或点击其他主盘的「生成 CAS」即可零流量写入本盘。</p>
+                </template>
+                <template v-else>
+                  <div class="text-[hsl(var(--muted-foreground))]">STRM 扫描路径</div>
+                  <code class="block truncate rounded-md bg-[hsl(var(--muted))] px-2 py-1 text-[11px] text-[hsl(var(--foreground))]" :title="accountCasBasePath(account) || '未配置'">
+                    {{ accountCasBasePath(account) || '未配置' }}
+                  </code>
+                  <p class="pt-0.5 leading-relaxed text-[hsl(var(--muted-foreground))]">{{ buildCasSummary(account, currentTask(account)) }}</p>
+                </template>
               </div>
               <!-- progress -->
               <div v-if="canGenerateCas(account) && currentTask(account)" class="space-y-1">
@@ -521,6 +530,9 @@ const filteredCasAccounts = computed(() => {
                 </Button>
                 <span v-else-if="account.supports_302 === false || account.credential_mode === 'tv_only'" class="text-[11px] text-amber-600 dark:text-amber-400">
                   需网页 Cookie
+                </span>
+                <span v-else-if="String(account.account_role || 'standalone').toLowerCase() === 'cas_backup'" class="text-[11px] font-medium text-emerald-600 dark:text-emerald-400">
+                  纯秒传灾备盘
                 </span>
                 <span v-else class="text-[11px] text-[hsl(var(--muted-foreground))]">未配置扫描路径</span>
               </div>

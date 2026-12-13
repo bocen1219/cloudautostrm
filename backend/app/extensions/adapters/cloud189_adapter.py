@@ -98,7 +98,7 @@ class Cloud189Adapter(BaseCloudDriveAdapter):
         {
             "key": "family_id",
             "label": "家庭云 ID",
-            "description": "可选；配置后 dl302 在 CAS 播放恢复时优先使用家庭云。",
+            "description": "可选；配置后同家庭组多账号可共享家庭云空间，CAS 灾备与 302 播放优先使用家庭云。",
             "input_type": "text",
             "required": False,
             "secret": False,
@@ -709,7 +709,7 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
         raise RuntimeError(msg or "验证码校验失败")
 
     def start_sms_login(self, phone: str = "") -> Dict[str, Any]:
-        """v2.30.0: 发起天翼云盘「手机号 + 短信验证码」一键直登会话（免输密码，open.e.189.cn sendSmsCode.do + loginSubmit.do dynamicCheck=TRUE）。"""
+        """v2.30.0 / v3.2.0: 发起天翼云盘「手机号 + 短信验证码」一键直登会话（免输密码，open.e.189.cn web/sendSmsCode.do + loginSubmit.do dynamicCheck=TRUE）。"""
         target_phone = str(phone or self._user_name or "").strip()
         try:
             self._session.cookies.clear()
@@ -755,7 +755,7 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
         return body == "0"
 
     def _sms_login_send(self, login_params: Dict[str, Any], phone: str, *, validate_code: str = "") -> Dict[str, Any]:
-        url = f"{self.AUTH_URL}sendSmsCode.do"
+        url = f"{self.AUTH_URL}web/sendSmsCode.do"
         lt = str(login_params.get("lt") or "")
         req_id = str(login_params.get("reqId") or "")
         app_key = str(login_params.get("appKey") or "cloud")
@@ -1555,14 +1555,19 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
         if not (lt and req_id and mobile):
             raise RuntimeError("二次校验会话已失效，请重新登录")
         sess = session or self._session
-        resp = sess.post(
-            url,
-            data={"mobile": mobile, "appKey": app_key},
-            headers={"lt": lt, "reqId": req_id},
-            timeout=20,
-        )
-        resp.raise_for_status()
-        return resp.json()
+        try:
+            resp = sess.post(
+                url,
+                data={"mobile": mobile, "appKey": app_key},
+                headers={"lt": lt, "reqId": req_id},
+                timeout=20,
+            )
+            resp.raise_for_status()
+            return resp.json()
+        except Exception as exc:
+            from app.core.net_safety import humanize_adapter_error
+
+            raise RuntimeError(f"天翼二次短信发送失败：{humanize_adapter_error(exc)}") from exc
 
     def _second_valid_submit_sms(
         self,
@@ -1601,20 +1606,25 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
             "paramId": param_id,
         }
         sess = session or self._session
-        resp = sess.post(
-            url,
-            data=data,
-            headers={
-                "lt": lt,
-                "reqId": req_id,
-                "Referer": "https://open.e.189.cn/api/logbox/oauth2/unifyAccountLogin.do",
-                "Cookie": f"LT={lt}",
-                "X-Requested-With": "XMLHttpRequest",
-            },
-            timeout=20,
-        )
-        resp.raise_for_status()
-        return resp.json()
+        try:
+            resp = sess.post(
+                url,
+                data=data,
+                headers={
+                    "lt": lt,
+                    "reqId": req_id,
+                    "Referer": "https://open.e.189.cn/api/logbox/oauth2/unifyAccountLogin.do",
+                    "Cookie": f"LT={lt}",
+                    "X-Requested-With": "XMLHttpRequest",
+                },
+                timeout=20,
+            )
+            resp.raise_for_status()
+            return resp.json()
+        except Exception as exc:
+            from app.core.net_safety import humanize_adapter_error
+
+            raise RuntimeError(f"天翼二次短信校验失败：{humanize_adapter_error(exc)}") from exc
 
     def _apply_saved_cookies(self):
         # R2-34 + R2-30: 补齐 static_lsdir_cache_path 等路径配置键，并统一做 latin-1 安全编码防中文路径导致崩溃
@@ -1822,7 +1832,7 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
                             if self._user_name and self._password:
                                 self._ensure_open_tokens_after_login("cookie_supplement")
                             else:
-                                logger.warning("[cloud189] supplement token skipped: username/password missing")
+                                logger.debug("[cloud189] supplement token skipped: username/password missing")
                         self.is_active = True
                         self.nickname = info.get("nickname") or self._account_name
                         return True
@@ -1926,86 +1936,16 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
             return ""
 
     def extract_url(self, url: str) -> Tuple[Optional[str], str, Any, List]:
+        """解析天翼云盘分享链接（委托单一真相源 extract_share_url_for_adapter）。"""
         if not url:
             return None, "", 0, []
-        raw = str(url).strip()
-        normalized = raw.replace("？", "?").replace("＆", "&")
-        compact = re.sub(r"\s+", "", normalized)
-        try:
-            compact = unquote(compact)
-        except Exception as exc:
-            logger.debug("[cloud189] unquote share url skipped: %s", exc)
+        from app.services.resource_share_identity import extract_share_url_for_adapter
 
-        passcode = ""
-        access_patterns = [
-            r"[（(]访问码[：:]\s*([a-zA-Z0-9]{4})[)）]",
-            r"[（(]提取码[：:]\s*([a-zA-Z0-9]{4})[)）]",
-            r"访问码[：:]\s*([a-zA-Z0-9]{4})",
-            r"提取码[：:]\s*([a-zA-Z0-9]{4})",
-            r"[（(]([a-zA-Z0-9]{4})[)）]",
-        ]
-        for pat in access_patterns:
-            m = re.search(pat, compact)
-            if not m:
-                continue
-            passcode = (m.group(1) or "").strip()
-            compact = compact.replace(m.group(0), "", 1)
-            break
-
-        extracted_url = ""
-        url_patterns = [
-            r"(https?://cloud\.189\.cn/web/share\?[^\s]+)",
-            r"(https?://cloud\.189\.cn/t/[a-zA-Z0-9]+[^\s]*)",
-            r"(https?://h5\.cloud\.189\.cn/share\.html#/t/[a-zA-Z0-9]+[^\s]*)",
-            r"(https?://[^/]+/web/share\?[^\s]+)",
-            r"(https?://[^/]+/t/[a-zA-Z0-9]+[^\s]*)",
-            r"(https?://[^/]+/share\.html[^\s]*)",
-            r"(https?://content\.21cn\.com[^\s]+)",
-        ]
-        for pat in url_patterns:
-            m = re.search(pat, compact)
-            if m:
-                extracted_url = m.group(1)
-                break
-        if not extracted_url:
-            m = re.search(r"(https?://[^\s]+)", normalized)
-            if m:
-                extracted_url = m.group(1)
-        if not extracted_url:
-            extracted_url = raw
-
-        parsed = urlparse(extracted_url)
-        qs = parse_qs(parsed.query or "")
-        if not passcode:
-            passcode = (qs.get("pwd") or qs.get("passcode") or qs.get("accessCode") or [""])[0] or ""
-
-        code = ""
-        if "content.21cn.com" in (parsed.netloc or ""):
-            try:
-                frag = parsed.fragment or ""
-                if "?" in frag:
-                    frag_qs = parse_qs(frag.split("?", 1)[1])
-                    code = (frag_qs.get("shareCode") or [""])[0] or ""
-            except Exception:
-                code = ""
-        if not code and (parsed.path or "") == "/web/share":
-            code = (qs.get("code") or [""])[0] or ""
-        if not code and (parsed.path or "").startswith("/t/"):
-            code = (parsed.path or "").split("/")[-1] or ""
-        if not code and (parsed.fragment or "") and "/t/" in (parsed.fragment or ""):
-            code = (parsed.fragment or "").split("/")[-1] or ""
-        if not code and "share.html" in (parsed.path or "") and (parsed.fragment or ""):
-            parts = (parsed.fragment or "").split("/")
-            code = parts[-1] if parts else ""
-
+        code, passcode, pdir_fid, paths = extract_share_url_for_adapter(
+            url, drive_type="cloud189", default_pdir_fid="0"
+        )
         self._last_share_code = code or ""
-        pdir_fid = "0"
-        frag = (parsed.fragment or "").strip()
-        if frag:
-            m = re.search(r"(?:^|/)list/share/([^/?#]+)", frag)
-            if m:
-                pdir_fid = str(m.group(1) or "0")
-        return code or None, passcode, pdir_fid, []
+        return code, passcode, pdir_fid, paths
 
     def _fetch_share_page(self, code: str) -> str:
         url = f"{self.HOST_URL}/web/share"
@@ -3020,11 +2960,11 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
                     continue
                 tries2 = 0
                 while tries2 < 6:
-                    if not self._get_file_info(fid):
+                    if not self._is_file_still_present_after_delete(fid):
                         break
                     tries2 += 1
                     time.sleep(0.6)
-                if self._get_file_info(fid):
+                if self._is_file_still_present_after_delete(fid):
                     remaining.append(fid)
             if remaining:
                 if self._debug:
@@ -3201,6 +3141,12 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
         j["isFolder"] = bool(j.get("isFolder")) or str(j.get("isFolder", "")).strip() == "1"
         return j
 
+    def _is_file_still_present_after_delete(self, file_id: str) -> bool:
+        """v3.2.0: 删除后存在性复核委托 cloud189_upload.is_cloud189_file_present_open。"""
+        from app.services.cloud189_upload import is_cloud189_file_present_open
+
+        return is_cloud189_file_present_open(self, file_id)
+
     def get_fids(self, file_paths: List[str]) -> List[Dict]:
         try:
             self._ensure_login()
@@ -3375,29 +3321,11 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
         }
 
     def list_families(self) -> List[Dict[str, Any]]:
-        """v2.31.0: Python 原生获取天翼家庭云列表（逐步替代 dl302 gRPC）。"""
+        """v2.31.0 / v3.2.0: 走开放平台 getAccessTokenBySsKey + MD5 签名拉取天翼家庭云列表。"""
+        from app.services.cloud189_upload import fetch_family_list
+
         self._ensure_login()
-        url = f"{self.HOST_URL}/api/open/family/manage/getFamilyList.action"
-        data = self._request_json("GET", url, params={"noCache": str(time.time())}, timeout=15)
-        if not isinstance(data, dict) or self._has_api_error(data):
-            raise RuntimeError(str((data or {}).get("res_message") or (data or {}).get("errorMsg") or "获取天翼家庭云列表失败"))
-        raw_list = data.get("familyInfoResp") or data.get("familyList") or []
-        out: List[Dict[str, Any]] = []
-        for item in raw_list if isinstance(raw_list, list) else []:
-            if not isinstance(item, dict):
-                continue
-            fid = str(item.get("familyId") or item.get("id") or "").strip()
-            if not fid:
-                continue
-            out.append(
-                {
-                    "family_id": fid,
-                    "remark_name": str(item.get("remarkName") or item.get("familyName") or f"家庭云 {fid}").strip(),
-                    "type": int(item.get("type") or 0),
-                    "user_role": int(item.get("userRole") or 0),
-                }
-            )
-        return out
+        return fetch_family_list(self)
 
     def _create_batch_task(self, task_type: str, task_infos: List[Dict[str, Any]], target_folder_id: str, share_id: str = "") -> str:
         self._ensure_login()

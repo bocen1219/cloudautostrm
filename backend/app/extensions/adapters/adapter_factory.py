@@ -21,6 +21,7 @@ from app.extensions.adapters.pan123_adapter import Pan123Adapter
 from app.extensions.adapters.cloud189_adapter import Cloud189Adapter
 from app.extensions.adapters.cloud139_adapter import Cloud139Adapter
 from app.extensions.adapters.guangya_adapter import GuangyaAdapter
+from app.extensions.adapters.openlist_adapter import OpenListAdapter
 
 
 logger = logging.getLogger(__name__)
@@ -71,18 +72,23 @@ class AdapterFactory:
         "guangya": GuangyaAdapter,
     }
 
+    # 可选边缘插件驱动（ADAPTER_MAP 严格保持 10 个原生网盘，默认暗发零感知）
+    PLUGIN_ADAPTER_MAP: Dict[str, Type[BaseCloudDriveAdapter]] = {
+        "openlist": OpenListAdapter,
+    }
+
     # URL 模式映射
     URL_PATTERNS: Dict[str, str] = {
         r"pan\.quark\.cn": "quark",
-        r"(?:115|anxia|115cdn)\.com": "115",  # 115网盘有多个域名
-        r"pan\.baidu\.com": "baidu",
+        r"(?:115|anxia|115cdn|115vod)\.com": "115",  # 115网盘有多个域名
+        r"(?:pan|yun)\.baidu\.com": "baidu",
         r"pan\.xunlei\.com": "xunlei",
-        r"(?:alipan|aliyundrive)\.com": "aliyun",
-        r"drive\.uc\.cn": "uc",
-        r"(?:(?:123pan|123865|123684|123952|123912)\.(?:com|cn)|(?:[A-Za-z0-9-]+\.)?share\.123pan\.cn)": "123pan",
-        r"(?:cloud|m\.cloud)\.189\.cn": "cloud189",
-        r"(?:yun|caiyun)\.139\.com": "cloud139",
-        r"(?:www\.|app\.)?guangyapan\.com": "guangya",
+        r"(?:alipan|aliyundrive)\.(?:com|cn)": "aliyun",
+        r"(?:drive|fast)\.uc\.cn": "uc",
+        r"(?:(?:123pan|123865|123864|123684|123685|123952|123912|123592|123565|123242)\.(?:com|cn)|(?:[A-Za-z0-9-]+\.)?share\.(?:123pan|123865|123864|123684|123685|123952|123912|123592|123565|123242)\.(?:com|cn))": "123pan",
+        r"(?:(?:[a-z0-9-]+\.)?cloud\.189\.cn|content\.21cn\.com)": "cloud189",
+        r"(?:yun|caiyun|mcloud)\.139\.com": "cloud139",
+        r"(?:www\.|app\.)?(?:guangyapan\.com|guangya\.cn)": "guangya",
         r"^magnet:\?xt=urn:btih:": "magnet",
     }
 
@@ -91,14 +97,32 @@ class AdapterFactory:
     _cache_lock: threading.RLock = threading.RLock()
 
     @classmethod
+    def get_adapter_class(
+        cls,
+        drive_type: str | None,
+        *,
+        include_plugins: bool | None = None,
+    ) -> Optional[Type[BaseCloudDriveAdapter]]:
+        """统一解析原生/插件适配器类；默认仅在 ENABLE_OPENLIST_DRIVE_PLUGIN=1 时解析插件驱动。"""
+        key = str(drive_type or "").strip().lower()
+        if key == "189":
+            key = "cloud189"
+        adapter_cls = cls.ADAPTER_MAP.get(key)
+        if adapter_cls is not None or key not in cls.PLUGIN_ADAPTER_MAP:
+            return adapter_cls
+        if include_plugins is None:
+            from app.core.settings import get_settings
+
+            include_plugins = bool(get_settings().enable_openlist_drive_plugin)
+        return cls.PLUGIN_ADAPTER_MAP[key] if include_plugins else None
+
+    @classmethod
     def supports_move(cls, drive_type: str | None) -> bool:
         """R2-128: 查询指定网盘类型是否支持 move_files 能力。"""
         key = str(drive_type or "").strip().lower()
         if key == "local":
             return True
-        if key == "189":
-            key = "cloud189"
-        adapter_cls = cls.ADAPTER_MAP.get(key)
+        adapter_cls = cls.get_adapter_class(key, include_plugins=True)
         if adapter_cls is None:
             return False
         return bool(getattr(adapter_cls, "supports_move", False))
@@ -109,9 +133,7 @@ class AdapterFactory:
         key = str(drive_type or "").strip().lower()
         if not key or key == "local":
             return False
-        if key == "189":
-            key = "cloud189"
-        adapter_cls = cls.ADAPTER_MAP.get(key)
+        adapter_cls = cls.get_adapter_class(key, include_plugins=True)
         if adapter_cls is None:
             return False
         return bool(adapter_cls.supports_sign_in_capability())
@@ -183,7 +205,7 @@ class AdapterFactory:
         Returns:
             适配器实例，失败返回 None
         """
-        adapter_class = cls.ADAPTER_MAP.get(drive_type)
+        adapter_class = cls.get_adapter_class(drive_type)
         if not adapter_class:
             logger.warning("未知的网盘类型: %s", drive_type)
             return None
@@ -276,7 +298,7 @@ class AdapterFactory:
             网盘类型标识，无法识别返回 None
         """
         for pattern, drive_type in cls.URL_PATTERNS.items():
-            if re.search(pattern, url):
+            if re.search(pattern, url, re.IGNORECASE):
                 return drive_type
         return None
 

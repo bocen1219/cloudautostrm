@@ -62,11 +62,13 @@ const masterCandidates = computed(() => {
 })
 
 const hasStandaloneToSubTransition = computed(() => {
-  if (!form.apply_role || form.account_role !== 'sub_player') return false
+  if (!form.apply_role || (form.account_role !== 'sub_player' && form.account_role !== 'cas_backup')) return false
   const selectedSet = new Set(props.accountIds)
-  return (props.accounts || []).some(
-    (a) => selectedSet.has(a.id) && String(a.account_role || 'standalone') !== 'sub_player',
-  )
+  return (props.accounts || []).some((a) => {
+    if (!selectedSet.has(a.id)) return false
+    const r = String(a.account_role || 'standalone')
+    return r !== 'sub_player' && r !== 'cas_backup'
+  })
 })
 
 watch(
@@ -255,6 +257,7 @@ async function handleSubmit() {
                   <option value="standalone">独立账号</option>
                   <option value="master">主库号 (Master)</option>
                   <option value="sub_player">播放子号 (Sub)</option>
+                  <option value="cas_backup">纯秒传灾备盘 (CAS)</option>
                 </select>
                 <select
                   v-if="form.account_role === 'master'"
@@ -293,7 +296,7 @@ async function handleSubmit() {
                 v-if="hasStandaloneToSubTransition"
                 class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 px-2.5 py-2 text-[11px] leading-relaxed text-amber-800 dark:text-amber-200"
               >
-                <span>所选包含既有独立/主库账号，切换为「播放子号」后将停止生成 STRM。应用完成后建议执行一次<strong>孤儿 STRM 对账清理</strong>。</span>
+                <span>所选包含既有独立/主库账号，切换为「{{ form.account_role === 'cas_backup' ? '纯秒传灾备盘' : '播放子号' }}」后将退出追剧选号并停止生成 STRM{{ form.account_role === 'cas_backup' ? '（同时自动清空业务与扫盘目录）' : '' }}。应用完成后建议执行一次<strong>孤儿 STRM 对账清理</strong>。</span>
                 <button
                   type="button"
                   class="shrink-0 rounded-md border border-amber-500/50 bg-amber-500/15 px-2 py-0.5 text-[11px] font-medium hover:bg-amber-500/25 cursor-pointer"
