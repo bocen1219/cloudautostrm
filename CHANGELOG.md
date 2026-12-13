@@ -5,6 +5,25 @@
 
 ---
 
+## [v3.2.3] - 2026-12-13（Go 数据面 SSRF Fake-IP 放行对齐、流代 502 可观测日志与快败、夸克/UC 内外网 `LinkCache` 隔离与云端转码 MP4 豁免 + 移动 139 `.iso.cas` 真实云盘文件兼容热修）
+
+> **数据库迁移**：**零新迁移**（保持单一 Alembic head **`20261211_v3000_merge_dl302_cas_tables`**，`SQLite` / `MySQL 8.0` 双库与 `Base.metadata` 零差异；OpenAPI 升级至 **`v3.2.3`** / **`533`** 条路径且与 `src/types/openapi.gen.ts` 100% 零漂移；全套 7 道后端静态/吞错/架构/错误码/跨模块/换行/结构棘轮门禁 + `sync_public_oss --dry-run` `8/8` + Go 12/12 包 `-race` 与双架构交叉编译 + 前端构建全绿；PWA `sw.js` 升级至 `cloudautostrm-shell-v3.2.3-r1`）。
+>
+> 1. **`P0-SSRF` · Go 数据面补齐 Fake-IP（`198.18.0.0/15`）真实域名放行（对齐 Python `net_safety.py` `v2.38.2 P2-1`）**：
+>    - 修复 `v3.0.0` 迁移至 Go 后 `core-go/internal/security/ssrf.go` 漏移植透明代理（Clash / Mihomo / OpenClash / Surge）Fake-IP 规则、导致夸克/UC 8 MiB 滚动代理及 `?mode=proxy` 在 Fake-IP DNS 环境下必撞 `ErrSSRFBlocked` 报 `502 upstream stream failed` 的回归；
+>    - 仅对真实多段域名（`isRealFQDNForFakeIP`）的 DNS 解析放行 `198.18.0.0/15`；字面 IP（`198.18.x.x` / `[::ffff:198.18.x.x]`）、八/十六进制伪装 IP、单标签主机名及全部 RFC1918 / CGNAT / 回环 / 链路本地 / 云元数据地址与混合解析记录继续严格硬拦截。
+> 2. **`P0-OBS` · Go 流代 502 脱敏日志显性输出与 `ErrSSRFBlocked` 免无效刷新**：
+>    - `core-go/internal/stream/{proxy,rolling}.go` 在返回 `502` 前打印脱敏诊断日志（含驱动、账号 ID、阶段与脱敏错误摘要，严禁泄露文件名/URL/凭据），消除容器日志静默黑盒；
+>    - 遇到本地策略拦截 `security.ErrSSRFBlocked` 时跳过无意义的 `RefreshSpec(exclude_account_ids=[aid])`，避免单账号场景触发误导性 `excluded=[1] cause=Dl2NoAccountError` 与账号误冷却。
+> 3. **`P0-QUARK` · 修复夸克 / UC Go `LinkCache` 内外网串缓存与云端转码 MP4 误切代理**：
+>    - `core-go/internal/cache/link_cache.go::LookupContext` 新增 `IsIntranet` 维度并在 `/dl2/`（`gateway.go`）、`:8097`（`revproxy/handler.go`）与 `/dav/`（`webdav/handler.go`）三入口全量传入，在 `path` 缓存域下对 `quark`/`uc`/`auto`/`cas` 按 `net:lan` / `net:wan` 独立分桶，彻底杜绝内网先播后外网串命内网链接（或反向串缓存）；
+>    - 新增 `stream.IsQuarkTranscodedQuality`（识别 `4k`/`super`/`high`/`low` 云端转码档位），使「③ 原画下载传输策略」仅作用于原画下载（含 `fallback-raw`），不再把无界 Range 的夸克/UC 云端转码 MP4 误拉进 NAS 代理占用上行带宽。
+> 4. **`P0-CAS` · 修复 `/dl2/<drive>/.../*.cas` 真实云盘文件（如移动 139 `xxx.iso.cas`）无本地清单时被误杀 404**：
+>    - `resolve_pipeline.py` 收窄 CAS 未命中强返 404 边界至显式 `/dl2/cas/...` 路由（`if is_cas_route: raise`）；显式网盘路径 `/dl2/<drive>/.../*.cas` 在本地 `cas_store` 与云端均非本系统 CAS 清单时，自动平滑回落正常网盘直链 302 解析（有效本地清单仍优先走 CAS 多源容灾）；
+>    - `native_cas/rapid_orchestrator.py` 在 `_download_small_cloud_cas_bytes` 中对 `lsdir` 已知体积 `> 128 KiB` 的大文件直接跳过侧车下载试探，实现大体积 `.iso.cas` 零额外网络开销秒出 302。
+
+---
+
 ## [v3.2.2] - 2026-12-13（夸克 / UC 8 MiB 滚动续流、`/dl302/config` 50s 超时与追剧 `plan_transfer` 崩溃三连热修：恢复 `quark_intranet_transport` 全链路 Go 接线 + 根治 `?mode=proxy` 502 + O(1) 清单摘要缓存 & AI Agent 脱 `get_db` + 修复同集碰撞 `MediaQualityInfo.resolution_rank` 崩溃）
 
 > **数据库迁移**：**零新迁移**（保持单一 Alembic head **`20261211_v3000_merge_dl302_cas_tables`**，`SQLite` / `MySQL 8.0` 双库与 `Base.metadata` 零差异；OpenAPI 升级至 **`v3.2.2`** / **`533`** 条路径且与 `src/types/openapi.gen.ts` 100% 零漂移；全套 6 道后端静态/吞错/架构/错误码/跨模块/结构棘轮门禁 + `sync_public_oss --dry-run` `8/8` + Go 12/12 包 `-race` 与双架构交叉编译 + 前端 `vue-tsc`/Vitest/`vite build` 全绿；PWA `sw.js` 升级至 `cloudautostrm-shell-v3.2.2-r1`）。
