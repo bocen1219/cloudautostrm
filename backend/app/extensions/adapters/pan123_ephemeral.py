@@ -149,8 +149,16 @@ def _sign_ephemeral_edge_url(
     s3_key_flag: str,
     size: int,
     user_agent: str,
+    allow_dispatcher_redirect: bool = False,
 ) -> str:
-    """对秒传临时副本调用 Web download_info 并沿 auto_redirect=0 HTTP 210 解出最终边缘直链。"""
+    """对秒传临时副本调用 Web download_info 签链。
+
+    - 302 直连模式 (`allow_dispatcher_redirect=True`)：对 `vip-download-cdn.123295.com` 等调度链改写
+      `auto_redirect=0 -> auto_redirect=1` 直接下发，由观众播放器用自身 IP 就近调度 `cjjd19.com`
+      边缘节点，彻底避免 VPS 解 HTTP 210 签出跨 IP 边缘链引发的 Range/Seek 403 断播；
+    - 服务端中转模式 (`allow_dispatcher_redirect=False`)：保持 `auto_redirect=0` 走 HTTP 210 JSON
+      解出与服务端同源 IP 的 `cjjd19.com` 边缘直链。
+    """
     download_url = adapter._request_web_download_info(
         temp_fid,
         etag=etag,
@@ -159,9 +167,12 @@ def _sign_ephemeral_edge_url(
         size=size,
     )
     candidate_url = adapter._decode_123_download_params(download_url)
+    if allow_dispatcher_redirect and adapter._is_123_dispatcher_url(candidate_url):
+        return adapter._assert_safe_public_123_url(
+            adapter._rewrite_123_dispatcher_auto_redirect(candidate_url), "临时副本调度直链"
+        )
     if adapter._is_123_final_edge_url(candidate_url):
         return adapter._assert_safe_public_123_url(candidate_url, "边缘直链")
-    # 关键实证：不改写 auto_redirect=0，直接通过 _probe_123_download_url 走 HTTP 210 JSON 解出 cjjd19.com 边缘直链
     return adapter._probe_123_download_url(candidate_url, user_agent=user_agent)
 
 
@@ -171,6 +182,7 @@ def resolve_ephemeral_download_url(
     account_id: int,
     file_meta: dict[str, Any],
     user_agent: str = "",
+    allow_dispatcher_redirect: bool = False,
 ) -> tuple[str, str]:
     """为 123 文件零流量秒传临时副本并签出可播边缘直链（同文件 TTL 复用 + 异步延迟 GC）。"""
     etag = str(file_meta.get("etag") or file_meta.get("Etag") or "").strip()
@@ -203,6 +215,7 @@ def resolve_ephemeral_download_url(
                 s3_key_flag=str(cached_entry.get("s3_key_flag") or ""),
                 size=size,
                 user_agent=user_agent,
+                allow_dispatcher_redirect=bool(allow_dispatcher_redirect),
             )
             return edge_url, str(cached_entry["fid"])
         except Exception as exc:
@@ -242,6 +255,7 @@ def resolve_ephemeral_download_url(
         s3_key_flag=temp_s3_key_flag,
         size=size,
         user_agent=user_agent,
+        allow_dispatcher_redirect=bool(allow_dispatcher_redirect),
     )
 
     now_done = time.monotonic()
@@ -285,13 +299,20 @@ def maybe_resolve_ephemeral_before_direct(
     user_agent: str,
     prefer_ephemeral_replica: bool,
     ephemeral_play_mode: str,
+    allow_dispatcher_redirect: bool = False,
 ) -> str | None:
     eff_mode = str(ephemeral_play_mode or "auto_on_50006").strip().lower()
     if prefer_ephemeral_replica and account_id > 0:
         mark_50006_detected(account_id, fid_str)
     has_meta = bool(str(file_meta.get("etag") or file_meta.get("Etag") or "").strip() and int(file_meta.get("size") or file_meta.get("Size") or 0) > 0)
     if eff_mode != "off" and has_meta and (prefer_ephemeral_replica or eff_mode == "always" or has_recent_50006(account_id, fid_str)):
-        eph_url, _ = resolve_ephemeral_download_url(adapter, account_id=account_id, file_meta=file_meta, user_agent=user_agent)
+        eph_url, _ = resolve_ephemeral_download_url(
+            adapter,
+            account_id=account_id,
+            file_meta=file_meta,
+            user_agent=user_agent,
+            allow_dispatcher_redirect=bool(allow_dispatcher_redirect),
+        )
         return eph_url
     return None
 
@@ -305,12 +326,19 @@ def try_ephemeral_on_50006_error(
     file_meta: dict[str, Any],
     user_agent: str,
     ephemeral_play_mode: str,
+    allow_dispatcher_redirect: bool = False,
 ) -> str | None:
     eff_mode = str(ephemeral_play_mode or "auto_on_50006").strip().lower()
     has_meta = bool(str(file_meta.get("etag") or file_meta.get("Etag") or "").strip() and int(file_meta.get("size") or file_meta.get("Size") or 0) > 0)
     if eff_mode != "off" and has_meta and is_50006_risk_error_text(exc):
         mark_50006_detected(account_id, fid_str)
-        eph_url, _ = resolve_ephemeral_download_url(adapter, account_id=account_id, file_meta=file_meta, user_agent=user_agent)
+        eph_url, _ = resolve_ephemeral_download_url(
+            adapter,
+            account_id=account_id,
+            file_meta=file_meta,
+            user_agent=user_agent,
+            allow_dispatcher_redirect=bool(allow_dispatcher_redirect),
+        )
         return eph_url
     return None
 
@@ -324,6 +352,7 @@ def resolve_123_download_by_path(
     prefer_ephemeral_replica: bool = False,
     ephemeral_play_mode: str = "auto_on_50006",
     account_id: int = 0,
+    allow_dispatcher_redirect: bool = False,
 ) -> dict[str, Any]:
     """优先用 known_parent_fid 单层定位，未命中再逐级缓存定位 123 文件并取直链（支持 50006 临时副本）。"""
     if not adapter._has_openapi_credentials() and not adapter._ensure_login():
@@ -381,12 +410,23 @@ def resolve_123_download_by_path(
             prefer_ephemeral_replica=bool(prefer_ephemeral_replica),
             ephemeral_play_mode=ephemeral_play_mode,
             account_id=int(account_id or 0),
+            allow_dispatcher_redirect=bool(allow_dispatcher_redirect),
         )
     except TypeError:
         try:
-            url = adapter.get_download_url_by_fid(fid, user_agent=user_agent, file_meta=target_item)
+            url = adapter.get_download_url_by_fid(
+                fid,
+                user_agent=user_agent,
+                file_meta=target_item,
+                prefer_ephemeral_replica=bool(prefer_ephemeral_replica),
+                ephemeral_play_mode=ephemeral_play_mode,
+                account_id=int(account_id or 0),
+            )
         except TypeError:
-            url = adapter.get_download_url_by_fid(fid, user_agent=user_agent)
+            try:
+                url = adapter.get_download_url_by_fid(fid, user_agent=user_agent, file_meta=target_item)
+            except TypeError:
+                url = adapter.get_download_url_by_fid(fid, user_agent=user_agent)
     return {
         "fid": fid,
         "url": url,
@@ -422,24 +462,30 @@ def resolve_pan123_by_path(
     prefer_ephemeral_replica: bool,
     pan123_ephemeral_play_mode: str,
     account_id: int,
+    allow_dispatcher_redirect: bool = False,
 ) -> Any:
     p123_kw: dict[str, Any] = {
         "user_agent": user_agent,
         "prefer_ephemeral_replica": bool(prefer_ephemeral_replica),
         "ephemeral_play_mode": str(pan123_ephemeral_play_mode or "auto_on_50006"),
         "account_id": account_id,
+        "allow_dispatcher_redirect": bool(allow_dispatcher_redirect),
     }
     if known_parent_fid:
         p123_kw["known_parent_fid"] = known_parent_fid
     try:
         return adapter.resolve_download_by_path(cand, **p123_kw)
     except TypeError:
-        if known_parent_fid:
-            try:
-                return adapter.resolve_download_by_path(cand, user_agent=user_agent, known_parent_fid=known_parent_fid)
-            except TypeError:
-                return adapter.resolve_download_by_path(cand, user_agent=user_agent)
-        return adapter.resolve_download_by_path(cand, user_agent=user_agent)
+        p123_kw.pop("allow_dispatcher_redirect", None)
+        try:
+            return adapter.resolve_download_by_path(cand, **p123_kw)
+        except TypeError:
+            if known_parent_fid:
+                try:
+                    return adapter.resolve_download_by_path(cand, user_agent=user_agent, known_parent_fid=known_parent_fid)
+                except TypeError:
+                    return adapter.resolve_download_by_path(cand, user_agent=user_agent)
+            return adapter.resolve_download_by_path(cand, user_agent=user_agent)
 
 
 def gc_expired_ephemeral_files(
@@ -522,10 +568,11 @@ def _maybe_schedule_gc(adapter: Any, account_id: int, now_mono: float) -> None:
         from app.services.background_jobs import background_job_manager
 
         background_job_manager.submit(
-            f"pan123_ephemeral_gc:{aid}",
+            "pan123_ephemeral_gc",
             lambda _ctx: gc_expired_ephemeral_files(adapter, account_id=aid),
-            kind="maintenance",
-            title=f"123 临时播放副本清理 (account={aid})",
+            name=f"123 临时播放副本清理 (account={aid})",
+            dedup_key=f"pan123_ephemeral_gc:{aid}",
+            priority="low",
         )
     except Exception as exc:
         logger.debug("[123pan] schedule ephemeral GC skipped account_id=%s err=%s", aid, exc)

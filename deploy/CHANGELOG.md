@@ -5,6 +5,28 @@
 
 ---
 
+## [v3.2.4] - 2026-12-13（123 临时副本 302 `auto_redirect=1` 边缘解耦 + GC/双重秒传修复 + Go 数据面 `v2.61.3 → v3.2.x` 全量 1:1 迁移清盘 P0/P1/P2 一次性收口 + `:8097` 反代脱敏与前端 CIDR 精简）
+
+> **数据库迁移**：**零新迁移**（保持单一 Alembic head **`20261211_v3000_merge_dl302_cas_tables`**，`SQLite` / `MySQL 8.0` 双库与 `Base.metadata` 零差异；OpenAPI 升级至 **`v3.2.4`** / **`533`** 条路径且与 `src/types/openapi.gen.ts` 100% 零漂移；全套 7 道后端静态/吞错/架构/错误码/跨模块/换行/结构棘轮门禁 + `sync_public_oss --dry-run` `8/8` + Go 12/12 包 `-race` 与双架构交叉编译 + 前端 `vue-tsc`/`vite build` 全绿；PWA `sw.js` 升级至 `cloudautostrm-shell-v3.2.4-r1`）。
+>
+> 1. **`P0-123` · 根治 123 网盘 302 播放失败（跨 IP `cjjd19.com`）、临时副本 GC 崩溃与子号双重秒传**：
+>    - `pan123_ephemeral.py` + `pan123_adapter.py` + `resolve_pipeline.py`：302 直连模式下对临时副本返回的 `vip-download-cdn.123295.com?...&auto_redirect=0` 统一改写为 **`auto_redirect=1`** 直接下发，由观众播放器用自身 IP 就近调度专属 `cjjd19.com` 边缘节点（仅服务端中转模式在 VPS 侧解包 HTTP 210，同时加固 HTTP 210 即使无 `json` `Content-Type` 亦强制解包），彻底消除 302 拿到后拉流/Seek 被 123 边缘节点跨 IP 拒绝的断播问题；
+>    - 修复 `pan123_ephemeral.py::_maybe_schedule_gc` 误传非法参数 `kind="maintenance"` 给 `BackgroundJobManager.submit()` 导致 `/_cloudautostrm_play_tmp` 长期不回收的缺陷；
+>    - 子号 JIT 刚物化的 `/_cas_cache/` 副本在 `always` 模式下免去二次重复秒传（自动降级 `auto_on_50006`），写 API 频次与冷启耗时减半。
+> 2. **`P0-XFF` · 恢复 Go 播放三入口局域网 Lucky / Nginx / Docker 网桥 `X-Forwarded-For` / `X-Forwarded-Proto` 识别**：
+>    - `RuntimeSnapshot` 新增 `trusted_proxies_explicit` 与 `PlaybackTrustedProxies()`（未显式设 `TRUSTED_PROXIES` 时播放面 `/dl2/`、`:8097`、`/dav/` 信任 `TrustedProxies ∪ IntranetCIDRs`，公网直连与登录防爆破/PROXY v2 仍严守 `TrustedProxies`），并补齐 `intranet_cidrs` 兜底第 7 段 `fe80::/10`；彻底修复经 Lucky/Docker 接入的外网观众被误判内网导致 123 `wan_proxy`、夸克内外网分流、外网片头预取与 `sticky_ip` 失效的连锁回归。
+> 3. **`P0-REVPROXY` · `:8097` 透明反代全面对齐 `v2.61.3` 并彻底补齐链接隐藏与状态徽标**：
+>    - `revproxy/handler.go` 补齐 `PlaybackInfo` 改写强制 `SupportsDirectPlay=false` & `SupportsDirectStream=true`、接入 123 50006 `RefreshEphemeralSpec`、`SingleFlight` 并发合并、冷 `pbCache` 未命中自动回查 Emby `/Items?Ids=...&Fields=Path,MediaSources`、HTTPS 客户端 → `http://` CDN Mixed Content 自动中转、`Sec-Fetch` 浏览器识别、302 CORS、`/Items/{id}/stream` 与 `/Items/{id}/Download` 302 劫持、非引号 `Token=`/`DeviceId=` 解析、HTTP/WS `X-Real-IP`/`X-Forwarded-For`/`Cookie` 透传、hop-by-hop 清洗、`generic` 纯透传模式分流；
+>    - 全面强化链接/路径脱敏：覆盖 `/Shows/{id}/Seasons`、`/Similar`、`/SpecialFeatures`、`/Intros`、`/LocalTrailers`、`/Sessions`（含嵌套 `NowPlayingItem`）、`/Playlists/{id}/Items`、`/Search/Hints` 与 `PlaybackInfo` 不可读 `.strm` 兜底，同步隐藏 `/dl2/` 凭据、内网 UNC IP、非 `/dl2/` 内网 URL 与本地 `.strm` 宿主机挂载前缀；`revproxy/manager.go::Status()` 补全 `rewrite_playback_info` 与 `port` 字段修复前端 `· PlaybackInfo` 徽标不显示问题。
+> 4. **`P0-WEBDAV` · Go WebDAV `/dav/` 恢复虚拟视频名、单次批量查大小与 0 云盘 API `HEAD`**：
+>    - `PROPFIND` 隐藏 `.strm` 后缀映射为虚拟视频名（如 `Movie.mkv`）并附带 `ETag`/`Content-Type`，过滤 `_artifacts-backup-*`/`_回收`/`_cloudautostrm_play_tmp`，支持单文件虚拟名 `Depth=0` 与 `Depth: infinity` 收口，并经新增 `POST /uds/v1/webdav/batch-sizes` 将目录 N+1 UDS 风暴收敛为 1 次批量 SQL；虚拟视频 `HEAD` 直接返回缓存元数据（0 次网盘 API）；环路探针 XML 输出严格转义。
+> 5. **`P0-STREAM` · 修复 Go 流代 `Range: bytes=-N` 后缀区间数据错乱、`HEAD` 回退与网关/传输层补齐**：
+>    - `stream/proxy.go` 与 `rolling.go` 正确识别 RFC 9110 后缀区间 `Range: bytes=-N`（禁止片头缓存与滚动窗口误返回字节 0 片头数据）；补齐上游拒 `HEAD` 自动回退 `GET Range: bytes=0-0`、`If-Range` 透传、Case-3 片头拼接 50006 `RefreshEphemeralSpec`、`spec.ContentType` 兜底与 `DL2_PROXY_WINDOW_MB` 环境变量；
+>    - `uds_control_service.py` 恢复播放后 `schedule_next_episode_prewarm` 下一集自动预热，并在 `/dl2/` 恢复 `?edge_ticket=` 回源票据验签与 `?mode=302` 归一化；`transport/pool.go` 恢复容器 `HTTP_PROXY`/`HTTPS_PROXY` 环境变量与 `socks5h://` 远程 DNS 解析；`gateway.go` 放宽大配置/文件管理/AI 路由请求体上限与写超时并输出 `X-DL2-Mode`/`X-DL2-Drive` 观测头；`main.go` 统一快照 Push/Pull 回调并加版本号单调防回滚；
+>    - 前端精简 `Dl302ReverseProxyPanel.vue`：移除右侧冗余「全局设置 / 内网网段 (CIDR)」大卡片与重复保存按钮（后端继续内置 7 段标准局域网段并兼容存量自定义值），以单列清爽展示并折叠收纳 Lucky 速查。
+
+---
+
 ## [v3.2.3] - 2026-12-13（Go 数据面 SSRF Fake-IP 放行对齐、流代 502 可观测日志与快败、夸克/UC 内外网 `LinkCache` 隔离与云端转码 MP4 豁免 + 移动 139 `.iso.cas` 真实云盘文件兼容热修）
 
 > **数据库迁移**：**零新迁移**（保持单一 Alembic head **`20261211_v3000_merge_dl302_cas_tables`**，`SQLite` / `MySQL 8.0` 双库与 `Base.metadata` 零差异；OpenAPI 升级至 **`v3.2.3`** / **`533`** 条路径且与 `src/types/openapi.gen.ts` 100% 零漂移；全套 7 道后端静态/吞错/架构/错误码/跨模块/换行/结构棘轮门禁 + `sync_public_oss --dry-run` `8/8` + Go 12/12 包 `-race` 与双架构交叉编译 + 前端构建全绿；PWA `sw.js` 升级至 `cloudautostrm-shell-v3.2.3-r1`）。

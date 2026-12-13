@@ -1661,7 +1661,7 @@ class Pan123Adapter(BaseCloudDriveAdapter):
                     ct_low = ct.lower()
                     cr = str(resp_headers.get("Content-Range") or resp_headers.get("content-range") or "").strip().lower()
                     is_text_like = any(tok in ct_low for tok in ("json", "html", "text", "xml"))
-                    if status_code == 206 or cr.startswith("bytes ") or not is_text_like:
+                    if status_code != 210 and (status_code == 206 or cr.startswith("bytes ") or not is_text_like):
                         return current_url
 
                     raw_text = _read_bounded_bytes(probe_resp, 65536).decode("utf-8", errors="ignore").strip()
@@ -1761,8 +1761,9 @@ class Pan123Adapter(BaseCloudDriveAdapter):
         prefer_ephemeral_replica: bool = False,
         ephemeral_play_mode: str = "auto_on_50006",
         account_id: int = 0,
+        allow_dispatcher_redirect: bool = False,
     ) -> str:
-        """v2.30.0 / v2.47.0 / v2.61.2 / v3.2.1: 获取 123 云盘直链（支持 403/50006 零流量秒传临时副本绕过）。"""
+        """v2.30.0 / v2.47.0 / v2.61.2 / v3.2.1 / v3.2.4: 获取 123 云盘直链（支持 403/50006 零流量秒传临时副本绕过与 302 调度链直出）。"""
         from app.extensions.adapters.pan123_ephemeral import (
             is_non_fallback_123_err,
             maybe_resolve_ephemeral_before_direct,
@@ -1786,6 +1787,7 @@ class Pan123Adapter(BaseCloudDriveAdapter):
             user_agent=user_agent,
             prefer_ephemeral_replica=prefer_ephemeral_replica,
             ephemeral_play_mode=ephemeral_play_mode,
+            allow_dispatcher_redirect=allow_dispatcher_redirect,
         )
         if pre_eph:
             return pre_eph
@@ -1803,7 +1805,7 @@ class Pan123Adapter(BaseCloudDriveAdapter):
             except Exception as exc:
                 if "地址安全校验失败" in str(exc):
                     raise
-                eph_open = try_ephemeral_on_50006_error(self, exc, account_id=account_id, fid_str=fid_str, file_meta=meta, user_agent=user_agent, ephemeral_play_mode=ephemeral_play_mode)
+                eph_open = try_ephemeral_on_50006_error(self, exc, account_id=account_id, fid_str=fid_str, file_meta=meta, user_agent=user_agent, ephemeral_play_mode=ephemeral_play_mode, allow_dispatcher_redirect=allow_dispatcher_redirect)
                 if eph_open:
                     return eph_open
                 if is_non_fallback_123_err(str(exc)):
@@ -1828,7 +1830,7 @@ class Pan123Adapter(BaseCloudDriveAdapter):
         try:
             return self._probe_123_download_url(candidate_url, user_agent=user_agent)
         except Exception as exc:
-            eph_web = try_ephemeral_on_50006_error(self, exc, account_id=account_id, fid_str=fid_str, file_meta=meta, user_agent=user_agent, ephemeral_play_mode=ephemeral_play_mode)
+            eph_web = try_ephemeral_on_50006_error(self, exc, account_id=account_id, fid_str=fid_str, file_meta=meta, user_agent=user_agent, ephemeral_play_mode=ephemeral_play_mode, allow_dispatcher_redirect=allow_dispatcher_redirect)
             if eph_web:
                 return eph_web
             raise
@@ -1898,8 +1900,9 @@ class Pan123Adapter(BaseCloudDriveAdapter):
         prefer_ephemeral_replica: bool = False,
         ephemeral_play_mode: str = "auto_on_50006",
         account_id: int = 0,
+        allow_dispatcher_redirect: bool = False,
     ) -> Dict[str, Any]:
-        """v2.30.0 / v2.61.3 / v3.2.1: 委托 pan123_ephemeral.resolve_123_download_by_path 执行路径定位与直链/50006 副本解析。"""
+        """v2.30.0 / v2.61.3 / v3.2.1 / v3.2.4: 委托 pan123_ephemeral.resolve_123_download_by_path 执行路径定位与直链/50006 副本解析。"""
         from app.extensions.adapters.pan123_ephemeral import resolve_123_download_by_path
 
         return resolve_123_download_by_path(
@@ -1910,6 +1913,7 @@ class Pan123Adapter(BaseCloudDriveAdapter):
             prefer_ephemeral_replica=prefer_ephemeral_replica,
             ephemeral_play_mode=ephemeral_play_mode,
             account_id=account_id,
+            allow_dispatcher_redirect=allow_dispatcher_redirect,
         )
 
     def _mkdir_under(self, parent_fid: int, name: str) -> Dict:

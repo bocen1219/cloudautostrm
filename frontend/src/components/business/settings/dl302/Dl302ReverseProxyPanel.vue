@@ -3,7 +3,7 @@ import { onMounted, ref } from 'vue'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { SettingCard } from '@/components/ui/setting-card'
-import { Save, Server, Globe, Plus, Trash2, BookOpen, RefreshCw } from 'lucide-vue-next'
+import { Save, Server, Plus, Trash2, BookOpen, RefreshCw } from 'lucide-vue-next'
 import { fetchMediaTargets } from '@/api/mediaTargets'
 import type { MediaTargetItem } from '@/types/mediaTargets'
 import { useDl302Context } from './useDl302State'
@@ -14,7 +14,6 @@ const {
   configLoaded,
   policySubTab,
   activeTab,
-  form,
   savingProxy,
   PROXY_TYPE_OPTIONS,
   proxyTargets,
@@ -127,7 +126,7 @@ onMounted(() => {
       </div>
     </div>
 
-    <div class="xl:col-span-7">
+    <div class="xl:col-span-12">
     <!-- 多目标反代列表 -->
     <SettingCard
       title="8097 播放器透明反代"
@@ -262,39 +261,18 @@ onMounted(() => {
         </select>
       </div>
       <p class="text-xs text-[hsl(var(--muted-foreground))]">
-        类型说明：Emby/Jellyfin＝自动改写 PlaybackInfo + 流接口 302 劫持 + WebSocket 透传（自动识别 Lucky/Nginx 的 <code class="rounded bg-[hsl(var(--muted))] px-1">X-Forwarded-For</code> 真实客户端 IP，并内置浏览器 Web 端 CORS / Mixed Content 单跳兜底）；飞牛影视＝响应改写模式；通用透传＝纯代理无干预。
+        类型说明：Emby/Jellyfin＝自动改写 PlaybackInfo + 流接口 302 劫持 + WebSocket 透传（已内置全部标准局域网段，自动识别 Lucky / Nginx / Docker 网桥的 <code class="rounded bg-[hsl(var(--muted))] px-1">X-Forwarded-For</code> 真实客户端 IP，并内置浏览器 Web 端 CORS / Mixed Content 单跳兜底）；飞牛影视＝响应改写模式；通用透传＝纯代理无干预。
       </p>
-      <template #footer>
-        <Button size="sm" :disabled="!canWrite || !configLoaded || savingProxy" @click="saveProxy">
-          <Save class="mr-1 h-4 w-4" />
-          {{ savingProxy ? '保存中...' : '保存反代设置' }}
-        </Button>
-      </template>
-    </SettingCard>
-    </div>
-
-    <div class="xl:col-span-5 space-y-5">
-    <!-- 全局配置（内网CIDR等） -->
-    <SettingCard title="全局设置" description="所有反代目标共享的全局配置" :icon="Globe">
-      <div>
-        <label class="mb-1.5 block text-sm font-medium text-[hsl(var(--foreground))]">内网网段 (CIDR)</label>
-        <textarea
-          v-model="form.intranet_cidrs_text"
-          rows="6"
-          :disabled="!canWrite"
-          placeholder="10.0.0.0/8&#10;172.16.0.0/12&#10;192.168.0.0/16&#10;127.0.0.0/8&#10;::1/128"
-          class="w-full rounded-md border border-[hsl(var(--input))] bg-[hsl(var(--background))] px-3 py-2 font-mono text-sm text-[hsl(var(--foreground))] placeholder:text-[hsl(var(--muted-foreground))] focus:outline-none focus:ring-2 focus:ring-[hsl(var(--ring))] disabled:opacity-50"
-        />
-        <p class="mt-1 text-xs text-[hsl(var(--muted-foreground))]">
-          每行一个网段。经 Lucky / Nginx 反代进入的请求会自动读取 <code class="rounded bg-[hsl(var(--muted))] px-1">X-Forwarded-For</code> 真实客户端 IP，用于 123 / 夸克等内外网直连与画质分流判断。
-        </p>
-      </div>
-      <div class="mt-3 rounded-lg border border-[hsl(var(--border)/0.75)] bg-[hsl(var(--muted)/0.35)] p-3 text-xs leading-relaxed text-[hsl(var(--muted-foreground))] space-y-1">
-        <div class="font-medium text-[hsl(var(--foreground))]">Lucky / 外网对接速查（保持 .strm 内网 IP 不改）</div>
-        <div>1. 默认 <code class="rounded bg-[hsl(var(--background))] px-1">REVERSE_PROXY_302_ENABLED=auto</code>（配目标即自动热启）；若使用 Docker bridge，请确认已映射 <code class="rounded bg-[hsl(var(--background))] px-1">8097:8097</code>；</div>
-        <div>2. 左侧添加 Emby/Jellyfin 目标：目标填原生地址（如 <code class="rounded bg-[hsl(var(--background))] px-1">http://192.168.1.100:8096</code>）、监听填 <code class="rounded bg-[hsl(var(--background))] px-1">:8097</code>、勾选「改写 PlaybackInfo」即可内外网统一 302 直连；</div>
-        <div>3. Lucky 把外网 Emby 域名后端从 <code class="rounded bg-[hsl(var(--background))] px-1">:8096</code> 改指到 <code class="rounded bg-[hsl(var(--background))] px-1">http://NAS_IP:8097</code>（保留默认透传 X-Forwarded-For）。</div>
-      </div>
+      <details class="rounded-lg border border-[hsl(var(--border)/0.75)] bg-[hsl(var(--muted)/0.3)] px-3 py-2 text-xs text-[hsl(var(--muted-foreground))]">
+        <summary class="cursor-pointer select-none font-medium text-[hsl(var(--foreground))]">
+          Lucky / 外网对接速查（保持 .strm 内网 IP 不改，点击展开）
+        </summary>
+        <div class="mt-2 space-y-1 leading-relaxed">
+          <div>1. 默认 <code class="rounded bg-[hsl(var(--background))] px-1">REVERSE_PROXY_302_ENABLED=auto</code>（配目标即自动热启）；若使用 Docker bridge，请确认已映射 <code class="rounded bg-[hsl(var(--background))] px-1">8097:8097</code>；</div>
+          <div>2. 添加 Emby/Jellyfin 目标：目标填原生地址（如 <code class="rounded bg-[hsl(var(--background))] px-1">http://192.168.1.100:8096</code>）、监听填 <code class="rounded bg-[hsl(var(--background))] px-1">:8097</code>、勾选「改写 PlaybackInfo」即可内外网统一 302 直连；</div>
+          <div>3. Lucky 把外网 Emby 域名后端从 <code class="rounded bg-[hsl(var(--background))] px-1">:8096</code> 改指到 <code class="rounded bg-[hsl(var(--background))] px-1">http://NAS_IP:8097</code>（保留默认透传 X-Forwarded-For，无需手动填写内网网段）。</div>
+        </div>
+      </details>
       <template #footer>
         <Button size="sm" :disabled="!canWrite || !configLoaded || savingProxy" @click="saveProxy">
           <Save class="mr-1 h-4 w-4" />
