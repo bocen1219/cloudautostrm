@@ -806,6 +806,16 @@ def evict_drive_playback_cache(drive_type: str, *, push_snapshot: bool = True) -
         logger.debug("core_client evict_drive_playback_cache(%s) skipped: %s", drive_type, exc)
         return {"ok": False, "mode": "inprocess", "error": str(exc)}
 
+def push_runtime_snapshot_best_effort(*, db: Any = None) -> dict[str, Any] | None:
+    if not is_local_core_available():
+        return None
+    try:
+        from app.services.uds_control_service import push_dataplane_snapshot
+        return push_dataplane_snapshot(db=db)
+    except Exception as exc:
+        logger.debug("core_client push_runtime_snapshot_best_effort skipped: %s", exc)
+        return None
+
 def clear_local_stream_ram_cache() -> int:
     if not is_local_core_available():
         return 0
@@ -822,7 +832,6 @@ def clear_local_head_disk_cache() -> dict[str, Any]:
     from app.services.uds_control_service import clear_local_head_cache_dir
     return dict(clear_local_head_cache_dir() or {})
 
-
 def clear_stream_cache() -> dict[str, Any]:
     """清理播放片头与内存范围缓存（external 走 sync，inprocess 清本地，absent 抛 503）。"""
     mode = get_core_mode()
@@ -832,28 +841,17 @@ def clear_stream_cache() -> dict[str, Any]:
         res = notify_core_sync(clear_head_cache=True, return_detail=True)
         if isinstance(res, dict) and res.get("ok") and isinstance(res.get("head_cache_cleared"), dict):
             hc = dict(res["head_cache_cleared"])
-            return {
-                "ok": True,
-                "removed_files": int(hc.get("removed_files") or 0),
-                "freed_bytes": int(hc.get("freed_bytes") or 0),
-                "ram_cleared": int(hc.get("ram_cleared") or 0),
-                "scope": "playback_process",
-            }
+            return {"ok": True, "removed_files": int(hc.get("removed_files") or 0), "freed_bytes": int(hc.get("freed_bytes") or 0), "ram_cleared": int(hc.get("ram_cleared") or 0), "scope": "playback_process"}
         raw_err = str(res.get("error") or "playback_process_unreachable") if isinstance(res, dict) else "playback_process_unreachable"
-        raise ApiError(
-            code="CORE_ENGINE_UNAVAILABLE",
-            message=f"播放片头缓存清理失败：{raw_err[:120]}",
-            http_status=503,
-        )
-    ram_cleared = clear_local_stream_ram_cache()
-    disk_res = clear_local_head_disk_cache()
-    return {
-        "ok": True,
-        "removed_files": int(disk_res.get("removed_files") or 0),
-        "freed_bytes": int(disk_res.get("freed_bytes") or 0),
-        "ram_cleared": ram_cleared,
-        "scope": "local",
-    }
+        raise ApiError(code="CORE_ENGINE_UNAVAILABLE", message=f"播放片头缓存清理失败：{raw_err[:120]}", http_status=503)
+    from app.services.uds_control_service import clear_dataplane_head_cache
+    dp_res = clear_dataplane_head_cache() or {}
+    removed_files, freed_bytes, ram_cleared = int(dp_res.get("removed_files") or 0), int(dp_res.get("freed_bytes") or 0), int(dp_res.get("ram_cleared") or 0)
+    if str(dp_res.get("scope") or "") != "local_disk":
+        extra = clear_local_head_disk_cache()
+        removed_files += int(extra.get("removed_files") or 0)
+        freed_bytes += int(extra.get("freed_bytes") or 0)
+    return {"ok": True, "removed_files": removed_files, "freed_bytes": freed_bytes, "ram_cleared": ram_cleared, "scope": str(dp_res.get("scope") or "local")}
 
 
 def _cas_engine_fallback_stats(*, state: str, error: str) -> dict[str, Any]:

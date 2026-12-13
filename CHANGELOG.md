@@ -5,6 +5,18 @@
 
 ---
 
+## [v3.2.5] - 2026-12-13（Codex L7 异构复审 5 项 P0 + 核心 P1 极速止血：Range 200 零截断、快照重启恢复与 30s 防误清缓存、`:8097` 多源/子路径/转码/旧配置对齐、WebDAV CAS 真 302 备源优先与双扩展名/去重/大目录修复、反代探针防假绿）
+
+> **数据库迁移**：**零新迁移**（保持单一 Alembic head **`20261211_v3000_merge_dl302_cas_tables`**，`SQLite` / `MySQL 8.0` 双库与 `Base.metadata` 零差异；OpenAPI 升级至 **`v3.2.5`** / **`533`** 条路径且与 `src/types/openapi.gen.ts` 100% 零漂移；全套 7 道后端静态/吞错/架构/错误码/跨模块/换行/结构棘轮门禁 + `sync_public_oss --dry-run` `8/8` + Go 12/12 包 `-race` 与双架构交叉编译 + 前端 `vue-tsc`/`vite build`/Vitest 全绿；PWA `sw.js` 升级至 `cloudautostrm-shell-v3.2.5-r1`）。
+>
+> 1. **`P0-01` · 有界小 Range 遇上游返回 `200 OK` 零截断**：`stream/proxy.go` 仅对合法 `206 Partial Content` + `Content-Range` 响应走 8 MiB 有界缓冲，遇忽略 Range 返回 `200` 完整文件的上游直接将已预读前缀与剩余流完整透传至 EOF，彻底杜绝静默截断在 8 MiB。
+> 2. **`P0-02` + `P1-21/22` · 双面快照重启恢复、零误清缓存与 Push/Pull 串行化**：`uds_control_service.py` 与 `config/snapshot.go` 新增 `boot_id` 与配置内容 `config_hash`（配置未变时 `version` 与 `config_hash` 保持不变），Go 侧 `SnapshotStore.Set()` 仅在同一 `boot_id` 内拒旧版本（Python 独立重启后立即接受新快照）并返回真实 `(applied, changed)`；`main.go` 为 `applySnapshot` 加互斥锁消除 Push/Pull 竞态，且仅在真实配置变化时才清反代 4 小时 `pbCache` 与 WebDAV 鉴权缓存。
+> 3. **`P0-03/04` + `P1-14/15/16/20` · `:8097` 多版本主源、子路径前缀、转码保留与旧 JSON 对齐**：`revproxy/handler.go` 恢复明确主源缓存键并在冷缓存显式指定 `MediaSourceId` 不可接管时直接透传原媒体服务器（不回落错源）；统一 `joinTargetPath` 保留反代目标 Base URL 子路径（HTTP/PlaybackInfo/Item/WebSocket 全覆盖）；恢复 `TranscodingUrl` 转码保留判定、`DirectStreamUrl` 前缀/`PlaySessionId`/容器后缀修正与 `IsRemote=false`/`Protocol=File`；入口统一计算局域网直通同步作用于 PlaybackInfo 与播放流；`uds_control_service.py` 复用 `parse_proxy_targets_json()` 恢复对旧 `url`/`listen_port`/字符串布尔与字符串 CIDR 的兼容解析。
+> 4. **`P0-05` + `P1-24/25a-d` · WebDAV 代理盘 CAS 真 302 备源优先、即时热推与四项核心兼容修复**：WebDAV 解析携带 `for_webdav=true`（并在 Go `LinkCache` 隔离防串味），控制面对代理盘优先枚举健康 CAS 真 302 备源；WebDAV 全局配置与子账号增删改提交后立即热推 Go 快照；Go WebDAV 修复双扩展名（`电影.mkv.strm` 不再变成 `电影.mkv.mkv`）、本地/虚拟同名去重、`BatchWebDAVSizes` 按 500 条分批查询突破千项限制、以及未知体积统一返回 `0`（不再错报 `.strm` 几十字节）。
+> 5. **`P1-25g/h/l/m` · 运维探针、清盘统计与长流超时收口**：`revproxy/manager.go::Status()` 与 `health_probes.py` 上报 `configured_count`/`active_count`/`failed_targets`，彻底消除反代全端口绑定失败时健康探针假绿；`core_client.py::clear_stream_cache()` 保留 Go 数据面返回的真实清理文件数与释放字节数；`gateway.go` 修正 `/api/tasks/.../run/stream` 与 `/api/sync-tasks/.../stream` SSE 路径识别并放宽 `/api/dl302/reconcile/export` 写超时。
+
+---
+
 ## [v3.2.4] - 2026-12-13（123 临时副本 302 `auto_redirect=1` 边缘解耦 + GC/双重秒传修复 + Go 数据面 `v2.61.3 → v3.2.x` 全量 1:1 迁移清盘 P0/P1/P2 一次性收口 + `:8097` 反代脱敏与前端 CIDR 精简）
 
 > **数据库迁移**：**零新迁移**（保持单一 Alembic head **`20261211_v3000_merge_dl302_cas_tables`**，`SQLite` / `MySQL 8.0` 双库与 `Base.metadata` 零差异；OpenAPI 升级至 **`v3.2.4`** / **`533`** 条路径且与 `src/types/openapi.gen.ts` 100% 零漂移；全套 7 道后端静态/吞错/架构/错误码/跨模块/换行/结构棘轮门禁 + `sync_public_oss --dry-run` `8/8` + Go 12/12 包 `-race` 与双架构交叉编译 + 前端 `vue-tsc`/`vite build` 全绿；PWA `sw.js` 升级至 `cloudautostrm-shell-v3.2.4-r1`）。

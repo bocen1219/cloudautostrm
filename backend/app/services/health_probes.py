@@ -72,18 +72,27 @@ def _probe_dl302_engine() -> dict[str, Any]:
                     if str(pb_probe.get("mode") or "") == "go_dataplane"
                     else "单控制面（未配 Go 数据面地址）"
                 )
-            rp_enabled = bool(rp_status.get("enabled"))
             rp_listeners = rp_status.get("listeners") or []
             rp_listening_cnt = sum(1 for item in rp_listeners if bool(item.get("listening")))
+            rp_failed_targets = rp_status.get("failed_targets") if isinstance(rp_status.get("failed_targets"), list) else []
+            rp_configured_cnt = int(rp_status.get("configured_count") or 0)
+            rp_active_cnt = int(rp_status.get("active_count") if rp_status.get("active_count") is not None else rp_listening_cnt)
+            rp_expected_cnt = max(rp_configured_cnt, len(rp_listeners) + len(rp_failed_targets))
+            rp_enabled = bool(rp_status.get("enabled")) or rp_configured_cnt > 0 or bool(rp_failed_targets)
             rp_err = str(rp_status.get("last_error") or "").strip()
+            if not rp_err and rp_failed_targets:
+                first_fail = rp_failed_targets[0] if isinstance(rp_failed_targets[0], dict) else {}
+                rp_err = str(first_fail.get("error") or first_fail.get("listen_addr") or "bind_failed").strip()
             rp_ok = (not rp_enabled) or (
-                (not rp_err) and (len(rp_listeners) == 0 or rp_listening_cnt == len(rp_listeners))
+                (not rp_err)
+                and (not rp_failed_targets)
+                and (rp_expected_cnt == 0 or rp_active_cnt >= rp_expected_cnt)
             )
             if rp_enabled:
                 rp_note = (
-                    f"可选反代异常（监听 {rp_listening_cnt}/{len(rp_listeners)} 端口：{rp_err[:80]}）"
-                    if rp_err
-                    else f"可选反代监听 {rp_listening_cnt}/{len(rp_listeners)} 端口"
+                    f"可选反代异常（监听 {rp_active_cnt}/{rp_expected_cnt} 端口：{rp_err[:80]}）"
+                    if not rp_ok
+                    else f"可选反代监听 {rp_active_cnt}/{rp_expected_cnt or len(rp_listeners)} 端口"
                 )
             else:
                 rp_note = "可选反代关闭"
