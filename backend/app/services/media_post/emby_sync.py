@@ -242,8 +242,55 @@ def delete_emby_items_for_strm_paths(
     if not mapped_strms:
         return empty
 
-    plugin = Emby(url=str(url).strip(), token=str(token).strip(), probe=False)
-    del_res = plugin.delete_items_by_paths(mapped_strms)
+    # Emby DELETE /Items/{id} 在 .strm 的父目录已被 STRM 空目录清理删掉时会报
+    # 「Could not find a part of the path」而删不掉库条目；临时补回缺失的父目录，
+    # 删除成功后再把临时目录清掉（仅限 strm_root_dir 沙箱内）。
+    created_dirs: list[Any] = []
+    try:
+        from pathlib import Path
+
+        from app.core.net_safety import is_path_within
+
+        root_txt = str(strm_root_dir or "").strip()
+        if root_txt:
+            root_p = Path(root_txt)
+            for raw_p in deleted_strm_paths:
+                n = str(raw_p or "").strip().replace("\\", "/")
+                if not n:
+                    continue
+                if n.startswith("/"):
+                    cand = Path(n)
+                else:
+                    cand = root_p / n.lstrip("/")
+                parent = cand.parent
+                try:
+                    if not (parent == root_p or is_path_within(parent, root_p, strict_child=True)):
+                        continue
+                except Exception:
+                    continue
+                missing: list[Any] = []
+                cur = parent
+                while cur != root_p and not cur.exists() and is_path_within(cur, root_p, strict_child=True):
+                    missing.append(cur)
+                    cur = cur.parent
+                for d in reversed(missing):
+                    try:
+                        d.mkdir()
+                        created_dirs.append(d)
+                    except OSError:
+                        pass
+    except Exception as prep_exc:
+        logger.debug("prepare missing strm parent dirs skipped: %s", prep_exc)
+
+    try:
+        plugin = Emby(url=str(url).strip(), token=str(token).strip(), probe=False)
+        del_res = plugin.delete_items_by_paths(mapped_strms)
+    finally:
+        for d in reversed(created_dirs):
+            try:
+                d.rmdir()
+            except OSError:
+                pass
     return {
         "attempted": len(mapped_strms),
         **del_res,
