@@ -1,0 +1,7 @@
+{
+  "schema": 2,
+  "domain": "cas-endpoints-v2",
+  "kid": "prod-2026-k1",
+  "payload_b64": "eyJsaWNlbnNlX3NlcnZlcl91cmxzIjpbImh0dHBzOi8vbGljZW5zZS5oZmNoZmMudG9wIl0sInNjaGVtYSI6MiwidXBkYXRlZF9hdCI6IjIwMjYtMTItMTZUMTM6MTQ6MDdaIiwidmVyc2lvbiI6IjEuMC4wIn0",
+  "sig": "bgVveIJxt3FZdsJ4_hYy0utzCQtzIz6ZnI7ejvoPSIqh9SU-2w_BV0SQAkDIGu7H3T7stu37NsNJVTUxF7CnDg"
+}
