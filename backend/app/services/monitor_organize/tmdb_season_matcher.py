@@ -423,6 +423,17 @@ def _score_candidate(
         else:
             score -= 0.22
 
+    # 6.5 强组合信号：日期精确 + 期号一致 + 分部一致 + 正片关键词，
+    # 即使文件名里的副标题与 TMDB 标题不同（如发布组写的看点标题），也应认定为该正片集。
+    if (
+        sig.air_date is not None and ep.air_date is not None and sig.air_date == ep.air_date
+        and sig.period_no is not None and ep.period_no == sig.period_no
+        and bool(sig.part) and bool(ep.part) and sig.part == ep.part
+        and sig.is_regular_hint and ep.season_number > 0
+    ):
+        score += 0.10
+        reasons.append("日期+期号+分部强信号加成")
+
     clamped = max(0.0, min(1.0, round(score, 4)))
     return clamped, reasons
 
