@@ -358,6 +358,16 @@ class Dl302SyncExecutor:
                     self._trigger_post_sync_lsdir_refresh(target=target, items=native_items, log=log)
                 except Exception as exc:
                     log.line(f"WARN: ls_dir 缓存刷新触发失败 err={str(exc).strip() or type(exc).__name__}")
+                try:
+                    self._trigger_post_delete_source_refresh(
+                        source=source,
+                        target=target,
+                        items=native_items,
+                        log=log,
+                        task_mode=str(getattr(task, "mode", "one_way") or "one_way"),
+                    )
+                except Exception as exc:
+                    log.line(f"WARN: 删源后源账号刷新触发失败 err={str(exc).strip() or type(exc).__name__}")
                 execution.finished_at = datetime.now(timezone.utc).replace(tzinfo=None)
                 execution.stage = log.stage
                 native_stats["log_version"] = int(log.version)
@@ -401,6 +411,10 @@ class Dl302SyncExecutor:
                 self._sync_file_rows(int(execution.id), aborted_items, active_only=False)
                 self._mark_inflight_rows_aborted(int(execution.id))
                 self._trigger_post_sync_lsdir_refresh(target=target, items=aborted_items, log=log)
+                self._trigger_post_delete_source_refresh(
+                    source=source, target=target, items=aborted_items, log=log,
+                    task_mode=str(getattr(task, "mode", "one_way") or "one_way"),
+                )
             except Exception as abort_refresh_exc:
                 logger.debug("aborted sync post-refresh skipped err=%s", abort_refresh_exc)
             final_abort_stats = dict(last_stats)
@@ -429,6 +443,10 @@ class Dl302SyncExecutor:
                 self._sync_file_rows(int(execution.id), err_items, active_only=False)
                 self._mark_inflight_rows_failed(int(execution.id), message)
                 self._trigger_post_sync_lsdir_refresh(target=target, items=err_items, log=log)
+                self._trigger_post_delete_source_refresh(
+                    source=source, target=target, items=err_items, log=log,
+                    task_mode=str(getattr(task, "mode", "one_way") or "one_way"),
+                )
             except Exception as err_refresh_exc:
                 logger.debug("failed sync post-refresh skipped err=%s", err_refresh_exc)
             final_err_stats = dict(last_stats)
@@ -1280,6 +1298,15 @@ class Dl302SyncExecutor:
         copied_file_paths: list[str],
         log: ExecutionLog,
         allow_in_pytest: bool = False,
+        trigger: str = "sync_executor",
+        want_strm: bool = True,
+        want_sidecar: bool = True,
+        want_nfo: bool = True,
+        want_media_refresh: bool = True,
+        want_mediainfo_preprobe: bool = True,
+        want_cas: bool = True,
+        want_prewarm: bool = True,
+        changed_dirs: list[str] | None = None,
     ) -> dict[str, Any]:
         """将跨盘同步落盘变更统一汇入 PostIngestPipeline（STRM → 伴随 → NFO → Emby/Jellyfin 刷库 → CAS → Prewarm）。"""
         if os.getenv("PYTEST_CURRENT_TEST") and not allow_in_pytest:
@@ -1292,13 +1319,15 @@ class Dl302SyncExecutor:
                     account_id=int(account_id),
                     storage_kind="cloud",
                     changed_paths=list(mutated_paths or []),
-                    trigger="sync_executor",
-                    want_strm=True,
-                    want_sidecar=True,
-                    want_nfo=True,
-                    want_media_refresh=True,
-                    want_cas=True,
-                    want_prewarm=True,
+                    trigger=trigger,
+                    want_strm=want_strm,
+                    want_sidecar=want_sidecar,
+                    want_nfo=want_nfo,
+                    want_media_refresh=want_media_refresh,
+                    want_mediainfo_preprobe=want_mediainfo_preprobe,
+                    want_cas=want_cas,
+                    want_prewarm=want_prewarm,
+                    changed_dirs=list(changed_dirs or []),
                     cas_file_paths=list(copied_file_paths[:500]),
                 )
             )
@@ -1409,6 +1438,115 @@ class Dl302SyncExecutor:
             copied_file_paths=copied_file_paths,
             log=log,
             allow_in_pytest=allow_in_pytest,
+        )
+
+    def _trigger_post_delete_source_refresh(
+        self,
+        *,
+        source: Dl302Endpoint,
+        target: Dl302Endpoint,
+        items,
+        log: ExecutionLog,
+        task_mode: str = "one_way",
+    ) -> None:
+        """delete_source_after_sync 删源成功后刷新源账号：lsdir → STRM 清理 → Emby 刷库（移除被删掉的旧条目）。"""
+        if source.type != "netdisk" or not source.account_id or str(task_mode or "one_way") != "one_way":
+            return
+        if target.account_id and int(source.account_id) == int(target.account_id):
+            return
+        base = "/" + str(source.path or "").strip().strip("/")
+        prefix = base.rstrip("/") + "/"
+        deleted_files: list[str] = []
+        for item in items or []:
+            if str(getattr(item, "status", "") or "").strip() != "done":
+                continue
+            if "已删源" not in str(getattr(item, "message", "") or ""):
+                continue
+            rel = str(getattr(item, "path", "") or "").strip().lstrip("/")
+            if not rel:
+                continue
+            deleted_files.append(f"{base}/{rel}" if base != "/" else f"/{rel}")
+        if not deleted_files:
+            return
+
+        rel_dirs_cloud: set[str] = set()
+        mutated = [base]
+        for full_src in deleted_files:
+            parent = posixpath.dirname(full_src)
+            if parent and parent != base and parent.startswith(prefix):
+                rel_dir = parent[len(prefix):].strip("/")
+                if rel_dir:
+                    rel_dirs_cloud.add(rel_dir)
+                    mutated.append(parent)
+        strm_rel_dirs: list[str] = []
+        try:
+            from app.models.drive_account import DriveAccount
+            from app.services.dl302_strm_parts.media_refresh import resolve_strm_refresh_dir_for_cloud_path
+
+            with SessionLocal() as ddb:
+                acc = ddb.get(DriveAccount, int(source.account_id))
+                for full_src in deleted_files:
+                    mapped = resolve_strm_refresh_dir_for_cloud_path(ddb, account=acc, cloud_path=full_src)
+                    if mapped and mapped[1] and mapped[1] not in strm_rel_dirs:
+                        strm_rel_dirs.append(mapped[1])
+        except Exception as map_exc:
+            logger.debug("delete source refresh map strm dirs failed: %s", map_exc)
+
+        refreshed_ok = False
+        try:
+            stats = refresh_drive_account_lsdir_paths(
+                int(source.account_id),
+                savepath=base,
+                relative_dir_paths=sorted(rel_dirs_cloud),
+                source="sync_executor.post_delete_source_refresh",
+                allow_static_path_rescan=True,
+                wait_if_busy=True,
+                max_wait_seconds=120.0,
+                include_cas_root_dir=False,
+                trigger_strm=False,
+            )
+            refreshed_ok = True
+            log.line(
+                "删源后源账号刷新: 完成"
+                f" account_id={int(source.account_id)} src={base} deleted_files={len(deleted_files)}"
+                f" touched_dirs={len(rel_dirs_cloud)} scanned_dirs={int(getattr(stats, 'scanned_dirs', 0) or 0)}"
+                f" cached_items={int(getattr(stats, 'cached_items', 0) or 0)}"
+            )
+        except Exception as exc:
+            log.line(f"删源后源账号刷新: ls_dir 刷新失败（仍继续触发 STRM/刷库） err={exc}")
+
+        try:
+            from app.services.cache_freshness_coordinator import notify_mutation
+
+            notify_mutation(
+                {
+                    "id": int(source.account_id),
+                    "name": str(source.account_name or ""),
+                    "drive_type": str(source.drive_type or ""),
+                },
+                mutated,
+                write_through_done=refreshed_ok,
+                invalidate_adapter_cache=True,
+                source="sync_executor.post_delete_source_refresh",
+                wake_monitor=True,
+            )
+        except Exception as hook_exc:
+            logger.debug("delete source refresh notify_mutation skipped err=%s", hook_exc)
+
+        self._enqueue_post_sync_ingest(
+            account_id=int(source.account_id),
+            mutated_paths=mutated,
+            copied_file_paths=[],
+            log=log,
+            trigger="sync_delete_source",
+            want_strm=True,
+            want_sidecar=False,
+            want_nfo=False,
+            want_media_refresh=True,
+            want_mediainfo_preprobe=False,
+            want_cas=False,
+            want_prewarm=False,
+            changed_dirs=strm_rel_dirs,
         )
 
     def _run_sync_plugins(
