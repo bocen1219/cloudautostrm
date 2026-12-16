@@ -1501,14 +1501,81 @@ def resolve_drama_shareurl_update(
             passing_queue_candidates,
             library_existing_episodes=lib_existing_for_q,
             baseline_se=baseline_se,
-            max_items=12, latest_primary=bool(old_shareurl and allowed_drives == {"115"}),
+            max_items=12, latest_primary=False,
         )
         if full_pack_won:
             pending_ep_queue_to_save = []
-        elif q_primary is not None and q_pending:
+        elif q_primary is not None:
             best = q_primary["_candidate"]
             best_diff = q_primary["_diff"]
-            pending_ep_queue_to_save = q_pending
+            pending_queue = list(q_pending or [])
+            # v3.2.6 hotfix: 单集候选预览超时/失败时仍要补中间缺集，避免 E22→E24 漏 E23（issue #20）
+            primary_se = (int(q_primary.get("season") or 0), int(q_primary.get("episode") or 0))
+            if primary_se[0] > 0 and primary_se[1] > 0:
+                existing_pairs: set[tuple[int, int]] = set()
+
+                def _collect_lib_pairs(values: Any) -> None:
+                    for item in (values or ()):
+                        if isinstance(item, (list, tuple)):
+                            if len(item) >= 3 and str(item[0]) == "se":
+                                s1, s2 = str(item[1]).strip(), str(item[2]).strip()
+                                if s1.isdigit() and s2.isdigit():
+                                    existing_pairs.add((int(s1), int(s2)))
+                            elif len(item) == 2:
+                                s1, s2 = str(item[0]).strip(), str(item[1]).strip()
+                                if s1.isdigit() and s2.isdigit():
+                                    existing_pairs.add((int(s1), int(s2)))
+                        elif isinstance(item, str):
+                            m_se = re.search(r"S(\d+)E(\d+)", item, re.I)
+                            if m_se:
+                                existing_pairs.add((int(m_se.group(1)), int(m_se.group(2))))
+
+                _collect_lib_pairs(lib_existing_for_q)
+                _collect_lib_pairs(pending_queue)
+                now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                added_gaps = 0
+                for suggestion in preview_suggestions:
+                    if added_gaps >= 12:
+                        break
+                    q_url = str(suggestion.get("shareurl") or "").strip()
+                    if not q_url or q_url == old_shareurl:
+                        continue
+                    q_title = str(suggestion.get("taskname") or suggestion.get("content") or "").strip()
+                    q_sn, q_ep = _resolve_title_progress(
+                        q_title,
+                        tv_seasons=tv_seasons if isinstance(tv_seasons, list) else None,
+                    )
+                    if q_sn is None or q_ep is None:
+                        continue
+                    q_se = (int(q_sn), int(q_ep))
+                    if baseline_se is not None and q_se <= baseline_se:
+                        continue
+                    if q_se >= primary_se or q_se in existing_pairs:
+                        continue
+                    existing_pairs.add(q_se)
+                    pending_queue.append(
+                        {
+                            "url": q_url,
+                            "passcode": "",
+                            "season": q_se[0],
+                            "episode": q_se[1],
+                            "title": q_title,
+                            "queued_at": now_iso,
+                        }
+                    )
+                    added_gaps += 1
+                if added_gaps:
+                    pending_queue.sort(key=lambda item: (int(item["season"]), int(item["episode"])))
+                    pending_queue = pending_queue[:12]
+                    logger.info(
+                        "[shareurl_autoupdate] gap_fill_pending task_id=%s primary=%s added=%s queue=%s",
+                        int(getattr(task, "id", 0) or 0),
+                        f"S{primary_se[0]:02d}E{primary_se[1]:02d}",
+                        added_gaps,
+                        ",".join(f"S{int(x['season']):02d}E{int(x['episode']):02d}" for x in pending_queue),
+                    )
+            if pending_queue:
+                pending_ep_queue_to_save = pending_queue
 
     if best is None:
         mf_resp = drama_magnet_fallback.try_autoupdate_magnet_fallback_response(db, task, enabled=magnet_fallback_enabled, magnet_suggestions=magnet_suggestions, current_season=current_season, current_episode=current_episode, quality_recheck=quality_recheck, tmdb_detail=tmdb_context.detail, trigger=trigger)
