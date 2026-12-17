@@ -3089,6 +3089,12 @@ class Cloud139Adapter(BaseCloudDriveAdapter):
         self._debug_log_json("share.response", data)
         return data if isinstance(data, dict) else None
 
+    def build_preview_stoken(self, pwd_id: str, passcode: str = "") -> str | None:
+        """预览快速通道：139 的 stoken 是本地可构造的 JSON，无需额外调 getOutLinkInfoV6 预校验。"""
+        if not pwd_id:
+            return None
+        return json.dumps({"linkID": pwd_id, "passwd": passcode or ""}, ensure_ascii=False)
+
     def get_stoken(self, pwd_id: str, passcode: str = "") -> Dict:
         if not pwd_id:
             return {"status": 400, "message": "分享链接无效", "data": {}}
