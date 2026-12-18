@@ -126,6 +126,82 @@ def _try_acquire_cooldown(url: str, scope_id: str) -> bool:
         return True
 
 
+def delete_emby_dead_items_for_dirs(
+    url: str,
+    token: str,
+    mapped_dirs: Sequence[str],
+    *,
+    path_prefix: Any = None,
+    strm_root_dir: str | None = None,
+) -> dict[str, Any]:
+    """Hermes patch 2026-12-18: 清理路径已不在磁盘上的 Emby Series/Movie 幽灵条目。
+
+    场景：夸克→移动 同步后删源，临时 STRM 目录已删，但 Emby 仍保留 Series 条目，
+    其图片指向已删 sidecar → 客户端请求 404 → 封面黑。局部刷新时顺带清掉这些死条目。
+    """
+    import os
+
+    out: dict[str, Any] = {"checked": 0, "deleted_ids": [], "deleted_count": 0}
+    clean: list[str] = []
+    for raw in mapped_dirs or ():
+        nd = _norm_path(raw)
+        if nd and nd not in clean:
+            clean.append(nd)
+    if not url or not token or not clean:
+        return out
+    plugin = Emby(url=str(url).strip(), token=str(token).strip(), probe=False)
+    try:
+        uid = plugin._resolve_visible_user_id()
+    except Exception:
+        uid = ""
+    root_txt = _norm_path(strm_root_dir) if strm_root_dir else ""
+    prefix_txt = _norm_path(path_prefix) if path_prefix else ""
+    for nd in clean[:10]:
+        local = nd
+        if prefix_txt and root_txt and (nd == prefix_txt or nd.startswith(prefix_txt + "/")):
+            local = root_txt + nd[len(prefix_txt):]
+        out["checked"] += 1
+        try:
+            if os.path.exists(local):
+                continue
+        except Exception:
+            pass
+        params = {
+            "Recursive": "true",
+            "IncludeItemTypes": "Series,Movie",
+            "Fields": "Path",
+            "Path": nd,
+            "Limit": 20,
+        }
+        endpoints = [f"/Users/{uid}/Items", "/Items"] if uid else ["/Items"]
+        items = None
+        for ep in endpoints:
+            try:
+                resp = plugin._emby_request("GET", ep, headers=plugin._auth_headers(), params=params, timeout=10)
+                ctype = str(resp.headers.get("Content-Type") or "")
+                if resp.status_code == 200 and "application/json" in ctype:
+                    data = resp.json()
+                    items = data.get("Items") if isinstance(data, dict) else None
+                    break
+            except Exception:
+                continue
+        for it in items or []:
+            if not isinstance(it, dict):
+                continue
+            iid = str(it.get("Id") or "").strip()
+            ipath = _norm_path(str(it.get("Path") or ""))
+            if not iid or ipath.casefold() != nd.casefold():
+                continue
+            try:
+                r2 = plugin._emby_request("DELETE", f"/Items/{iid}", headers=plugin._auth_headers(), timeout=15)
+                if r2.status_code in (200, 204):
+                    out["deleted_ids"].append(iid)
+            except Exception:
+                continue
+    out["deleted_count"] = len(out["deleted_ids"])
+    return out
+
+
 def ensure_emby_new_work_indexed(
     url: str,
     token: str,
