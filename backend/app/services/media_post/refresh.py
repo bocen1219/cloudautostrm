@@ -891,10 +891,23 @@ def refresh_dirty_dirs_enabled(
                         virtual_folders=vfolders, library_id_or_path=_text(getattr(target, "library_id_or_path", "")),
                         mapping_warning=mapping_warn,
                     )
+                # Hermes patch 2026-12-18: 清理已从磁盘消失的 Emby 幽灵条目（夸克同步删源后的空壳 Series）
+                dead_res: dict[str, Any] = {"deleted_ids": [], "deleted_count": 0}
+                try:
+                    from app.services.media_post.emby_sync import delete_emby_dead_items_for_dirs
+
+                    dead_res = delete_emby_dead_items_for_dirs(
+                        url, token, list(mapped or []) + list(meta_box.get("deleted_paths") or []),
+                        path_prefix=prefix, strm_root_dir=strm_root_dir,
+                    )
+                except Exception as dead_exc:
+                    logger.debug("cleanup dead emby items skipped: %s", dead_exc)
                 status_hint = f" HTTP {meta_box['http_status']}" if meta_box.get("http_status") else ""
                 del_cnt = int(emby_del_res.get("deleted_count") or 0)
+                dead_cnt = int(dead_res.get("deleted_count") or 0)
                 extra_notes = [
                     *([] if del_cnt <= 0 else [f"直删 Emby 条目 {del_cnt} 项"]),
+                    *([] if dead_cnt <= 0 else [f"清理失效条目 {dead_cnt} 项"]),
                     *([] if not new_work_res.get("triggered") else ["新作品已补发库扫描"]),
                     *([] if not mapping_warn else [f"路径映射告警：{mapping_warn}"]),
                 ]
@@ -918,6 +931,7 @@ def refresh_dirty_dirs_enabled(
                     "deleted_count": len(clean_deleted),
                     "emby_deleted_items": int(emby_del_res.get("deleted_count") or 0),
                     "emby_deleted_ids": list(emby_del_res.get("deleted_ids") or []),
+                    "emby_dead_cleaned": list(dead_res.get("deleted_ids") or []),
                     "emby_delete_permission_denied": bool(emby_del_res.get("permission_denied")),
                     "mapping_warning": mapping_warn,
                     "new_work_library_refresh": new_work_res or None,
