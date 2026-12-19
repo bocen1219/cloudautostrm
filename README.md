@@ -35,7 +35,7 @@
 - 本仓库源码遵循 **GNU Affero General Public License v3.0（AGPL-3.0）**，完整许可文本见 [`LICENSE`](./LICENSE)。
 - 上游历史起点与归属说明见 [`ORIGIN.md`](./ORIGIN.md)（早期来源于 `android-zyb/zyb-cloud-auto-save-x`，上游为 `OzoO0/cloud-auto-save-x`，同样采用 AGPL-3.0）。
 - 仓库根目录的 `Dockerfile` 是**纯开源控制面构建文件**，不包含官方编译版核心引擎（`.so`）；直接用它构建出的镜像在播放相关端点（`/dl2/*`、`/dav/*`、`/api/dl2/*`）会返回 `503 CORE_ENGINE_UNAVAILABLE`。官方完整镜像内含的独立编译核心引擎由官方发布，不在本仓库源码范围内。
-- 本 fork 基于官方完整镜像在本地打补丁并自行构建自用镜像（例如 `cloudautostrm:v3.2.6-hermes-20261218`），**该自用镜像不对外发布，也不替代官方镜像**。
+- 本 fork 基于官方完整镜像在本地打补丁并自行构建自用镜像（例如 `cloudautostrm:v3.2.6-hermes-20261219`），**该自用镜像不对外发布，也不替代官方镜像**。
 - 按照 AGPL-3.0 的要求：分发本 fork 的修改版本时，请保留本仓库的版权与许可声明，并公开对应的修改源码（本仓库即对应源码）。本项目仅供个人技术学习与家庭个人媒体库整理研究使用，严禁商业盈利或侵权用途。
 
 ---
@@ -107,6 +107,12 @@
 - **修复**：`emby_sync.delete_emby_dead_items_for_dirs()` + `refresh_dirty_dirs_enabled` 调用：每次 STRM 变动目录局部刷新后，对映射到 Emby 的目录检查本地是否仍存在（`path_prefix` → `strm_root_dir` 换算），若已消失则按 `Path` 精确查询 Emby 的 `Series` / `Movie` 并 `DELETE /Items/{id}`；刷新日志 detail 新增 `emby_dead_cleaned`，消息中增加「清理失效条目 N 项」。
 - 只清理磁盘上已不存在的路径，不影响 115 / 移动 正常库；同步删源完成后幽灵条目自动消失，不再需要手动「刷新元数据」。
 
+### 9. 联动追剧流程尊重 CAS 自动化开关 — `a0c9311`
+文件：`backend/app/services/drama_linked_pipeline.py`
+
+- **问题**：`run_cas_strm_stage()` 在 `cas_automation_config.enabled=false` 时反而进入 `else` 分支，直接调用 `submit_dl302_cas_task_delta()`。只要 `.cas` 根目录（`CASRootDir`）有值，追剧/联动同步完成后就会自动生成 `.cas` 并触发跨盘秒传备源（实测生成了 29 个 `cas_backup` 副本），相当于「CAS 自动化」关闭开关无效。
+- **修复**：未配置 `CASRootDir`，或 `enabled` / `event_trigger_enabled` 任一为 false 时直接 `SKIP`；只有两者都开启才投递 CAS 自动化防抖队列（仍按 `target_account_ids` 限定备源目标）。关闭开关后联动流程只做 STRM 重建，不再自动提交 CAS 任务或产生备源副本。
+
 ---
 
 ## 四、使用与部署（自用说明）
@@ -114,7 +120,7 @@
 本 fork 不发布 GHCR 镜像，自用部署方式与官方一致，仅额外说明本地补丁镜像：
 
 1. 日常使用请优先拉取官方完整镜像：`ghcr.io/hufangchao123/cloudautostrm:latest`。
-2. 需要本 fork 的修复时，可基于官方完整镜像注入上述补丁文件后重新提交为本地镜像（例如 `cloudautostrm:v3.2.6-hermes-20261218`），再在 `.env` 中设置 `CLOUDAUTOSTRM_IMAGE` 指向该本地镜像。
+2. 需要本 fork 的修复时，可基于官方完整镜像注入上述补丁文件后重新提交为本地镜像（例如 `cloudautostrm:v3.2.6-hermes-20261219`），再在 `.env` 中设置 `CLOUDAUTOSTRM_IMAGE` 指向该本地镜像。
 3. 升级上游版本前建议先保留旧镜像与 `data/` 目录；若上游已合入同类修复，可优先使用上游版本并删除本 fork 的对应补丁。
 4. 本 fork 未修改数据库结构与 Alembic 迁移；如遇上游版本升级导致接口变化，请以上游官方文档为准。
 
