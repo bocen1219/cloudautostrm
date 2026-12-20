@@ -35,7 +35,7 @@
 - 本仓库源码遵循 **GNU Affero General Public License v3.0（AGPL-3.0）**，完整许可文本见 [`LICENSE`](./LICENSE)。
 - 上游历史起点与归属说明见 [`ORIGIN.md`](./ORIGIN.md)（早期来源于 `android-zyb/zyb-cloud-auto-save-x`，上游为 `OzoO0/cloud-auto-save-x`，同样采用 AGPL-3.0）。
 - 仓库根目录的 `Dockerfile` 是**纯开源控制面构建文件**，不包含官方编译版核心引擎（`.so`）；直接用它构建出的镜像在播放相关端点（`/dl2/*`、`/dav/*`、`/api/dl2/*`）会返回 `503 CORE_ENGINE_UNAVAILABLE`。官方完整镜像内含的独立编译核心引擎由官方发布，不在本仓库源码范围内。
-- 本 fork 基于官方完整镜像在本地打补丁并自行构建自用镜像（例如 `cloudautostrm:v3.2.6-hermes-20261219b`），**该自用镜像不对外发布，也不替代官方镜像**。
+- 本 fork 基于官方完整镜像在本地打补丁并自行构建自用镜像（例如 `cloudautostrm:v3.2.6-hermes-20261221`），**该自用镜像不对外发布，也不替代官方镜像**。
 - 按照 AGPL-3.0 的要求：分发本 fork 的修改版本时，请保留本仓库的版权与许可声明，并公开对应的修改源码（本仓库即对应源码）。本项目仅供个人技术学习与家庭个人媒体库整理研究使用，严禁商业盈利或侵权用途。
 
 ---
@@ -69,7 +69,7 @@
 - **问题**：115 单集分享自动换链时直接选择最高集（`latest_primary=True`），且在 `E22 → E24` 场景容易跳过中间缺失的 `E23`，导致中间集漏存。
 - **修复**：115 单集主链改为优先下一缺失集（`latest_primary=False`）；主链确定后按 `preview_suggestions` 标题解析 `SxxExx`，把 `baseline < se < primary` 且尚未入库的集补进 `pending_episode_share_queue`，修复上游 issue #20 描述的跳集漏存问题。
 
-### 5. 预览性能优化（通用缓存层）— `7783238`
+### 5. 预览性能优化（通用缓存层）— `7783238`（2026-12-21 已回退，见第 11 节）
 文件：`backend/app/services/preview_share_fastpath.py`（新增）、`backend/app/services/task_share_preview.py`
 
 - 新增预览分享快速通道模块：
@@ -85,7 +85,7 @@
 
 - 新增 `build_preview_stoken()`：139 分享的 `stoken` 本身是 `{"linkID": ..., "passwd": ...}` 的本地 JSON，可直接构造；预览链路不再为校验链接额外发一次 `getOutLinkInfoV6` 请求（`get_detail` 仍会校验并返回错误）。
 
-### 7. 115 预览提速 — `8e2d539`
+### 7. 115 预览提速 — `8e2d539`（2026-12-21 已回退，见第 11 节）
 文件：`backend/app/extensions/adapters/cloud115_adapter.py`
 
 - 新增 `build_preview_stoken()`：115 的 `stoken` 固定为 `share_code:receive_code`，预览可直接构造，跳过 `get_stoken` 的两次请求（分享页 + snap）。
@@ -117,7 +117,13 @@
 文件：`frontend/src/components/business/sync/SyncLogDialog.vue`
 
 - **问题**：弹窗内容区固定 `h-[85dvh]`，但标题、统计卡、进度条、实时传输卡、汇总条和页脚都未设 `shrink-0`，Tab 内容区 `flex-1` 缺少 `min-h-0`；在手机矮屏上内容区被 flex 压成 0 高，文件明细列表和原始日志完全看不到（Tab 和筛选胶囊还在，但下方无空间）。
-- **修复**：顶部各区加 `shrink-0`，Tab 内容区改 `min-h-0 flex-1` 并让文件/日志区内部滚动；移动端统计卡改 4 列紧凑布局、筛选胶囊单行横向滚动、弹窗高度 90dvh（`sm:` 及以上仍 85dvh），实时传输文件名在手机上完整换行显示；桌面布局不变。自用镜像 `cloudautostrm:v3.2.6-hermes-20261219b`。
+- **修复**：顶部各区加 `shrink-0`，Tab 内容区改 `min-h-0 flex-1` 并让文件/日志区内部滚动；移动端统计卡改 4 列紧凑布局、筛选胶囊单行横向滚动、弹窗高度 90dvh（`sm:` 及以上仍 85dvh），实时传输文件名在手机上完整换行显示；桌面布局不变。自用镜像 `cloudautostrm:v3.2.6-hermes-20261221`。
+
+### 11. 移除搜索结果缓存与预览缓存（仅保留 139 预览 stoken 优化）— `6479216`
+
+- **问题**：CASX 搜索建议命中 300 秒内存缓存后直接返回旧结果（`命中缓存 HH:MM`），新加的链接搜不到；预览层也缓存了分享详情 60 秒、目标目录 `lsdir` 7 天、115 分享页 cookie 180 秒，目录和链接更新不及时。
+- **修复**：删除 `resource_search.py` 的 `_SUGGESTIONS_CACHE` 读写，每次实时聚合（保留熔断和失效链接过滤）；回退 `7783238` 的分享详情缓存与目标目录缓存复用；回退 `8e2d539` 的 115 分享页 cookie 缓存和 115 本地 stoken；`preview_share_fastpath.py` 仅保留无缓存的 `preview_share_stoken()`。保留 `48ec5e0` 的 139 `build_preview_stoken`：只在本地拼 stoken 跳过 `get_stoken` 预校验，不缓存任何数据。
+- **配套 NAS 配置**（不在本仓库）：PanSou 容器设 `CACHE_ENABLED=false`（原默认开启、`CACHE_TTL=60` 分钟也会让搜索变旧）；`qqsearch_middle.py` 的 `CACHE_TTL` 改 0。自用镜像 `cloudautostrm:v3.2.6-hermes-20261221`，备份 `/vol1/docker/backup-hermes-20261221-cache-qq/`。
 
 ---
 
@@ -126,7 +132,7 @@
 本 fork 不发布 GHCR 镜像，自用部署方式与官方一致，仅额外说明本地补丁镜像：
 
 1. 日常使用请优先拉取官方完整镜像：`ghcr.io/hufangchao123/cloudautostrm:latest`。
-2. 需要本 fork 的修复时，可基于官方完整镜像注入上述补丁文件后重新提交为本地镜像（例如 `cloudautostrm:v3.2.6-hermes-20261219b`），再在 `.env` 中设置 `CLOUDAUTOSTRM_IMAGE` 指向该本地镜像。
+2. 需要本 fork 的修复时，可基于官方完整镜像注入上述补丁文件后重新提交为本地镜像（例如 `cloudautostrm:v3.2.6-hermes-20261221`），再在 `.env` 中设置 `CLOUDAUTOSTRM_IMAGE` 指向该本地镜像。
 3. 升级上游版本前建议先保留旧镜像与 `data/` 目录；若上游已合入同类修复，可优先使用上游版本并删除本 fork 的对应补丁。
 4. 本 fork 未修改数据库结构与 Alembic 迁移；如遇上游版本升级导致接口变化，请以上游官方文档为准。
 
