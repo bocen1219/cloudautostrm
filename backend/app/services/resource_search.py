@@ -4,12 +4,10 @@ import json
 import logging
 import math
 import re
-import threading
 import time
 from datetime import datetime
 from typing import Any
 
-from cachetools import TTLCache
 import requests  # noqa: F401  测试与旧代码通过 rs.requests 打桩，保留导入
 from sqlalchemy import or_, select
 from sqlalchemy.exc import OperationalError
@@ -56,11 +54,8 @@ logger = logging.getLogger(__name__)
 # 搜索源 key 列表由插件注册表驱动，新增搜索源只需注册 SearchProvider 插件
 SOURCE_KEYS = provider_keys()
 
-# R2-51 / P2: 搜索结果 300s TTL 缓存 + 熔断统一收口至 outbound_probe_coordinator
-_SUGGESTIONS_CACHE: TTLCache[tuple[Any, ...], tuple[list[dict[str, Any]], str | None, str]] = TTLCache(
-    maxsize=256, ttl=300
-)
-_SUGGESTIONS_CACHE_LOCK = threading.Lock()
+# 搜索不再做结果缓存：每次都实时请求各搜索源，保证能搜到最新链接。
+# 熔断统一收口至 outbound_probe_coordinator
 _CIRCUIT_FAIL_THRESHOLD = 3
 _CIRCUIT_OPEN_SECONDS = 180.0
 _SELF_HOSTED_PROVIDER_KEYS = {"cloudsaver", "pansou", "tg_user"}
@@ -111,11 +106,6 @@ def _is_non_circuit_provider_error(result: ProviderResult) -> bool:
     if any(tok in err_txt for tok in ("未配置", "尚未勾选", "未绑定", "站点地址不合法")):
         return True
     return False
-
-
-def clear_suggestions_cache() -> None:
-    with _SUGGESTIONS_CACHE_LOCK:
-        _SUGGESTIONS_CACHE.clear()
 
 
 def reset_search_circuit_breakers() -> None:
@@ -397,7 +387,6 @@ def update_source(db: Session, key: str, payload: dict[str, Any]) -> ResourceSea
 
     row.config_json = _dumps(cfg)
     db.flush()
-    clear_suggestions_cache()
     return row
 
 
@@ -508,7 +497,7 @@ def fetch_task_suggestions(
     session_factory: Any = None,
     persist_tokens: bool = True,
 ) -> tuple[list[dict[str, Any]], bool, str | None]:
-    """聚合多渠道资源搜索（含 R2-51 缓存与熔断、F-066 同内容优先级聚合、F-067 磁力离线保留；支持 db=None 零连接出网）。"""
+    """聚合多渠道资源搜索（含熔断、F-066 同内容优先级聚合、F-067 磁力离线保留；支持 db=None 零连接出网；不缓存结果）。"""
     keyword = str(keyword or "").strip()
     if len(keyword) < 2:
         return ([], False, None)
@@ -576,20 +565,6 @@ def fetch_task_suggestions(
     tmdb_id_val = int(tmdb_id) if (tmdb_id is not None and int(tmdb_id) > 0) else None
     media_type_val = str(media_type or "").strip().lower() or None
     season_val = int(season) if (season is not None and int(season) > 0) else None
-    priority_sig = tuple((dt, meta["priority"], meta["name"]) for dt, meta in sorted(accounts_by_type.items()))
-    cache_key = (
-        keyword.lower(), int(deep), tuple(sorted(effective_target_drives)),
-        tuple(p.key for p in active_providers), priority_sig, bool(filter_invalid),
-        force_bypass_scopes, tmdb_id_val, media_type_val, season_val,
-    )
-    if not refresh and int(deep) == 0:
-        with _SUGGESTIONS_CACHE_LOCK:
-            hit = _SUGGESTIONS_CACHE.get(cache_key)
-        if hit is not None:
-            cached_items, cached_msg, cached_hhmm = hit
-            suffix = f"（缓存 {cached_hhmm}）"
-            msg_out = f"{cached_msg} {suffix}".strip() if cached_msg else f"命中缓存 {suffix}"
-            return ([dict(x) for x in cached_items], False, msg_out)
 
     _log_debug("[suggestions] request", {"keyword": keyword, "deep": deep, "drive_type": dt_filter, "search_drive_types": search_drive_types, "effective_target_drives": sorted(effective_target_drives), "sources": sorted(source_filter) if source_filter else None, "skipped_by_scope": skipped_by_scope})
 
@@ -771,11 +746,6 @@ def fetch_task_suggestions(
     )
     score_and_annotate_suggestions(filtered, target_season=season_val)
     grouped = group_suggestions(filtered, accounts_by_type, offline_targets=offline_targets)
-
-    if not provider_errors or grouped:
-        hhmm = datetime.now().strftime("%H:%M")
-        with _SUGGESTIONS_CACHE_LOCK:
-            _SUGGESTIONS_CACHE[cache_key] = ([dict(x) for x in grouped], message, hhmm)
 
     return (grouped, token_updated, message)
 

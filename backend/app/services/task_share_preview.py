@@ -3,13 +3,11 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime, timezone
 import logging
 import os
 import re
 from typing import Any
 
-from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.errors import bad_request, not_found
@@ -19,11 +17,9 @@ from app.extensions.runtime.account_manager import DatabaseAccountManager
 from app.extensions.runtime.adapter_registry import AdapterRegistry
 from app.extensions.runtime.guessit_fallback import guessit_media_target
 from app.extensions.runtime.magic_rename import MagicRename
-from app.models.drive_account_lsdir_cache import DriveAccountLsdirCache
 from app.schemas.task_browse import SharePreviewIn, SharePreviewItemOut, SharePreviewOut
-from app.services.drive_account_lsdir_cache import _list_drive_account_lsdir_direct_children_by_path
 from app.services.magic_regex import get_enabled_magic_regex_map
-from app.services.preview_share_fastpath import preview_share_detail, preview_share_stoken
+from app.services.preview_share_fastpath import preview_share_stoken
 from app.services.media_parser import (
     ARCHIVE_EXTS as _ARCHIVE_EXTS,
     DirEpisodeSummary,
@@ -258,85 +254,11 @@ def _resolve_tmdb_preview_meta(db: Session, payload: SharePreviewIn) -> _TmdbPre
     return meta
 
 
-_PREVIEW_LSDIR_CACHE_MAX_AGE_SECONDS = 7 * 24 * 3600
-
-
-def _as_utc(dt: datetime | None) -> datetime | None:
-    if dt is None:
-        return None
-    if dt.tzinfo is None:
-        return dt.replace(tzinfo=timezone.utc)
-    return dt.astimezone(timezone.utc)
-
-
-def _load_cached_dest_files(
-    db: Session,
-    *,
-    account_id: int,
-    savepath: str,
-) -> tuple[str | None, list[dict[str, Any]] | None]:
-    """优先复用 drive_account_lsdir_cache：路径行给 fid，子项在 7 天内则直接当目录列表用。"""
-    path_row = db.execute(
-        select(DriveAccountLsdirCache.fid, DriveAccountLsdirCache.scanned_at)
-        .where(
-            DriveAccountLsdirCache.account_id == int(account_id),
-            DriveAccountLsdirCache.full_path == savepath,
-            DriveAccountLsdirCache.is_dir.is_(True),
-        )
-        .limit(1)
-    ).first()
-    if path_row is None or not path_row[0]:
-        return None, None
-    cached_fid = str(path_row[0])
-    rows = _list_drive_account_lsdir_direct_children_by_path(
-        db,
-        account_id=int(account_id),
-        parent_path=savepath,
-    )
-    if not rows:
-        return cached_fid, None
-    latest = max((x for x in (_as_utc(r.scanned_at) for r in rows) if x is not None), default=None)
-    now = datetime.now(timezone.utc)
-    if latest is None or (now - latest).total_seconds() > _PREVIEW_LSDIR_CACHE_MAX_AGE_SECONDS:
-        return cached_fid, None
-    dir_file_list = [
-        {
-            "fid": str(r.fid or ""),
-            "file_name": str(r.name or ""),
-            "name": str(r.name or ""),
-            "dir": bool(r.is_dir),
-            "size": r.size,
-        }
-        for r in rows
-        if r.name
-    ]
-    return cached_fid, dir_file_list
-
-
 def _load_dest_savepath_files(db: Session, *, account_name: str | None, savepath: str) -> tuple[list[dict], list[str]]:
     if not savepath:
         return [], []
-    normalized = re.sub(r"/+", "/", savepath)
-    account_row = get_active_account(db, account_name) if account_name else None
-    account_id = int(getattr(account_row, "id", 0) or 0) if account_row is not None else 0
-    cached_dest_fid: str | None = None
-    if account_id:
-        cached_dest_fid, cached_file_rows = _load_cached_dest_files(
-            db,
-            account_id=account_id,
-            savepath=normalized,
-        )
-        if cached_file_rows is not None:
-            dir_filename_list = [pick_name(raw) for raw in cached_file_rows if (not bool_is_dir(raw)) and pick_name(raw)]
-            logger.debug(
-                "share preview dest listing served from lsdir cache account_id=%s path=%s items=%s",
-                account_id,
-                normalized,
-                len(cached_file_rows),
-            )
-            return cached_file_rows, dir_filename_list
-
     dest_adapter = None
+    account_row = get_active_account(db, account_name) if account_name else None
     if account_row is not None:
         cfg = AdapterRegistry.parse_config_json(account_row.drive_type, account_row.config_json, account_row.cookie)
         cookie = AdapterRegistry.serialize_config(account_row.drive_type, cfg)
@@ -356,19 +278,19 @@ def _load_dest_savepath_files(db: Session, *, account_name: str | None, savepath
                 ok = None
             if not ok:
                 dest_adapter = None
-    dest_fid = cached_dest_fid
-    if not dest_fid:
-        try:
-            fid_list = (dest_adapter.get_fids([normalized]) if dest_adapter is not None else []) or []
-            match = next(
-                (it for it in fid_list if (it.get("file_path") or it.get("path") or it.get("filePath")) == normalized),
-                fid_list[0] if fid_list else None,
-            )
-            if match and match.get("fid"):
-                dest_fid = str(match.get("fid"))
-        except Exception as exc:
-            logger.debug("share preview get_fids failed path=%s: %s", normalized, exc)
-            dest_fid = None
+    normalized = re.sub(r"/+", "/", savepath)
+    dest_fid = None
+    try:
+        fid_list = (dest_adapter.get_fids([normalized]) if dest_adapter is not None else []) or []
+        match = next(
+            (it for it in fid_list if (it.get("file_path") or it.get("path") or it.get("filePath")) == normalized),
+            fid_list[0] if fid_list else None,
+        )
+        if match and match.get("fid"):
+            dest_fid = str(match.get("fid"))
+    except Exception as exc:
+        logger.debug("share preview get_fids failed path=%s: %s", normalized, exc)
+        dest_fid = None
     if not dest_fid:
         return [], []
     listing = (dest_adapter.ls_dir(dest_fid, max_items=2000) if dest_adapter is not None else {}) or {}
@@ -644,16 +566,10 @@ def preview_share_link(payload: SharePreviewIn, db: Session) -> SharePreviewOut:
     if not pwd_id:
         raise bad_request("TASK_SHAREURL_INVALID", "无法解析分享链接")
     effective_passcode = str(passcode or explicit_passcode or "").strip()
-    pdir_fid = payload.pdir_fid if payload.pdir_fid is not None else (extracted_pdir_fid or "")
     stoken = preview_share_stoken(adapter, pwd_id, effective_passcode)
-    detail = preview_share_detail(
-        adapter,
-        drive_type=str(drive_type),
-        pwd_id=pwd_id,
-        passcode=effective_passcode,
-        stoken=stoken,
-        pdir_fid=pdir_fid or "",
-    )
+
+    pdir_fid = payload.pdir_fid if payload.pdir_fid is not None else (extracted_pdir_fid or "")
+    detail = adapter.get_detail(pwd_id, stoken, pdir_fid or "")
     data = (detail or {}).get("data") or {}
     if isinstance(data, dict):
         resolved = str(data.get("resolved_pdir_fid") or "").strip()

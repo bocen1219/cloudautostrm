@@ -30,13 +30,6 @@ from app.extensions.adapters.base_adapter import (
 
 logger = logging.getLogger(__name__)
 
-# Hermes 自用补丁：115 分享页 session cookie 短缓存，避免同一分享的 get_stoken / 逐层 get_detail
-# 每次重复访问 /s/{share_code} 页面（115 账号节流 0.7~1.0s/请求，省一次就是省近 1 秒）。
-_SHARE_SESSION_COOKIE_CACHE: dict[tuple[str, str], tuple[float, dict[str, str]]] = {}
-_SHARE_SESSION_COOKIE_CACHE_LOCK = threading.Lock()
-_SHARE_SESSION_COOKIE_TTL_SECONDS = 180.0
-_SHARE_SESSION_COOKIE_CACHE_MAX = 64
-
 
 # ----------------------------------------------------------------
 #  v2.30.0: 115 proapi downurl m115 RSA+XOR 加解密（零依赖纯 Python，对齐 SheltonZhu/115driver）
@@ -442,17 +435,7 @@ class Cloud115Adapter(BaseCloudDriveAdapter):
             "Content-Type": "application/x-www-form-urlencoded",
             "Referer": f"{self.WEB_URL}/s/{share_code}",
         })
-        cache_key = (str(share_code or ""), str(receive_code or ""))
-        now = time.monotonic()
-        with _SHARE_SESSION_COOKIE_CACHE_LOCK:
-            cached = _SHARE_SESSION_COOKIE_CACHE.get(cache_key)
-            if cached is not None and cached[0] > now:
-                share_session.cookies.update(cached[1])
-                return share_session
-            if cached is not None:
-                _SHARE_SESSION_COOKIE_CACHE.pop(cache_key, None)
         # 访问分享页面获取 session cookie
-        page_ok = False
         try:
             self._request(
                 share_session,
@@ -460,26 +443,8 @@ class Cloud115Adapter(BaseCloudDriveAdapter):
                 f"{self.WEB_URL}/s/{share_code}?password={receive_code}&",
                 timeout=15,
             )
-            page_ok = True
         except Exception as e:
             logger.warning(f"[115] 访问分享页面失败: {e}")
-        if page_ok:
-            try:
-                cookies = requests.utils.dict_from_cookiejar(share_session.cookies)
-                if cookies:
-                    with _SHARE_SESSION_COOKIE_CACHE_LOCK:
-                        if len(_SHARE_SESSION_COOKIE_CACHE) >= _SHARE_SESSION_COOKIE_CACHE_MAX:
-                            for stale_key, (exp, _v) in list(_SHARE_SESSION_COOKIE_CACHE.items()):
-                                if exp <= now:
-                                    _SHARE_SESSION_COOKIE_CACHE.pop(stale_key, None)
-                            if len(_SHARE_SESSION_COOKIE_CACHE) >= _SHARE_SESSION_COOKIE_CACHE_MAX:
-                                _SHARE_SESSION_COOKIE_CACHE.pop(next(iter(_SHARE_SESSION_COOKIE_CACHE)), None)
-                        _SHARE_SESSION_COOKIE_CACHE[cache_key] = (
-                            now + _SHARE_SESSION_COOKIE_TTL_SECONDS,
-                            cookies,
-                        )
-            except Exception as exc:
-                logger.debug("[115] 分享页 cookie 缓存写入失败: %s", exc)
         return share_session
 
     def _safe_json(self, response) -> Dict:
@@ -1608,12 +1573,6 @@ class Cloud115Adapter(BaseCloudDriveAdapter):
     # ----------------------------------------------------------------
     #  分享浏览（使用空 session，不携带用户 cookie）
     # ----------------------------------------------------------------
-
-    def build_preview_stoken(self, pwd_id: str, passcode: str = "") -> str | None:
-        """预览快速通道：115 的 stoken 固定为 ``share_code:receive_code``，可跳过 get_stoken 预校验。"""
-        if not pwd_id:
-            return None
-        return f"{pwd_id}:{passcode or ''}"
 
     def get_stoken(self, pwd_id: str, passcode: str = "") -> Dict:
         """
