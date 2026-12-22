@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import logging
 import os
 import random
@@ -36,6 +37,31 @@ logger = logging.getLogger(__name__)
 
 def _debug_enabled() -> bool:
     return os.getenv("DEBUG", "0").strip().lower() in {"1", "true", "yes", "y", "on"}
+
+
+def _task_extra(task: Task) -> dict[str, Any]:
+    raw = getattr(task, "extra_json", None)
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(raw) if isinstance(raw, str) else raw
+    except (TypeError, ValueError):
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
+def _auto_repair_allowed(task: Task) -> bool:
+    """任务已关闭自动搜源 / 115 自动换链时，自动修复不得再外搜或替换。"""
+    extra = _task_extra(task)
+    if bool(extra.get("dynamic_search_each_run")):
+        return True
+    auto = extra.get("auto_search")
+    if isinstance(auto, dict) and "enabled" in auto:
+        return bool(auto.get("enabled"))
+    if "auto_update_115_shareurl" in extra:
+        return bool(extra.get("auto_update_115_shareurl"))
+    # 旧任务没有这两个字段时保持原有自动修复行为
+    return True
 
 
 def _clean_keyword(value: str) -> str:
@@ -233,8 +259,13 @@ def repair_banned_drama_tasks(
     task_ids: set[int] | None = None,
     audit_actor: object = None,
     audit_source: str = audit.SOURCE_AUTO,
+    respect_toggle: bool = False,
 ) -> dict:
-    """修复封禁/失效的追剧任务分享链接。task_ids 非空时仅处理指定任务（单任务手动运行后触发）。"""
+    """修复封禁/失效的追剧任务分享链接。task_ids 非空时仅处理指定任务（单任务手动运行后触发）。
+
+    respect_toggle=True 时（定时修复 / 运行后自动修复）跳过已关闭自动搜源、115 自动换链的任务；
+    手动「修复封禁」入口保持默认 False，仍可人工触发。
+    """
     debug = _debug_enabled()
     stmt = select(Task).where(Task.enabled.is_(True), Task.task_type == "drama")
     if task_ids:
@@ -248,6 +279,7 @@ def repair_banned_drama_tasks(
     if debug:
         logger.debug(f"[repair] invalid_shareurls_matched={len(invalid_shareurls)}")
     targets: list[Task] = []
+    toggle_skipped = 0
     for task in rows:
         task_id = int(getattr(task, "id", 0) or 0)
         taskname = str(getattr(task, "taskname", "") or "")
@@ -257,6 +289,13 @@ def repair_banned_drama_tasks(
         if not ban and not is_invalid:
             if debug:
                 logger.debug(f"[repair] skip task_id={task_id} name={taskname} reason=no_ban_and_not_invalid")
+            continue
+        if respect_toggle and not _auto_repair_allowed(task):
+            toggle_skipped += 1
+            logger.info(
+                "[repair] skip task_id=%s name=%s reason=auto_search_disabled",
+                task_id, taskname,
+            )
             continue
         tmdb_media_type = str(getattr(task, "tmdb_media_type", "") or "").strip().lower()
         tmdb_id = getattr(task, "tmdb_id", None)
@@ -278,7 +317,7 @@ def repair_banned_drama_tasks(
         if debug:
             logger.debug("[repair] no_targets")
         logger.info("[repair] done checked=0 repaired=0 targets=0")
-        return {"checked": 0, "repaired": 0, "items": []}
+        return {"checked": 0, "repaired": 0, "items": [], "skipped_by_toggle": toggle_skipped}
 
     logger.info("[repair] targets=%s", len(targets))
     repaired: list[dict] = []
@@ -578,7 +617,7 @@ def repair_banned_drama_tasks(
         if debug:
             logger.debug(f"[repair] done checked={len(targets)} repaired=0 db_changed={db_changed}")
         logger.info("[repair] done checked=%s repaired=0 db_changed=%s", len(targets), db_changed)
-        return {"checked": len(targets), "repaired": 0, "items": []}
+        return {"checked": len(targets), "repaired": 0, "items": [], "skipped_by_toggle": toggle_skipped}
 
     db.commit()
     if debug:
@@ -601,7 +640,7 @@ def repair_banned_drama_tasks(
     except Exception as _exc:
         logger.warning("handled exception at services/drama_share_repair.py:595: %s", _exc)
     _audit_repair_items(repaired, actor=audit_actor, source=audit_source)
-    return {"checked": len(targets), "repaired": len(repaired), "items": repaired}
+    return {"checked": len(targets), "repaired": len(repaired), "items": repaired, "skipped_by_toggle": toggle_skipped}
 
 
 def _audit_repair_items(repaired: list[dict], *, actor: object = None, source: str = audit.SOURCE_AUTO) -> None:

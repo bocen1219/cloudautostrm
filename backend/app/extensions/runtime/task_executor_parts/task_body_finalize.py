@@ -213,7 +213,7 @@ class TaskBodyFinalizeMixin:
                 from app.services.drama_share_repair import repair_banned_drama_tasks
 
                 repair_result = self._write_with_session(
-                    lambda db: repair_banned_drama_tasks(db, task_ids={task_id})
+                    lambda db: repair_banned_drama_tasks(db, task_ids={task_id}, respect_toggle=True)
                 )
                 repaired_items = list((repair_result or {}).get("items") or [])
                 if repaired_items:
@@ -225,6 +225,8 @@ class TaskBodyFinalizeMixin:
                         "OK: 已自动修复换链"
                         f"{se} new={str(item.get('new_shareurl') or '').strip()}"
                     )
+                elif int((repair_result or {}).get("skipped_by_toggle") or 0) > 0:
+                    log.line("跳过: 任务已关闭自动搜源/自动换链，不自动修复")
                 elif int((repair_result or {}).get("checked") or 0) > 0:
                     log.line("跳过: 未找到可用的替换链接")
                 else:

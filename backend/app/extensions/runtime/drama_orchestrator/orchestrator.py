@@ -487,8 +487,11 @@ class DramaRunOrchestrator:
         task_ids: list[int] | None = None,
         actor: Any = None,
         source: str = "auto",
+        respect_toggle: bool = True,
     ) -> dict[str, Any]:
         """合并 `drama_share_repair` 与 `drama_share_autoupdate` 的统一自动换链/修复入口。"""
         from app.services.drama_share_repair import repair_banned_drama_tasks
 
-        return repair_banned_drama_tasks(db, task_ids=task_ids, audit_actor=actor, audit_source=source)
+        return repair_banned_drama_tasks(
+            db, task_ids=task_ids, audit_actor=actor, audit_source=source, respect_toggle=respect_toggle
+        )

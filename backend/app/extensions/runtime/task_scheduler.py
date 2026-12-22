@@ -748,7 +748,7 @@ def _run_drama_tasks_body() -> None:
     with SessionLocal() as db:
         try:
             logger.info("追剧任务调度阶段: 封禁修复")
-            repair_result = repair_banned_drama_tasks(db)
+            repair_result = repair_banned_drama_tasks(db, respect_toggle=True)
             db.commit()
             logger.info(
                 "追剧封禁修复: checked=%s repaired=%s",
