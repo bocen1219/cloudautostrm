@@ -1428,6 +1428,31 @@ def _evaluate_upgrade_decision(
     )
 
 
+def quality_wait_active(policy: EffectiveQualityPolicy | None) -> bool:
+    """当前生效策略是否处于「等待高画质」语义（只有该语义才应保留 pending_episodes）。"""
+    return bool(policy is not None and policy.enabled and policy.mode in ("wait_quality", "wait_then_upgrade"))
+
+
+def wait_policy_pending_cleanup(extra: Any, policy: EffectiveQualityPolicy | None) -> bool:
+    """策略不再是等待高画质时清空 pending_episodes/缺画质提示，返回是否有改动。"""
+    if quality_wait_active(policy) or not isinstance(extra, dict):
+        return False
+    raw_qs = extra.get("quality_state")
+    if not isinstance(raw_qs, Mapping):
+        return False
+    pending = raw_qs.get("pending_episodes")
+    hint = bool(raw_qs.get("high_quality_unavailable_hint"))
+    streak = int(raw_qs.get("miss_high_streak") or 0) if not isinstance(raw_qs.get("miss_high_streak"), bool) else 0
+    if not (isinstance(pending, Mapping) and pending) and not hint and streak <= 0:
+        return False
+    state = normalize_quality_state(raw_qs)
+    state["pending_episodes"] = {}
+    state["miss_high_streak"] = 0
+    state["high_quality_unavailable_hint"] = False
+    extra["quality_state"] = state
+    return True
+
+
 def evaluate_episode_quality_decision(
     filename: str,
     *,
@@ -1459,6 +1484,7 @@ def evaluate_episode_quality_decision(
     key = ep_key or derive_episode_key(filename, media_type=media_type or ("movie" if policy.profile == "movie" else "tv"), taskname=taskname)
     state = quality_state if isinstance(quality_state, dict) else normalize_quality_state(None)
     pending_map = state.setdefault("pending_episodes", {})
+    wait_active = quality_wait_active(policy)
 
     if policy.enabled:
         if policy.block_cam_ts and q.is_cam_ts:
@@ -1494,6 +1520,9 @@ def evaluate_episode_quality_decision(
         else:
             existing_metas = same_variant_metas
     if has_existing:
+        if mutate_state:
+            # 已入库的集数不再需要等待记录，避免换策略后遗留「等待高画质」标签
+            pending_map.pop(key, None)
         if policy.enabled and policy.mode in ("upgrade", "wait_then_upgrade") and existing_metas:
             return _evaluate_upgrade_decision(
                 ep_key=key, quality=q, policy=policy, state=state, now=now,
@@ -1511,8 +1540,10 @@ def evaluate_episode_quality_decision(
             quality=q,
         )
 
-    wait_active = policy.enabled and policy.mode in ("wait_quality", "wait_then_upgrade")
     if not wait_active:
+        if mutate_state and pending_map:
+            # fast / upgrade / 关闭策略没有「等待高画质」语义，整表清掉遗留 pending
+            pending_map.clear()
         return QualityDecision(action="save", reason="", ep_key=key, quality=q)
 
     target_rank = QUALITY_LABEL_TO_RANK.get(policy.target_quality, 4)
@@ -1642,8 +1673,10 @@ __all__ = [
     "parse_media_quality",
     "prune_quality_state",
     "quality_candidate_sort_key",
+    "quality_wait_active",
     "record_upgraded_episode",
     "resolve_effective_quality_policy",
     "resolve_local_timezone",
     "resolve_task_content_profile",
+    "wait_policy_pending_cleanup",
 ]

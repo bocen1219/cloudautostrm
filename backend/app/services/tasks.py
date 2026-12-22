@@ -437,6 +437,16 @@ def update_task(db: Session, task_id: int, **payload) -> Task:
     if payload.get('extra') is not None:
         cleaned_extra = _sanitize_task_extra_filters(dict(payload['extra']))
         task.extra_json = json.dumps(cleaned_extra, ensure_ascii=False)
+        # 改成 fast / 关闭画质策略时立即清掉旧的「等待高画质」挂起记录
+        try:
+            from app.services.drama_quality_policy import resolve_effective_quality_policy, wait_policy_pending_cleanup
+            from app.services.system_settings import get_drama_quality_policy
+
+            eff_qp = resolve_effective_quality_policy(get_drama_quality_policy(db), task_or_data=task)
+            if wait_policy_pending_cleanup(cleaned_extra, eff_qp):
+                task.extra_json = json.dumps(cleaned_extra, ensure_ascii=False)
+        except Exception as exc:
+            logger.debug("update_task 清理过期 quality_state.pending_episodes 失败 task_id=%s err=%s", task.id, exc)
     # R2-129: savepath 变更后必须清除真正的 transferred_history_json 列、旧 addition 残渣与目录快照，
     # 避免新落点目录重跑仍被旧目录的已转存历史跳过导致「无可转存文件」且不建新目录
     new_savepath = str(getattr(task, "savepath", "") or "").strip().rstrip("/")

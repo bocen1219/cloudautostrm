@@ -1040,6 +1040,7 @@ def build_drama_progress_summary(db: Session) -> dict[str, Any]:
     from app.services.drama_quality_policy import (
         normalize_quality_state,
         prune_quality_state,
+        quality_wait_active,
         resolve_effective_quality_policy,
     )
     from app.services.system_settings import get_drama_quality_policy
@@ -1095,9 +1096,10 @@ def build_drama_progress_summary(db: Session) -> dict[str, Any]:
             tmdb_genres=(tmdb_payload.get("genres") if isinstance(tmdb_payload, dict) else None),
         )
         q_state = prune_quality_state(normalize_quality_state(extra.get("quality_state")))
-        pending_wait_count = len(q_state.get("pending_episodes") or {})
+        wait_active = quality_wait_active(eff_qp)
+        pending_wait_count = len(q_state.get("pending_episodes") or {}) if wait_active else 0
         upgraded_count = len(q_state.get("upgraded_episodes") or {})
-        hq_unavailable_hint = bool(q_state.get("high_quality_unavailable_hint"))
+        hq_unavailable_hint = bool(q_state.get("high_quality_unavailable_hint")) if wait_active else False
         if pending_wait_count > 0:
             quality_waiting_tasks += 1
             quality_waiting_episodes += pending_wait_count
@@ -1167,7 +1169,12 @@ def flush_pending_quality_wait(
     from app.extensions.runtime.task_executor import TaskExecutor
     from app.services.background_jobs import background_job_manager
     from app.services.drama_linked_pipeline import resolve_drama_linked_account_id, run_drama_linked_pipeline
-    from app.services.drama_quality_policy import normalize_quality_state
+    from app.services.drama_quality_policy import (
+        normalize_quality_state,
+        resolve_effective_quality_policy,
+        wait_policy_pending_cleanup,
+    )
+    from app.services.system_settings import get_drama_quality_policy
     from app.services.sync_task_triggers import should_trigger_linked_sync_for_drama_execution
 
     sf = session_factory or SessionLocal
@@ -1183,6 +1190,16 @@ def flush_pending_quality_wait(
                 logger.debug("flush_pending_quality_wait parse extra_json failed task_id=%s: %s", task_id, exc)
         q_state = normalize_quality_state(raw_extra.get("quality_state"))
         pending_before = len(q_state.get("pending_episodes") or {})
+        # 任务已改成 fast / 关闭画质策略时，pending 不再有任何等待语义，先清掉再执行
+        try:
+            eff_qp = resolve_effective_quality_policy(get_drama_quality_policy(db), task_or_data=task)
+            if wait_policy_pending_cleanup(raw_extra, eff_qp):
+                task.extra_json = json.dumps(raw_extra, ensure_ascii=False)
+                db.commit()
+                q_state = normalize_quality_state(raw_extra.get("quality_state"))
+                pending_before = len(q_state.get("pending_episodes") or {})
+        except Exception as exc:
+            logger.debug("flush_pending_quality_wait clear stale pending failed task_id=%s: %s", task_id, exc)
         is_drama = str(getattr(task, "task_type", "") or "").strip().lower() in ("drama", "generic", "")
         drama_uid = str(getattr(task, "task_uid", "") or "").strip() or f"task-{int(task_id)}"
         task_savepath = str(getattr(task, "savepath", "") or "").strip()
