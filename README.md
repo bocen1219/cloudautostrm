@@ -35,7 +35,7 @@
 - 本仓库源码遵循 **GNU Affero General Public License v3.0（AGPL-3.0）**，完整许可文本见 [`LICENSE`](./LICENSE)。
 - 上游历史起点与归属说明见 [`ORIGIN.md`](./ORIGIN.md)（早期来源于 `android-zyb/zyb-cloud-auto-save-x`，上游为 `OzoO0/cloud-auto-save-x`，同样采用 AGPL-3.0）。
 - 仓库根目录的 `Dockerfile` 是**纯开源控制面构建文件**，不包含官方编译版核心引擎（`.so`）；直接用它构建出的镜像在播放相关端点（`/dl2/*`、`/dav/*`、`/api/dl2/*`）会返回 `503 CORE_ENGINE_UNAVAILABLE`。官方完整镜像内含的独立编译核心引擎由官方发布，不在本仓库源码范围内。
-- 本 fork 基于官方完整镜像在本地打补丁并自行构建自用镜像（例如 `cloudautostrm:v3.2.6-hermes-20261221`），**该自用镜像不对外发布，也不替代官方镜像**。
+- 本 fork 基于官方完整镜像在本地打补丁并自行构建自用镜像（例如 `cloudautostrm:v3.2.6-hermes-20261222`），**该自用镜像不对外发布，也不替代官方镜像**。
 - 按照 AGPL-3.0 的要求：分发本 fork 的修改版本时，请保留本仓库的版权与许可声明，并公开对应的修改源码（本仓库即对应源码）。本项目仅供个人技术学习与家庭个人媒体库整理研究使用，严禁商业盈利或侵权用途。
 
 ---
@@ -125,6 +125,11 @@
 - **修复**：删除 `resource_search.py` 的 `_SUGGESTIONS_CACHE` 读写，每次实时聚合（保留熔断和失效链接过滤）；回退 `7783238` 的分享详情缓存与目标目录缓存复用；回退 `8e2d539` 的 115 分享页 cookie 缓存和 115 本地 stoken；`preview_share_fastpath.py` 仅保留无缓存的 `preview_share_stoken()`。保留 `48ec5e0` 的 139 `build_preview_stoken`：只在本地拼 stoken 跳过 `get_stoken` 预校验，不缓存任何数据。
 - **配套 NAS 配置**（不在本仓库）：PanSou 容器设 `CACHE_ENABLED=false`（原默认开启、`CACHE_TTL=60` 分钟也会让搜索变旧）；`qqsearch_middle.py` 的 `CACHE_TTL` 改 0。自用镜像 `cloudautostrm:v3.2.6-hermes-20261221`，备份 `/vol1/docker/backup-hermes-20261221-cache-qq/`。
 
+### 12. 修复高画质策略改成「直接存不等待」后仍一直挂起 — `367877a`
+
+- **问题**：任务把高画质策略改成 `fast` / `关闭`（或任何非等待模式）后，`quality_state.pending_episodes` 里的旧挂起记录不会清理；列表接口仍无条件计数，卡片一直显示「等待高画质 N 集」，「立刻转存」重跑也清不掉（已入库会在 `skip_existing` 提前返回，不存在的集没有候选就一直挂着，直到 72h TTL）。
+- **修复**：`drama_quality_policy.py` 新增 `quality_wait_active` / `wait_policy_pending_cleanup`，判定逻辑在非等待模式与已入库分支清掉 pending（同时重置缺画质提示）；`tasks.update_task` 保存 `extra` 时若新策略非等待则立即清空挂起记录；`task_drama_ops.build_drama_progress_summary` 只在等待模式统计 `pending_wait_count`；`flush_pending_quality_wait` 执行前先清掉失效 pending。自用镜像 `cloudautostrm:v3.2.6-hermes-20261222`，备份 `/vol1/docker/backup-hermes-20261222-quality-pending/`。
+
 ---
 
 ## 四、使用与部署（自用说明）
@@ -132,7 +137,7 @@
 本 fork 不发布 GHCR 镜像，自用部署方式与官方一致，仅额外说明本地补丁镜像：
 
 1. 日常使用请优先拉取官方完整镜像：`ghcr.io/hufangchao123/cloudautostrm:latest`。
-2. 需要本 fork 的修复时，可基于官方完整镜像注入上述补丁文件后重新提交为本地镜像（例如 `cloudautostrm:v3.2.6-hermes-20261221`），再在 `.env` 中设置 `CLOUDAUTOSTRM_IMAGE` 指向该本地镜像。
+2. 需要本 fork 的修复时，可基于官方完整镜像注入上述补丁文件后重新提交为本地镜像（例如 `cloudautostrm:v3.2.6-hermes-20261222`），再在 `.env` 中设置 `CLOUDAUTOSTRM_IMAGE` 指向该本地镜像。
 3. 升级上游版本前建议先保留旧镜像与 `data/` 目录；若上游已合入同类修复，可优先使用上游版本并删除本 fork 的对应补丁。
 4. 本 fork 未修改数据库结构与 Alembic 迁移；如遇上游版本升级导致接口变化，请以上游官方文档为准。
 
