@@ -507,6 +507,7 @@ def fetch_task_suggestions(
     season: int | None = None,
     session_factory: Any = None,
     persist_tokens: bool = True,
+    manual: bool = False,
 ) -> tuple[list[dict[str, Any]], bool, str | None]:
     """聚合多渠道资源搜索（含熔断、F-066 同内容优先级聚合、F-067 磁力离线保留；支持 db=None 零连接出网；不缓存结果）。"""
     keyword = str(keyword or "").strip()
@@ -556,9 +557,19 @@ def fetch_task_suggestions(
         else:
             effective_target_drives.add("magnet")
 
-    candidate_providers = [
-        p for p in iter_providers() if enabled_map.get(p.key) and (source_filter is None or p.key in source_filter)
-    ]
+    manual_only_skipped: list[str] = []
+    candidate_providers: list[SearchProvider] = []
+    for p in iter_providers():
+        if not enabled_map.get(p.key):
+            continue
+        if source_filter is not None and p.key not in source_filter:
+            continue
+        # 2026-12-26: 标记 manual_only 的源（聚影个人 Key）只在手动检索时调用；
+        # 定时订阅/追剧自动搜源等后台路径默认 manual=False，一律跳过，避免“长时间持续自动调用”被风控停用。
+        if getattr(p, "manual_only", False) and not manual:
+            manual_only_skipped.append(p.display_name)
+            continue
+        candidate_providers.append(p)
     active_providers: list[SearchProvider] = []
     skipped_by_scope: list[str] = []
     explicit_skipped_by_scope: list[str] = []
@@ -577,7 +588,7 @@ def fetch_task_suggestions(
     media_type_val = str(media_type or "").strip().lower() or None
     season_val = int(season) if (season is not None and int(season) > 0) else None
 
-    _log_debug("[suggestions] request", {"keyword": keyword, "deep": deep, "drive_type": dt_filter, "search_drive_types": search_drive_types, "effective_target_drives": sorted(effective_target_drives), "sources": sorted(source_filter) if source_filter else None, "skipped_by_scope": skipped_by_scope})
+    _log_debug("[suggestions] request", {"keyword": keyword, "deep": deep, "drive_type": dt_filter, "search_drive_types": search_drive_types, "effective_target_drives": sorted(effective_target_drives), "sources": sorted(source_filter) if source_filter else None, "manual": bool(manual), "manual_only_skipped": manual_only_skipped, "skipped_by_scope": skipped_by_scope})
 
     def _run_provider(provider: SearchProvider) -> tuple[str, ProviderResult]:
         from app.core.net_safety import humanize_adapter_error

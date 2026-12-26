@@ -703,6 +703,8 @@ class SearchProvider(abc.ABC):
     key: str = ""
     display_name: str = ""
     default_enabled: bool = False
+    # 2026-12-26: 仅手动检索使用的来源；自动订阅/追剧搜源默认跳过（防止长时间自动调用触发风控）
+    manual_only: bool = False
     # 允许通过 update_source 写入的配置字段（明文字段）
     config_fields: tuple[str, ...] = ()
     # 仅在非空时写入且不通过 list_sources 回显的敏感字段
@@ -1333,6 +1335,7 @@ class JuyingProvider(SearchProvider):
     key = "juying"
     display_name = "聚影（jying.top）"
     default_enabled = False
+    manual_only = True
     config_fields = ("server", "username")
     secret_fields = ("token",)
     public_fields = ("server", "username")

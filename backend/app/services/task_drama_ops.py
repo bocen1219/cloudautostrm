@@ -640,6 +640,7 @@ def fetch_task_suggestions_view(
             tmdb_id=tmdb_id,
             media_type=mt,
             season=season,
+            manual=True,
         )
         if changed:
             db.commit()

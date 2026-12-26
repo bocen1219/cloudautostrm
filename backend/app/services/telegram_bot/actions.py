@@ -667,7 +667,7 @@ class TelegramBotActions:
         return [_task_execution_summary(x) or {} for x in rows]
 
     def search_resources(self, keyword: str, *, drive_type: str | None = None) -> dict[str, Any]:
-        items, changed, message = fetch_task_suggestions(self.db, keyword=keyword, deep=0, drive_type=drive_type)
+        items, changed, message = fetch_task_suggestions(self.db, keyword=keyword, deep=0, drive_type=drive_type, manual=True)
         verified_items: list[dict[str, Any]] = [dict(x) for x in items]
         shareurls = [str(x.get("shareurl") or "").strip() for x in items if str(x.get("shareurl") or "").strip()]
         if shareurls:
