@@ -29,6 +29,8 @@ _AUTHENTICATED_SITE_LIMITS: dict[str, tuple[float, float, int]] = {
 _JUYING_PERSONAL_KEY_LOCK = threading.Lock()
 _JUYING_PERSONAL_DETAIL_LIMIT_DEFAULT = 1
 _JUYING_PERSONAL_DEEP_DETAIL_LIMIT_DEFAULT = 2
+# 2026-12-26: 聚影个人 Key 401/403（Key 失效/停用）后长冷却，避免自动任务反复撞 403
+JUYING_PERSONAL_AUTH_COOLDOWN_SECONDS = 86400.0
 
 
 def _juying_personal_detail_limit(deep: int) -> int:
@@ -529,18 +531,46 @@ class CloudSaverClient:
 
 def _extract_retry_after_from_response(resp: Any) -> float | None:
     hdrs = getattr(resp, "headers", None)
-    if not hdrs:
-        return None
-    raw = hdrs.get("Retry-After") if hasattr(hdrs, "get") else None
-    if raw is None and hasattr(hdrs, "get"):
-        raw = hdrs.get("retry-after")
-    if raw is None:
-        return None
+    raw = None
+    if hdrs and hasattr(hdrs, "get"):
+        raw = hdrs.get("Retry-After") if hdrs.get("Retry-After") is not None else hdrs.get("retry-after")
+    if raw is not None:
+        try:
+            return max(1.0, float(str(raw).strip()))
+        except (TypeError, ValueError):
+            # RFC 7231 HTTP-date 格式
+            try:
+                from datetime import datetime, timezone
+                from email.utils import parsedate_to_datetime
+
+                dt = parsedate_to_datetime(str(raw).strip())
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+                return max(1.0, (dt - datetime.now(timezone.utc)).total_seconds())
+            except Exception as exc:
+                logger.debug("parse Retry-After header failed value=%r: %s", raw, exc)
+    # 2026-12-26: 部分 429（如聚影 api_key_cooldown）只在 JSON 正文给出冷却时长/代码
+    data: Any = None
     try:
-        return max(1.0, float(str(raw).strip()))
-    except (TypeError, ValueError) as exc:
-        logger.debug("parse Retry-After header failed value=%r: %s", raw, exc)
-        return None
+        text = str(getattr(resp, "text", "") or "")
+        if text.strip().startswith("{"):
+            data = resp.json()
+    except Exception:
+        data = None
+    if isinstance(data, dict):
+        for key in ("retry_after_seconds", "retry_after", "cooldown_remaining_s", "cooldown_seconds"):
+            val = data.get(key)
+            if val is not None:
+                try:
+                    sec = float(val)
+                    if sec > 0:
+                        return sec
+                except (TypeError, ValueError):
+                    pass
+        code = str(data.get("code") or data.get("error") or "").lower()
+        if "api_key_cooldown" in code:
+            return 3600.0
+    return None
 
 
 def _extract_http_error_meta(exc: BaseException) -> tuple[int | None, float | None]:
@@ -1371,7 +1401,13 @@ class JuyingProvider(SearchProvider):
                     ra = _extract_retry_after_from_response(r) or 60.0
                     return ProviderResult(error="聚影接口触发频率限制（HTTP 429），已自动暂停本次检索", error_class="RateLimited", elapsed_ms=int((_t.monotonic() - started) * 1000), status_code=429, retry_after_seconds=ra)
                 if r.status_code in (401, 403):
-                    return ProviderResult(error="聚影开发者凭据（X-App-Id / X-App-Key）无效或已撤销", error_class="AuthFailed", elapsed_ms=int((_t.monotonic() - started) * 1000))
+                    return ProviderResult(
+                        error="聚影开发者凭据（X-App-Id / X-App-Key）无效或已撤销",
+                        error_class="AuthFailed",
+                        elapsed_ms=int((_t.monotonic() - started) * 1000),
+                        status_code=r.status_code,
+                        retry_after_seconds=JUYING_PERSONAL_AUTH_COOLDOWN_SECONDS,
+                    )
                 r.raise_for_status()
                 body = r.json() if r.text.strip().startswith("{") else {}
                 for res in body.get("resources") or []:
@@ -1391,9 +1427,26 @@ class JuyingProvider(SearchProvider):
                             timeout=(8, 12),
                             allow_redirects=False,
                         )
-                        if rr.status_code in (401, 403, 429):
+                        if rr.status_code == 429:
+                            ra = _extract_retry_after_from_response(rr) or 60.0
+                            return ProviderResult(
+                                items=items,
+                                error="聚影开发者搜索详情接口触发频率限制（HTTP 429），已暂停本次检索",
+                                error_class="RateLimited",
+                                elapsed_ms=int((_t.monotonic() - started) * 1000),
+                                status_code=429,
+                                retry_after_seconds=ra,
+                            )
+                        if rr.status_code in (401, 403):
                             logger.warning("juying dev detail hit status=%s, aborting fan-out", rr.status_code)
-                            break
+                            return ProviderResult(
+                                items=items,
+                                error=f"聚影开发者凭据在详情接口被拒绝（HTTP {rr.status_code}）",
+                                error_class="AuthFailed",
+                                elapsed_ms=int((_t.monotonic() - started) * 1000),
+                                status_code=rr.status_code,
+                                retry_after_seconds=JUYING_PERSONAL_AUTH_COOLDOWN_SECONDS,
+                            )
                         if rr.status_code == 200 and rr.text.strip().startswith("{"):
                             for res in (rr.json() or {}).get("resources") or []:
                                 _append_res(res, movie_title=str(mv.get("title") or ""))
@@ -1424,6 +1477,8 @@ class JuyingProvider(SearchProvider):
                             error="聚影个人 API Key 无效或已撤销，请前往 jying.top 个人中心重新获取",
                             error_class="AuthFailed",
                             elapsed_ms=int((_t.monotonic() - started) * 1000),
+                            status_code=401,
+                            retry_after_seconds=JUYING_PERSONAL_AUTH_COOLDOWN_SECONDS,
                         )
                     if r.status_code == 403:
                         body_preview = (r.text or "").strip().lower()
@@ -1432,10 +1487,12 @@ class JuyingProvider(SearchProvider):
                             error=(
                                 "聚影触发站点防爬盾/IP 风控拦截（HTTP 403），请在「设置 → 出站代理」配置代理或过盾服务后重试"
                                 if is_waf
-                                else "聚影个人 API Key 已被风控或无权限（HTTP 403），请前往 jying.top 检查 Key 状态"
+                                else "聚影个人 API Key 已被风控或停用（HTTP 403），请前往 jying.top 个人中心提交申诉"
                             ),
                             error_class="RateLimited" if is_waf else "AuthFailed",
                             elapsed_ms=int((_t.monotonic() - started) * 1000),
+                            status_code=403,
+                            retry_after_seconds=3600.0 if is_waf else JUYING_PERSONAL_AUTH_COOLDOWN_SECONDS,
                         )
                     r.raise_for_status()
                     body = r.json() if r.text.strip().startswith("{") else {}
@@ -1455,9 +1512,31 @@ class JuyingProvider(SearchProvider):
                             timeout=(8, 12),
                             allow_redirects=False,
                         )
-                        if rr.status_code in (401, 403, 429):
-                            logger.warning("juying read detail hit status=%s, aborting fan-out", rr.status_code)
-                            break
+                        if rr.status_code == 429:
+                            ra = _extract_retry_after_from_response(rr) or 60.0
+                            return ProviderResult(
+                                items=items,
+                                error="聚影资源详情接口触发频率限制（HTTP 429），已暂停本次检索",
+                                error_class="RateLimited",
+                                elapsed_ms=int((_t.monotonic() - started) * 1000),
+                                status_code=429,
+                                retry_after_seconds=ra,
+                            )
+                        if rr.status_code in (401, 403):
+                            body_preview = (rr.text or "").strip().lower()
+                            is_waf = "<html" in body_preview or "cloudflare" in body_preview or "just a moment" in body_preview
+                            return ProviderResult(
+                                items=items,
+                                error=(
+                                    "聚影资源详情接口触发站点防爬盾/IP 风控拦截（HTTP 403）"
+                                    if is_waf
+                                    else f"聚影个人 API Key 已被风控或停用（HTTP {rr.status_code}），请前往 jying.top 个人中心提交申诉"
+                                ),
+                                error_class="RateLimited" if is_waf else "AuthFailed",
+                                elapsed_ms=int((_t.monotonic() - started) * 1000),
+                                status_code=rr.status_code,
+                                retry_after_seconds=3600.0 if is_waf else JUYING_PERSONAL_AUTH_COOLDOWN_SECONDS,
+                            )
                         if rr.status_code == 200 and rr.text.strip().startswith("{"):
                             for res in (rr.json() or {}).get("resources") or []:
                                 _append_res(res, movie_title=mtitle)

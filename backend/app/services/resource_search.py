@@ -101,8 +101,12 @@ def _extract_provider_failure_meta(result: ProviderResult) -> tuple[int | None, 
 def _is_non_circuit_provider_error(result: ProviderResult) -> bool:
     err_cls = str(result.error_class or "")
     err_txt = str(result.error or "")
-    if err_cls in {"InvalidConfig", "AuthFailed"}:
+    if err_cls == "InvalidConfig":
         return True
+    if err_cls == "AuthFailed":
+        # 2026-12-26: 带 401/403 的凭据失败（如聚影个人 Key 被停用 api_key_disabled）必须交给熔断器，
+        # 否则自动搜源每 15 分钟继续重撞 403；仅无状态码的本地凭据缺失类错误不熔断。
+        return getattr(result, "status_code", None) not in (401, 403)
     if any(tok in err_txt for tok in ("未配置", "尚未勾选", "未绑定", "站点地址不合法")):
         return True
     return False
@@ -380,6 +384,13 @@ def update_source(db: Session, key: str, payload: dict[str, Any]) -> ResourceSea
     # 凭据或模式字段变更（含清空 X-App-Id / 更新 API Key）或重新开启签到时，解除 401 自动暂停与退避冷却
     if secret_changed or non_secret_changed or payload.get("checkin_enabled") is True:
         _clear_checkin_failure_state(cfg)
+
+    # 2026-12-26: 修改来源地址/Key/开关时清掉该源熔断冷却，换新 Key 后立即生效（否则 24h 冷却会挡住新凭据）
+    if secret_changed or non_secret_changed or "enabled" in payload:
+        try:
+            outbound_probe_coordinator.reset_source(key)
+        except Exception as exc:
+            logger.debug("reset search circuit failed key=%s: %s", key, exc)
 
     # 首次填入聚影/RE0 凭据且未显式关闭时，自动启用，避免用户填完 Key 以为未生效
     if token_newly_set and key in ("juying", "re0") and payload.get("enabled") is None:
@@ -759,6 +770,14 @@ def _attach_circuit_fields(entry: dict[str, Any], source_key: str) -> None:
 
 
 def _probe_retry_after(resp: Any) -> float:
+    try:
+        from app.services.resource_search_providers import _extract_retry_after_from_response
+
+        ra = _extract_retry_after_from_response(resp)
+        if ra is not None and ra > 0:
+            return float(ra)
+    except Exception:
+        pass
     hdrs = getattr(resp, "headers", None)
     if hdrs and hasattr(hdrs, "get"):
         raw = hdrs.get("Retry-After") or hdrs.get("retry-after")
@@ -875,19 +894,47 @@ def probe_resource_search_health(db: Session, *, force: bool = False) -> dict[st
                     else {"X-API-Key": token}
                 )
                 probe_url = f"{server}/api/dev/movies/" if app_id else f"{server}/api/read/v1/movies/"
-                from app.services.resource_search_providers import resolve_juying_proxies
+                from app.services.resource_search_providers import (
+                    JUYING_PERSONAL_AUTH_COOLDOWN_SECONDS,
+                    _JUYING_PERSONAL_KEY_LOCK,
+                    _throttle_authenticated_site,
+                    resolve_juying_proxies,
+                )
 
-                resp = requests.get(
-                    probe_url,
+                probe_kwargs = dict(
                     params={"q": "沙丘", "page_size": 1},
                     headers=hdrs,
                     proxies=resolve_juying_proxies(server),
                     timeout=6,
                     allow_redirects=False,
                 )
+                # 2026-12-26: 健康探针曾绕过个人 Key 串行锁与限速，与前端同时发出的 suggestions 检索并发，
+                # 触发聚影“同时最多 1 个请求”；现在与真实检索共用同一把锁和同一小时配额。
+                if not app_id:
+                    ok_quota, quota_err = _throttle_authenticated_site("juying")
+                    if not ok_quota:
+                        entry["ok"] = False
+                        entry["error"] = quota_err
+                        return
+                    if not _JUYING_PERSONAL_KEY_LOCK.acquire(timeout=0.2):
+                        entry["ok"] = False
+                        entry["error"] = "聚影个人 Key 正被其他检索占用，稍后自动恢复"
+                        return
+                    try:
+                        resp = requests.get(probe_url, **probe_kwargs)
+                    finally:
+                        _JUYING_PERSONAL_KEY_LOCK.release()
+                else:
+                    resp = requests.get(probe_url, **probe_kwargs)
                 if resp.status_code in (401, 403):
-                    entry["ok"] = False
-                    entry["error"] = "聚影 API Key 无效或已撤销"
+                    raise _SearchProbeFailure(
+                        ProviderResult(
+                            error=f"聚影 API Key 无效、已停用或无权限（HTTP {resp.status_code}），请前往 jying.top 个人中心提交申诉",
+                            error_class="AuthFailed",
+                        ),
+                        status_code=resp.status_code,
+                        retry_after_seconds=JUYING_PERSONAL_AUTH_COOLDOWN_SECONDS,
+                    )
                 elif resp.status_code == 429:
                     raise _SearchProbeFailure(
                         ProviderResult(error="聚影触发频率限制（HTTP 429）", error_class="RateLimited"),
@@ -1282,10 +1329,15 @@ def get_juying_checkin_stats(db: Session) -> dict[str, Any]:
         return {"ok": False, "source_key": "juying", "message": "未配置聚影 API Key"}
 
     url = f"{server}/api/dev/checkin/stats/" if is_dev else f"{server}/api/key/v1/checkin/stats/"
-    from app.services.resource_search_providers import resolve_juying_proxies
+    from app.services.resource_search_providers import _JUYING_PERSONAL_KEY_LOCK, resolve_juying_proxies
 
     try:
-        resp = requests.get(url, headers=headers, proxies=resolve_juying_proxies(server), timeout=15, allow_redirects=False)
+        if is_dev:
+            resp = requests.get(url, headers=headers, proxies=resolve_juying_proxies(server), timeout=15, allow_redirects=False)
+        else:
+            # 2026-12-26: 与检索共用个人 Key 串行锁，避免签到状态查询与搜源同时发出
+            with _JUYING_PERSONAL_KEY_LOCK:
+                resp = requests.get(url, headers=headers, proxies=resolve_juying_proxies(server), timeout=15, allow_redirects=False)
         body = resp.json() if resp.text.strip().startswith("{") else {}
         if resp.status_code in (401, 403):
             return {"ok": False, "source_key": "juying", "message": "聚影 API Key 无效或已撤销"}
@@ -1334,10 +1386,15 @@ def checkin_juying_source(db: Session, *, trigger: str = "manual") -> dict[str, 
     next_reset_at: str | None = None
     message = ""
 
-    from app.services.resource_search_providers import resolve_juying_proxies
+    from app.services.resource_search_providers import _JUYING_PERSONAL_KEY_LOCK, resolve_juying_proxies
 
     try:
-        resp = requests.post(url, headers=headers, json={}, proxies=resolve_juying_proxies(server), timeout=15, allow_redirects=False)
+        if is_dev:
+            resp = requests.post(url, headers=headers, json={}, proxies=resolve_juying_proxies(server), timeout=15, allow_redirects=False)
+        else:
+            # 2026-12-26: 签到请求也串行化，避免与检索/健康探针并发触发“同时最多 1 个请求”
+            with _JUYING_PERSONAL_KEY_LOCK:
+                resp = requests.post(url, headers=headers, json={}, proxies=resolve_juying_proxies(server), timeout=15, allow_redirects=False)
         body = _safe_resp_json(resp)
         raw_msg = str(body.get("message") or "").strip()
         if resp.status_code in (401, 403):
